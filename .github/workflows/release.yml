@@ -1,0 +1,105 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds Radar for Windows, macOS and Linux and
+# attaches the files to a GitHub release with generated notes.
+# A pull request that changes this file builds the same packages as a dry run,
+# without releasing anything.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-latest
+            name: macos-arm64
+          - os: ubuntu-latest
+            name: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config \
+            libasound2-dev libfontconfig-dev libfreetype-dev libvulkan-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install the Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force radar | Out-Null
+          Copy-Item target/release/radar.exe, README.md, LICENSE, NOTICE radar/
+          Compress-Archive -Path radar -DestinationPath radar-${{ matrix.name }}.zip
+
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: |
+          cargo install cargo-bundle --locked
+          cargo bundle --release
+          ditto -c -k --keepParent target/release/bundle/osx/Radar.app radar-${{ matrix.name }}.zip
+
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir radar
+          cp target/release/radar README.md LICENSE NOTICE radar/
+          cp assets/app/radar.desktop assets/app/radar.png radar/
+          tar czf radar-${{ matrix.name }}.tar.gz radar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radar-${{ matrix.name }}
+          path: |
+            radar-*.zip
+            radar-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Radar $GITHUB_REF_NAME" \
+            --generate-notes
