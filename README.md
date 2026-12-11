@@ -103,16 +103,18 @@ Radar needs no configuration. These environment variables change its defaults:
 | Variable | What it does | Default |
 | --- | --- | --- |
 | `RADICLE_SEARCH_BASE_URL` | The search server. rad-meta reads the same variable. | `https://search.radicle.xyz` |
-| `RADICLE_SEED_BASE_URL` | The seed node used for READMEs, delegate names and the fallback search. | `https://iris.radicle.xyz` |
+| `RADICLE_SEED_BASE_URL` | The seed nodes used for READMEs, delegate names and the fallback search, tried in order. One address, or several separated by commas. Overrides `seeds.txt`. | `https://iris.radicle.xyz`, then `https://rosa.radicle.xyz`, then `https://seed.radicle.xyz` |
 | `RADAR_THEME` | `light` or `dark`, in place of the system setting. | Follows the system |
 
-Radar keeps two files: saved results in `~/.rad-meta-index.json`, and the window's size and position in `radar/window.json` inside your system's config folder. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
+Radar keeps two files: saved results in `~/.rad-meta-index.json`, and the window's size and position in `radar/window.json` inside your system's config folder. To use other seed nodes without the variable, list them in `radar/seeds.txt` in the same folder, one address per line; `#` starts a comment. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
 
 ### When the search service is down
 
 search.radicle.xyz is the only search service for Radicle. If it does not answer, Radar falls back to a seed node:
 
-- It sends your search to the node, which answers with the matching repositories in about a second. Nothing is downloaded ahead of time.
+- It tries the seed nodes in order. If one is unreachable, overloaded or doesn't have the repository you opened, the next one answers, and Radar starts with the one that answered last time. The notice names the node that answered.
+- A node too old to search is still used: Radar filters the first page of its repository list.
+- It sends your search to the node, which usually answers with the matching repositories in about a second. Nothing is downloaded ahead of time.
 - The node matches on repository names, so it finds fewer results than the search service does.
 - A notice above the results says so. It shrinks to one line after eight seconds, and you can hide it.
 - The fallback covers repositories only, so the Issues and Patches tabs and the Latest issues and Latest patches views are hidden until search is back.
