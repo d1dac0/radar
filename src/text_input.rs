@@ -115,7 +115,8 @@ pub struct TextInput {
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            // A tab stop, so Tab and Shift Tab can reach the search box.
+            focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
             content: "".into(),
             placeholder: placeholder.into(),
             selected_range: 0..0,

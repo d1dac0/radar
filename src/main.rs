@@ -56,7 +56,10 @@ fn main() {
                     )),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Radar".into()),
-                        ..Default::default()
+                        // Radar draws its own title bar on Windows and macOS.
+                        // Linux keeps the one its desktop provides.
+                        appears_transparent: app::CUSTOM_TITLEBAR,
+                        traffic_light_position: Some(gpui::point(px(14.), px(10.))),
                     }),
                     focus: !background,
                     ..Default::default()

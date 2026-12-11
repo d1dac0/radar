@@ -248,6 +248,10 @@ icons!(
     "down",
     "refresh",
     "alert",
+    "win-minimize",
+    "win-maximize",
+    "win-restore",
+    "win-close",
 );
 
 /// Serves the icons compiled into the binary.
