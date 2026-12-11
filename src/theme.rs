@@ -27,6 +27,10 @@ pub fn hover() -> Hsla {
 pub fn selected() -> Hsla {
     rgba(0x7c6cff2e).into()
 }
+/// Background of selected text.
+pub fn selection() -> Hsla {
+    rgba(0x7c6cff66).into()
+}
 pub fn surface() -> Hsla {
     rgba(0xffffff0a).into()
 }
