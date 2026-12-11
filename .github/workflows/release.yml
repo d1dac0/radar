@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a tag such as v0.1.0 checks that it matches the version in
-# Cargo.toml, runs the tests, builds Radar for Windows, macOS and Linux and
+# Cargo.toml, runs the tests, builds Radar for Windows (x64), macOS (Apple
+# silicon and Intel) and Linux (x64 and Arm), and
 # attaches the files and their SHA256SUMS to a GitHub release with generated
 # notes. Re-running it after a partial failure replaces the files.
 # A pull request that changes this file runs the same steps as a dry run,
@@ -62,10 +63,21 @@ jobs:
         include:
           - os: windows-latest
             name: windows-x64
+            target: x86_64-pc-windows-msvc
           - os: macos-latest
             name: macos-arm64
+            target: aarch64-apple-darwin
+          # Intel Macs: built on the Apple silicon runner for the Intel target.
+          - os: macos-latest
+            name: macos-x64
+            target: x86_64-apple-darwin
           - os: ubuntu-latest
             name: linux-x64
+            target: x86_64-unknown-linux-gnu
+          # GitHub's Arm runner, free for public repositories.
+          - os: ubuntu-24.04-arm
+            name: linux-arm64
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -81,35 +93,43 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev
 
       - name: Install the Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release
+          key: release-${{ matrix.name }}
 
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # Every build reports the target it was made for.
+      - name: Check the binary's architecture
+        if: runner.os != 'Windows'
+        run: file target/${{ matrix.target }}/release/radar
 
       - name: Package for Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force radar | Out-Null
-          Copy-Item target/release/radar.exe, README.md, LICENSE, NOTICE radar/
+          Copy-Item target/${{ matrix.target }}/release/radar.exe, README.md, LICENSE, NOTICE radar/
           Compress-Archive -Path radar -DestinationPath radar-${{ matrix.name }}.zip
 
       - name: Package for macOS
         if: runner.os == 'macOS'
         run: |
           cargo install cargo-bundle --version 0.12.0 --locked
-          cargo bundle --release
-          ditto -c -k --keepParent target/release/bundle/osx/Radar.app radar-${{ matrix.name }}.zip
+          cargo bundle --release --target ${{ matrix.target }}
+          ditto -c -k --keepParent target/${{ matrix.target }}/release/bundle/osx/Radar.app radar-${{ matrix.name }}.zip
 
       - name: Package for Linux
         if: runner.os == 'Linux'
         run: |
           mkdir radar
-          cp target/release/radar README.md LICENSE NOTICE radar/
+          cp target/${{ matrix.target }}/release/radar README.md LICENSE NOTICE radar/
           cp assets/app/radar.desktop assets/app/radar.png radar/
           tar czf radar-${{ matrix.name }}.tar.gz radar
 
