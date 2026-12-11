@@ -1,8 +1,10 @@
 name: Release
 
-# Pushing a tag such as v0.1.0 builds Radar for Windows, macOS and Linux and
-# attaches the files to a GitHub release with generated notes.
-# A pull request that changes this file builds the same packages as a dry run,
+# Pushing a tag such as v0.1.0 checks that it matches the version in
+# Cargo.toml, runs the tests, builds Radar for Windows, macOS and Linux and
+# attaches the files and their SHA256SUMS to a GitHub release with generated
+# notes. Re-running it after a partial failure replaces the files.
+# A pull request that changes this file runs the same steps as a dry run,
 # without releasing anything.
 on:
   push:
@@ -14,8 +16,46 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Version and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # A tag that differs from Cargo.toml would publish binaries that report
+      # another version.
+      - name: Tag matches the crate version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "radar") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml. Tag v$version, or change the version first."
+            exit 1
+          fi
+          echo "Tag $GITHUB_REF_NAME matches Cargo.toml."
+
+      - name: Install Linux packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config \
+            libasound2-dev libfontconfig-dev libfreetype-dev libvulkan-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Install the Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Tests
+        run: cargo test --locked
+
   build:
     name: Build (${{ matrix.name }})
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -29,8 +69,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Linux packages
         if: runner.os == 'Linux'
         run: |
@@ -44,7 +83,7 @@ jobs:
       - name: Install the Rust toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release
 
@@ -62,7 +101,7 @@ jobs:
       - name: Package for macOS
         if: runner.os == 'macOS'
         run: |
-          cargo install cargo-bundle --locked
+          cargo install cargo-bundle --version 0.12.0 --locked
           cargo bundle --release
           ditto -c -k --keepParent target/release/bundle/osx/Radar.app radar-${{ matrix.name }}.zip
 
@@ -74,7 +113,7 @@ jobs:
           cp assets/app/radar.desktop assets/app/radar.png radar/
           tar czf radar-${{ matrix.name }}.tar.gz radar
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: radar-${{ matrix.name }}
           path: |
@@ -82,24 +121,55 @@ jobs:
             radar-*.tar.gz
           if-no-files-found: error
 
-  release:
-    name: Publish the release
-    if: startsWith(github.ref, 'refs/tags/v')
+  checksums:
+    name: Checksums
     needs: build
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
 
-      - name: Create the release
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum radar-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+
+      # Creates the release the first time; a re-run after a partial failure
+      # finds it and replaces the files instead of failing.
+      - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Radar $GITHUB_REF_NAME" \
-            --generate-notes
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Radar $GITHUB_REF_NAME" \
+              --generate-notes \
+              --verify-tag
+          fi

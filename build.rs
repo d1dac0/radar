@@ -10,8 +10,12 @@ fn main() {
         resource.set("ProductName", "Radar");
         resource.set("FileDescription", "Radar");
         if let Err(error) = resource.compile() {
-            // Without the Windows SDK's resource compiler the build still
-            // works; the executable just keeps the default icon.
+            // A release build must carry the icon, so it fails here rather
+            // than ship without one. A debug build without the Windows SDK's
+            // resource compiler still works, with the default icon.
+            if std::env::var("PROFILE").as_deref() == Ok("release") {
+                panic!("Could not embed the app icon: {error}");
+            }
             println!("cargo:warning=Could not embed the app icon: {error}");
         }
     }
