@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::api::{self, Kind, LocalIndex, SearchResult};
+use crate::selectable_text::SelectableText;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
 
@@ -69,6 +70,8 @@ const TOAST_TIME: Duration = Duration::from_millis(1800);
 const SEARCH_RETRY_AFTER: Duration = Duration::from_secs(120);
 /// The list is not virtualised, so the fallback shows its best matches only.
 const FALLBACK_LIMIT: usize = 200;
+/// How long the full fallback notice stays before it shrinks to one line.
+const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
@@ -78,6 +81,14 @@ enum View {
     Latest(Kind),
     /// Items kept in the local index.
     Saved,
+}
+
+/// How much room the fallback notice takes.
+#[derive(Clone, Copy, PartialEq)]
+enum NoticeMode {
+    Full,
+    Compact,
+    Hidden,
 }
 
 enum Status {
@@ -114,6 +125,16 @@ pub struct Radar {
     scroll: ScrollHandle,
     /// Set when the app starts with a query: the first answer opens its top hit.
     select_first_on_load: bool,
+    /// Chosen by the timer or the user; kept for the whole outage.
+    notice_mode: NoticeMode,
+    /// True once this outage has been announced with the full notice.
+    outage_announced: bool,
+    notice_generation: u64,
+    /// The reading pane's selectable title and description.
+    detail_title: Entity<SelectableText>,
+    detail_body: Entity<SelectableText>,
+    /// Which result those two currently hold.
+    detail_key: Option<String>,
     _input_events: Subscription,
 }
 
@@ -146,6 +167,12 @@ impl Radar {
             loading_note: None,
             scroll: ScrollHandle::new(),
             select_first_on_load: !initial_query.trim().is_empty(),
+            notice_mode: NoticeMode::Full,
+            outage_announced: false,
+            notice_generation: 0,
+            detail_title: cx.new(|cx| SelectableText::new(window, cx)),
+            detail_body: cx.new(|cx| SelectableText::new(window, cx)),
+            detail_key: None,
             _input_events: input_events,
         }
     }
@@ -213,6 +240,7 @@ impl Radar {
                 match outcome {
                     Ok((results, notice)) => {
                         this.results = results;
+                        this.announce_outage(notice.is_some(), cx);
                         this.notice = notice;
                         this.status = Status::Ready;
                         if std::mem::take(&mut this.select_first_on_load)
@@ -233,6 +261,61 @@ impl Radar {
             .ok();
         })
         .detach();
+    }
+
+    /// The first fallback answer of an outage shows the full notice for a few
+    /// seconds. Later answers keep whatever size it has by then.
+    fn announce_outage(&mut self, from_fallback: bool, cx: &mut Context<Self>) {
+        if !from_fallback {
+            self.outage_announced = false;
+            return;
+        }
+        if self.outage_announced {
+            return;
+        }
+        self.outage_announced = true;
+        self.notice_mode = NoticeMode::Full;
+        self.notice_generation += 1;
+        let generation = self.notice_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_FULL_TIME).await;
+            this.update(cx, |this, cx| {
+                if this.notice_generation == generation && this.notice_mode == NoticeMode::Full {
+                    this.notice_mode = NoticeMode::Compact;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_notice_mode(&mut self, mode: NoticeMode, cx: &mut Context<Self>) {
+        // A choice by the user cancels the pending automatic shrink.
+        self.notice_generation += 1;
+        self.notice_mode = mode;
+        cx.notify();
+    }
+
+    /// Puts the selected result's title and description into the reading
+    /// pane's selectable text blocks.
+    fn sync_detail(&mut self, cx: &mut Context<Self>) {
+        let key = self.selected_result().map(SearchResult::index_key);
+        if key == self.detail_key {
+            return;
+        }
+        let (title, body) = match self.selected_result() {
+            Some(result) => (
+                result.title().to_string(),
+                readable_text(result.description(), 6000),
+            ),
+            None => (String::new(), String::new()),
+        };
+        self.detail_title
+            .update(cx, |text, cx| text.set_text(title, cx));
+        self.detail_body
+            .update(cx, |text, cx| text.set_text(body, cx));
+        self.detail_key = key;
     }
 
     /// Asks the search service, and the seed node if that fails. Returns the
@@ -720,6 +803,25 @@ impl Radar {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_faint())
                     .child(div().truncate().child(heading.to_uppercase()))
+                    .when(
+                        self.notice.is_some()
+                            && self.notice_mode == NoticeMode::Hidden
+                            && matches!(self.status, Status::Ready),
+                        |el| {
+                            el.child(
+                                div()
+                                    .id("notice-show")
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .text_color(theme::kind_color(Kind::Issue))
+                                    .hover(|style| style.text_color(theme::text()))
+                                    .child("FALLBACK")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.set_notice_mode(NoticeMode::Compact, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .child(div().flex_shrink_0().child(summary)),
             )
             .when_some(self.banner(cx), |el, banner| el.child(banner))
@@ -727,19 +829,13 @@ impl Radar {
     }
 
     /// The fallback notice, or the reason a load is taking long.
-    fn banner(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (text, from_fallback) = match &self.status {
-            Status::Loading => (self.loading_note.clone()?, false),
-            Status::Ready => (self.notice.clone()?, true),
-            _ => return None,
-        };
+    fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let color = theme::kind_color(Kind::Issue);
-        Some(
+        let frame = || {
             div()
                 .mx_3()
                 .mb_2()
                 .px_3()
-                .py_2()
                 .flex()
                 .gap_2()
                 .rounded_lg()
@@ -749,31 +845,92 @@ impl Radar {
                 .text_xs()
                 .line_height(px(17.))
                 .text_color(theme::text_dim())
-                .child(div().pt(px(1.)).child(icon("icons/alert.svg", 14., color)))
-                .child(
-                    div()
-                        .flex_1()
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(text)
-                        .when(from_fallback, |el| {
-                            el.child(
+        };
+        let link = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .text_color(theme::accent())
+                .cursor_pointer()
+                .hover(|style| style.text_color(theme::text()))
+                .child(label)
+        };
+
+        match &self.status {
+            Status::Loading => {
+                let note = self.loading_note.clone()?;
+                Some(
+                    frame()
+                        .py_2()
+                        .child(div().pt(px(1.)).child(icon("icons/alert.svg", 14., color)))
+                        .child(div().flex_1().overflow_hidden().child(note))
+                        .into_any_element(),
+                )
+            }
+            Status::Ready => {
+                let notice = self.notice.clone()?;
+                match self.notice_mode {
+                    NoticeMode::Hidden => None,
+                    NoticeMode::Compact => Some(
+                        frame()
+                            .id("notice-compact")
+                            .py(px(5.))
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(color.opacity(0.16)))
+                            .child(icon("icons/alert.svg", 13., color))
+                            .child(div().flex_1().truncate().child(format!(
+                                "Search is down. Repositories from {}.",
+                                api::seed_host()
+                            )))
+                            .child(icon("icons/down.svg", 13., theme::text_faint()))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.set_notice_mode(NoticeMode::Full, cx)
+                            }))
+                            .into_any_element(),
+                    ),
+                    NoticeMode::Full => Some(
+                        frame()
+                            .py_2()
+                            .child(div().pt(px(1.)).child(icon("icons/alert.svg", 14., color)))
+                            .child(
                                 div()
-                                    .id("retry-search")
-                                    .text_color(theme::accent())
-                                    .cursor_pointer()
-                                    .hover(|style| style.text_color(theme::text()))
-                                    .child("Try the search service again")
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.search_down_at = None;
-                                        this.retry(cx);
-                                    })),
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(notice)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_3()
+                                            .child(
+                                                link("retry-search", "Try search again").on_click(
+                                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                        this.search_down_at = None;
+                                                        this.retry(cx);
+                                                    }),
+                                                ),
+                                            )
+                                            .child(link("notice-minimize", "Minimize").on_click(
+                                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                    this.set_notice_mode(NoticeMode::Compact, cx)
+                                                }),
+                                            ))
+                                            .child(link("notice-hide", "Hide").on_click(
+                                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                    this.set_notice_mode(NoticeMode::Hidden, cx)
+                                                }),
+                                            )),
+                                    ),
                             )
-                        }),
-                ),
-        )
+                            .into_any_element(),
+                    ),
+                }
+            }
+            _ => None,
+        }
     }
 
     fn tab(
@@ -1078,29 +1235,15 @@ impl Radar {
                 ),
             );
 
-        let description = result.description().trim().to_string();
-        let body = if description.is_empty() {
+        let body = if result.description().trim().is_empty() {
             div()
                 .text_color(theme::text_faint())
                 .child("No description.")
         } else {
             div()
-                .flex()
-                .flex_col()
-                .gap_3()
                 .text_size(px(14.))
                 .line_height(px(22.))
-                .children(
-                    description
-                        .chars()
-                        .take(6000)
-                        .collect::<String>()
-                        .split('\n')
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(|line| div().child(line.to_string()))
-                        .collect::<Vec<_>>(),
-                )
+                .child(self.detail_body.clone())
         };
 
         let mut cards = div().flex().flex_wrap().gap_3();
@@ -1197,7 +1340,7 @@ impl Radar {
                         .text_size(px(22.))
                         .line_height(px(30.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.clone()),
+                        .child(self.detail_title.clone()),
                 )
                 .child(
                     div()
@@ -1309,6 +1452,8 @@ impl Render for Radar {
         {
             self.selected = None;
         }
+
+        self.sync_detail(cx);
 
         div()
             .key_context("Radar")
@@ -1567,6 +1712,29 @@ fn render_skeleton() -> Div {
     }))
 }
 
+/// Tidies a description for reading: no trailing spaces, at most one blank
+/// line in a row, and a length cap.
+fn readable_text(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut blank_lines = 0;
+    for line in text.trim().lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank_lines += 1;
+            if blank_lines > 1 {
+                continue;
+            }
+        } else {
+            blank_lines = 0;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out.chars().take(max_chars).collect()
+}
+
 /// Shortens a long identifier to its start and end.
 fn short(text: &str, head: usize, tail: usize) -> String {
     let count = text.chars().count();
@@ -1599,6 +1767,12 @@ mod tests {
             "rad:z3gq…azv5"
         );
         assert_eq!(short("rad:abc", 8, 4), "rad:abc");
+    }
+
+    #[test]
+    fn readable_text_keeps_paragraphs_and_drops_extra_blank_lines() {
+        assert_eq!(readable_text("  a  \n\n\n\nb \n c\n", 100), "a\n\nb\n c");
+        assert_eq!(readable_text("abcdef", 3), "abc");
     }
 
     #[test]

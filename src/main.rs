@@ -4,6 +4,7 @@
 
 mod api;
 mod app;
+mod selectable_text;
 mod text_input;
 mod theme;
 
@@ -15,6 +16,7 @@ fn main() {
         .with_assets(theme::Assets)
         .run(|cx: &mut App| {
             text_input::bind_keys(cx);
+            selectable_text::bind_keys(cx);
             app::bind_keys(cx);
 
             cx.on_window_closed(|cx, _window_id| {
