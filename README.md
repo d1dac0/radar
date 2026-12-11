@@ -22,7 +22,7 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - **Open** any result on app.radicle.xyz.
 - **Select and copy** any text in the reading pane. Web addresses in it open in the browser.
 - **Keeps working when search is down** by asking a seed node instead. See [below](#when-the-search-service-is-down).
-- **Use it with the keyboard alone.** Every control is reachable with Tab and has a name for screen readers.
+- **Use it with the keyboard alone.** Every control is reachable with Tab. Screen readers get names, states and the text of each result and of the reading pane; see [accessibility](docs/accessibility.md).
 - **Light or dark**, following your system setting.
 - **Remembers** the window's size and position.
 - **See what you already have.** If you use Radicle, results whose repository is already on this computer say **On this computer**. Radar only lists the names in Radicle's storage folder (`$RAD_HOME/storage`, or `~/.radicle/storage`); it runs nothing and changes nothing.
@@ -156,7 +156,7 @@ python dev/mock_search.py
 RADICLE_SEARCH_BASE_URL=http://127.0.0.1:47821 cargo run -- sample
 ```
 
-On Windows, `dev\screenshot.ps1` starts the app against that server and saves a picture of its window. The window opens without keyboard focus and closes once the picture is saved.
+On Windows, `dev\screenshot.ps1` starts the app against that server and saves a picture of its window. The window opens without keyboard focus and closes once the picture is saved. `dev\a11y-tree.ps1` does the same and writes what a screen reader sees instead.
 
 ## Checks and releases
 

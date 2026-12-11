@@ -49,6 +49,9 @@ pub struct Link {
 pub struct SelectableText {
     /// Names the block for the UI tests.
     name: &'static str,
+    /// How screen readers present the text, with a heading's level.
+    role: gpui::Role,
+    level: Option<usize>,
     focus_handle: FocusHandle,
     text: SharedString,
     links: Vec<Link>,
@@ -71,6 +74,17 @@ pub struct SelectableText {
 }
 
 impl SelectableText {
+    /// Presents the text to screen readers as a heading of `level`.
+    pub fn set_heading(&mut self, level: usize) {
+        self.role = gpui::Role::Heading;
+        self.level = Some(level);
+    }
+
+    /// Presents the text to screen readers as code.
+    pub fn set_code(&mut self) {
+        self.role = gpui::Role::Code;
+    }
+
     pub fn new(name: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         // Only one block shows a selection at a time.
@@ -80,6 +94,8 @@ impl SelectableText {
         });
         Self {
             name,
+            role: gpui::Role::Label,
+            level: None,
             focus_handle,
             text: "".into(),
             links: Vec::new(),
@@ -371,6 +387,13 @@ impl Render for SelectableText {
         });
         div()
             .id(name)
+            .role(self.role)
+            .aria_label(self.text.clone())
+            // Windows reads plain text and code from the value.
+            .when(self.role != gpui::Role::Heading, |el| {
+                el.aria_value(self.text.clone())
+            })
+            .when_some(self.level, |el, level| el.aria_level(level))
             .key_context("SelectableText")
             .debug_selector(|| name.to_string())
             .track_focus(&self.focus_handle)

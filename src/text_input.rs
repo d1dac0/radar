@@ -104,6 +104,8 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    /// The name screen readers give the box: its placeholder.
+    label: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -117,11 +119,13 @@ pub struct TextInput {
 
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        let placeholder = placeholder.into();
         Self {
+            label: placeholder.clone(),
             // A tab stop, so Tab and Shift Tab can reach the search box.
             focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
             content: "".into(),
-            placeholder: placeholder.into(),
+            placeholder,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -754,6 +758,11 @@ impl Element for TextElement {
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("text-input")
+            .role(gpui::Role::TextInput)
+            .aria_label(self.label.clone())
+            .aria_value(self.content.clone())
+            .aria_placeholder(self.placeholder.clone())
             .flex()
             .key_context("TextInput")
             .debug_selector(|| "text-input".into())
