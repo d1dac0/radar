@@ -114,6 +114,8 @@ pub struct Backend {
     pub latest_release: Arc<ReleaseFn>,
     /// Where the update check keeps its state. `None` turns the check off.
     pub updates_path: Option<std::path::PathBuf>,
+    /// A marker that the welcome has been shown. `None` never shows it.
+    pub welcome_path: Option<std::path::PathBuf>,
 }
 
 impl Backend {
@@ -126,6 +128,7 @@ impl Backend {
             index_path: LocalIndex::path(),
             latest_release: Arc::new(updates::latest_release),
             updates_path: updates::state_path(),
+            welcome_path: dirs::config_dir().map(|dir| dir.join("radar").join("welcomed")),
         }
     }
 }
@@ -227,6 +230,9 @@ pub struct Radar {
     detail_wait: u64,
     /// A newer release of Radar, when one is out.
     update: Option<updates::Release>,
+    /// The first start on this computer: the reading pane says what Radar
+    /// is, and an outage notice starts small.
+    first_run: bool,
     _input_events: Subscription,
     _appearance: Subscription,
 }
@@ -284,6 +290,7 @@ impl Radar {
             detail_order: std::collections::VecDeque::new(),
             detail_wait: 0,
             update: None,
+            first_run: false,
             _input_events: input_events,
             _appearance: appearance,
         };
@@ -292,7 +299,27 @@ impl Radar {
             this.show_toast_for(warning, INDEX_WARNING_TIME, cx);
         }
         this.check_for_update(cx);
+        this.first_run = Self::first_start(this.backend.welcome_path.as_deref());
         this
+    }
+
+    /// True the first time Radar starts here; leaves a marker so it is only
+    /// true once.
+    fn first_start(marker: Option<&std::path::Path>) -> bool {
+        let Some(marker) = marker else {
+            return false;
+        };
+        if marker.exists() {
+            return false;
+        }
+        let written = marker
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(marker, "The welcome was shown.\n"));
+        if let Err(error) = written {
+            log::error(format!("Could not write {}: {error}", marker.display()));
+        }
+        true
     }
 
     // --- New releases ---
@@ -494,6 +521,12 @@ impl Radar {
             return;
         }
         self.outage_announced = true;
+        // A first impression shouldn't be an outage: on the first start the
+        // notice stays one line, and opens on a click.
+        if self.first_run {
+            self.notice_mode = NoticeMode::Compact;
+            return;
+        }
         self.notice_mode = NoticeMode::Full;
         self.notice_generation += 1;
         let generation = self.notice_generation;
@@ -1574,6 +1607,18 @@ impl Radar {
                     .child("Repositories, issues and patches, without cloning anything."),
             )
             .child(
+                button(
+                    "browse-latest",
+                    "icons/repo.svg",
+                    "Browse the latest repositories",
+                )
+                .border_1()
+                .border_color(theme::border())
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.set_view(View::Latest(Kind::Repo), cx)
+                })),
+            )
+            .child(
                 div()
                     .flex()
                     .flex_wrap()
@@ -1598,6 +1643,44 @@ impl Radar {
                                 this.input
                                     .update(cx, |input, cx| input.set_content(suggestion, cx));
                             }))
+                    })),
+            )
+    }
+
+    /// Two sentences on what Radicle and Radar are, shown on the first start.
+    fn render_welcome(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .debug_selector(|| "welcome".to_string())
+            .max_w(px(440.))
+            .mx_6()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .items_start()
+            .rounded_lg()
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Welcome to Radar"),
+            )
+            .child(div().text_sm().text_color(theme::text_dim()).child(
+                "Radicle is a peer-to-peer network for code: repositories, issues and \
+                         patches live on the computers that seed them, not on one website. Radar \
+                         searches that network so you can read and save what you find, without \
+                         installing anything else.",
+            ))
+            .child(
+                button("welcome-dismiss", "icons/check.svg", "Got it")
+                    .border_1()
+                    .border_color(theme::border())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.first_run = false;
+                        cx.notify();
                     })),
             )
     }
@@ -1647,6 +1730,7 @@ impl Radar {
                     .justify_center()
                     .gap_3()
                     .child(logo(72.))
+                    .children(self.first_run.then(|| self.render_welcome(cx)))
                     .child(
                         div()
                             .text_color(theme::text_dim())
@@ -2627,7 +2711,62 @@ mod ui_tests {
                 std::process::id(),
                 NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
             ))),
+            welcome_path: None,
         }
+    }
+
+    fn welcome_marker() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "radar-test-welcome-{}-{}",
+            std::process::id(),
+            NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    #[gpui::test]
+    fn the_first_start_says_what_radar_is_once(cx: &mut TestAppContext) {
+        let marker = welcome_marker();
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.welcome_path = Some(marker.clone());
+        let (view, cx) = open("", backend.clone(), cx);
+        assert!(cx.debug_bounds("welcome").is_some());
+        assert!(marker.exists());
+        click("welcome-dismiss", cx);
+        assert!(cx.debug_bounds("welcome").is_none());
+        view.read_with(cx, |this, _| assert!(!this.first_run));
+        // The next start doesn't show it again.
+        let (_view, cx) = cx.add_window_view(|window, cx| Radar::new("", backend, window, cx));
+        settle(cx);
+        assert!(cx.debug_bounds("welcome").is_none());
+        std::fs::remove_file(marker).ok();
+    }
+
+    #[gpui::test]
+    fn on_the_first_start_an_outage_notice_starts_small(cx: &mut TestAppContext) {
+        let marker = welcome_marker();
+        let mut backend = backend(&Arc::new(AtomicBool::new(false)));
+        backend.welcome_path = Some(marker.clone());
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.results.len(), 1);
+            assert!(this.notice.is_some());
+            assert!(this.notice_mode == NoticeMode::Compact);
+        });
+        assert!(cx.debug_bounds("notice-compact").is_some());
+        // The whole notice is still a click away.
+        click("notice-compact", cx);
+        view.read_with(cx, |this, _| assert!(this.notice_mode == NoticeMode::Full));
+        std::fs::remove_file(marker).ok();
+    }
+
+    #[gpui::test]
+    fn the_empty_screen_offers_the_latest_repositories(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(false))), cx);
+        click("browse-latest", cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.view == View::Latest(Kind::Repo));
+            assert_eq!(this.results.len(), 1);
+        });
     }
 
     fn release(tag: &str) -> updates::Release {
