@@ -38,34 +38,40 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", ClearSelection, context),
         KeyBinding::new("tab", FocusNext, context),
         KeyBinding::new("shift-tab", FocusPrevious, context),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-k"
-            } else {
-                "ctrl-k"
-            },
-            FocusSearch,
-            context,
-        ),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-o"
-            } else {
-                "ctrl-o"
-            },
-            OpenSelected,
-            context,
-        ),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-d"
-            } else {
-                "ctrl-d"
-            },
-            ToggleSaved,
-            context,
-        ),
+        KeyBinding::new(command_key("k"), FocusSearch, context),
+        KeyBinding::new(command_key("o"), OpenSelected, context),
+        KeyBinding::new(command_key("d"), ToggleSaved, context),
     ]);
+}
+
+/// A command shortcut's keystroke: Cmd on macOS, Ctrl elsewhere. Key
+/// bindings need a `'static` string; a handful are made, once, at startup.
+fn command_key(key: &str) -> &'static str {
+    let modifier = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    format!("{modifier}-{key}").leak()
+}
+
+/// How a command shortcut is written on screen, matching `command_key`.
+fn command_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{}", key.to_uppercase())
+    } else {
+        format!("Ctrl {}", key.to_uppercase())
+    }
+}
+
+/// The keys the empty reading pane lists.
+fn pane_shortcuts() -> [(String, &'static str); 4] {
+    [
+        ("↑ ↓".to_string(), "move"),
+        (command_label("o"), "open"),
+        (command_label("d"), "save"),
+        ("Esc".to_string(), "close"),
+    ]
 }
 
 const SUGGESTIONS: [&str; 5] = ["heartwood", "radicle", "rust", "nix", "zig"];
@@ -223,9 +229,8 @@ impl Radar {
         let input_events = cx.subscribe(&input, Self::on_input_event);
         // Light or dark, following the system, now and when it changes.
         theme::follow(window.appearance());
-        let appearance = cx.observe_window_appearance(window, |_, window, _| {
-            theme::follow(window.appearance());
-            window.refresh();
+        let appearance = cx.observe_window_appearance(window, |this, window, cx| {
+            this.follow_appearance(window, cx)
         });
         window.focus(&input.focus_handle(cx), cx);
         if !initial_query.trim().is_empty() {
@@ -274,6 +279,17 @@ impl Radar {
     }
 
     // --- State changes ---
+
+    /// Switches the theme with the system. Inline code in the description
+    /// and the README keeps the colours it was built with, so both are built
+    /// again on the next render.
+    fn follow_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        theme::follow(window.appearance());
+        self.detail_key = None;
+        self.readme_for = None;
+        window.refresh();
+        cx.notify();
+    }
 
     fn input_text(&self, cx: &App) -> String {
         self.input.read(cx).content().trim().to_string()
@@ -884,11 +900,7 @@ impl Radar {
                         .border_color(theme::border())
                         .child(icon("icons/search.svg", 14., theme::text_faint()))
                         .child(div().flex_1().overflow_hidden().child(self.input.clone()))
-                        .child(key_hint(if cfg!(target_os = "macos") {
-                            "⌘K"
-                        } else {
-                            "Ctrl K"
-                        })),
+                        .child(key_hint(command_label("k"))),
                 ),
             )
             .child(
@@ -1508,10 +1520,11 @@ impl Radar {
                             .pt_2()
                             .text_xs()
                             .text_color(theme::text_faint())
-                            .child(shortcut("↑ ↓", "move"))
-                            .child(shortcut("Ctrl O", "open"))
-                            .child(shortcut("Ctrl D", "save"))
-                            .child(shortcut("Esc", "close")),
+                            .children(
+                                pane_shortcuts()
+                                    .into_iter()
+                                    .map(|(keys, label)| shortcut(keys, label)),
+                            ),
                     ),
             );
         };
@@ -2139,7 +2152,7 @@ fn section_label(label: &'static str) -> Div {
         .child(label.to_uppercase())
 }
 
-fn key_hint(label: &'static str) -> Div {
+fn key_hint(label: impl Into<SharedString>) -> Div {
     div()
         .flex_shrink_0()
         .px(px(5.))
@@ -2148,10 +2161,10 @@ fn key_hint(label: &'static str) -> Div {
         .border_color(theme::border())
         .text_size(px(10.))
         .text_color(theme::text_faint())
-        .child(label)
+        .child(label.into())
 }
 
-fn shortcut(keys: &'static str, label: &'static str) -> Div {
+fn shortcut(keys: impl Into<SharedString>, label: &'static str) -> Div {
     div()
         .flex()
         .items_center()
@@ -2367,6 +2380,28 @@ mod tests {
             readme_blocks(&readme("README")),
             vec![markdown::Block::Code("# Title\n\ntext".to_string())]
         );
+    }
+
+    #[test]
+    fn shortcut_labels_name_the_key_that_is_bound() {
+        for key in ["k", "o", "d"] {
+            let keystroke = gpui::Keystroke::parse(command_key(key)).unwrap();
+            let label = command_label(key);
+            assert_eq!(
+                keystroke.modifiers.platform,
+                label.starts_with('⌘'),
+                "{label}"
+            );
+            assert_eq!(
+                keystroke.modifiers.control,
+                label.starts_with("Ctrl "),
+                "{label}"
+            );
+            assert!(label.ends_with(&key.to_uppercase()));
+        }
+        let pane: Vec<String> = pane_shortcuts().into_iter().map(|(keys, _)| keys).collect();
+        assert!(pane.contains(&command_label("o")));
+        assert!(pane.contains(&command_label("d")));
     }
 
     #[test]
@@ -2843,6 +2878,36 @@ mod ui_tests {
             );
         });
         assert_eq!(loads.load(Ordering::SeqCst), DETAIL_CACHE + 21);
+    }
+
+    #[gpui::test]
+    fn a_theme_change_builds_the_description_and_readme_again(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|_| {
+            let mut result = repo("alpha");
+            if let SearchResult::Repo(repo) = &mut result {
+                repo.description = Some("Run `radar` to start".to_string());
+            }
+            Ok(vec![result])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        let built = |this: &Radar| {
+            let description = match this.detail_body.first() {
+                Some(markdown::Node::Paragraph(text)) => text.entity_id(),
+                _ => panic!("the description is not a paragraph"),
+            };
+            let readme = match this.readme.first() {
+                Some(markdown::Node::Document(document)) => document.entity_id(),
+                _ => panic!("the README is not built"),
+            };
+            (description, readme)
+        };
+        let before = view.read_with(cx, |this, _| built(this));
+        view.update_in(cx, |this, window, cx| this.follow_appearance(window, cx));
+        settle(cx);
+        let after = view.read_with(cx, |this, _| built(this));
+        assert_ne!(before.0, after.0, "the description was not built again");
+        assert_ne!(before.1, after.1, "the README was not built again");
     }
 
     #[gpui::test]
