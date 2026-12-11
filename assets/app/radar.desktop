@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Radar
+Comment=Search and browse the Radicle network
+Exec=radar %u
+Icon=radar
+Terminal=false
+Categories=Development;
+StartupWMClass=radar

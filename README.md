@@ -91,6 +91,8 @@ The seed node is `https://iris.radicle.xyz`. Set `RADICLE_SEED_BASE_URL` to use 
 | `src/markdown.rs` | Markdown for READMEs and descriptions: parsing and layout. |
 | `src/selectable_text.rs` | Text in the reading pane that can be selected, copied and clicked. |
 | `src/theme.rs` | The dark and light palettes, and the icons compiled into the binary. |
+| `build.rs` | Puts the app icon into the Windows executable. |
+| `assets/app/` | The app icon (`dev/make_icon.py` draws it) and the Linux desktop entry. |
 | `src/window_state.rs` | Saves and restores the window's size and position. |
 
 Run the tests with `cargo test`. They include tests that drive the whole window with simulated clicks and keys, against canned answers. Two tests talk to the real services and are skipped by default; run them with `cargo test -- --ignored`.

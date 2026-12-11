@@ -61,6 +61,9 @@ fn main() {
                         appears_transparent: app::CUSTOM_TITLEBAR,
                         traffic_light_position: Some(gpui::point(px(14.), px(10.))),
                     }),
+                    // Lets a Linux desktop match the window to radar.desktop and
+                    // its icon.
+                    app_id: Some("radar".into()),
                     focus: !background,
                     ..Default::default()
                 },
