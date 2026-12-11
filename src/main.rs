@@ -5,6 +5,7 @@
 mod api;
 mod app;
 mod markdown;
+mod old_files;
 mod selectable_text;
 mod text_input;
 mod theme;
@@ -20,6 +21,7 @@ fn main() {
             text_input::bind_keys(cx);
             selectable_text::bind_keys(cx);
             app::bind_keys(cx);
+            cx.background_spawn(async { old_files::remove() }).detach();
 
             cx.on_window_closed(|cx, _window_id| {
                 if cx.windows().is_empty() {
@@ -39,7 +41,17 @@ fn main() {
             let state_path = window_state::path();
             let saved = state_path
                 .as_deref()
-                .and_then(window_state::SavedWindow::load)
+                .and_then(|path| {
+                    window_state::SavedWindow::load(path)
+                        .inspect_err(|error| {
+                            eprintln!(
+                                "Could not read the window's place {}: {error}",
+                                path.display()
+                            )
+                        })
+                        .ok()
+                        .flatten()
+                })
                 .filter(|saved| !background && saved.is_visible_on(&screens));
             let window_bounds = match saved {
                 Some(saved) => saved.window_bounds(),
@@ -71,9 +83,14 @@ fn main() {
                     // Save the size and position when the window closes.
                     if let Some(path) = state_path.filter(|_| !background) {
                         window.on_window_should_close(cx, move |window, _| {
-                            window_state::SavedWindow::from_window(window.window_bounds())
-                                .save(&path)
-                                .ok();
+                            let saved =
+                                window_state::SavedWindow::from_window(window.window_bounds());
+                            if let Err(error) = saved.save(&path) {
+                                eprintln!(
+                                    "Could not save the window's place to {}: {error}",
+                                    path.display()
+                                );
+                            }
                             true
                         });
                     }

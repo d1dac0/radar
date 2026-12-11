@@ -27,15 +27,37 @@ pub fn path() -> Option<PathBuf> {
 }
 
 impl SavedWindow {
-    pub fn load(path: &Path) -> Option<Self> {
-        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    /// The saved place, or `None` when nothing was saved yet. A file that
+    /// can't be read or isn't valid is an error, so it can be reported.
+    pub fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(Some(serde_json::from_str(&text)?))
     }
 
+    /// Writes a temporary file beside the target and renames it over the
+    /// target, so a save cut short leaves the last good file in place.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        std::fs::write(path, serde_json::to_string_pretty(self)?)
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let temporary = PathBuf::from(temporary);
+        let written = (|| {
+            let mut file = std::fs::File::create(&temporary)?;
+            file.write_all(serde_json::to_string_pretty(self)?.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, path)
+        })();
+        if written.is_err() {
+            std::fs::remove_file(&temporary).ok();
+        }
+        written
     }
 
     /// From what the window reports. Full screen is saved as a plain window.
@@ -146,14 +168,45 @@ mod tests {
             maximized: true,
         };
         window.save(&path).unwrap();
-        assert_eq!(SavedWindow::load(&path), Some(window));
+        assert_eq!(SavedWindow::load(&path).unwrap(), Some(window));
         std::fs::remove_file(&path).ok();
-        assert_eq!(SavedWindow::load(&path), None);
+        assert_eq!(SavedWindow::load(&path).unwrap(), None);
         assert_eq!(window.bounds().size, size(px(MIN_WIDTH), px(MIN_HEIGHT)));
         assert!(matches!(window.window_bounds(), WindowBounds::Maximized(_)));
         assert_eq!(
             SavedWindow::from_window(WindowBounds::Windowed(saved(5., 6.).bounds())),
             saved(5., 6.)
         );
+    }
+
+    fn temp_folder(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("radar-window-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&folder).ok();
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_damaged_file_is_an_error_not_a_missing_one() {
+        let folder = temp_folder("damaged");
+        let path = folder.join("window.json");
+        assert_eq!(SavedWindow::load(&path).unwrap(), None);
+        std::fs::write(&path, "{ \"x\": 1").unwrap();
+        assert!(SavedWindow::load(&path).is_err());
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_last_good_file() {
+        let folder = temp_folder("failed-save");
+        let path = folder.join("window.json");
+        saved(1., 2.).save(&path).unwrap();
+        // Something in the way of the temporary file makes the save fail
+        // before the target is touched.
+        std::fs::create_dir(folder.join("window.json.tmp")).unwrap();
+        assert!(saved(3., 4.).save(&path).is_err());
+        assert_eq!(SavedWindow::load(&path).unwrap(), Some(saved(1., 2.)));
+        std::fs::remove_dir_all(&folder).ok();
     }
 }
