@@ -20,6 +20,17 @@ unicode-segmentation = "1.10"
 ureq = { version = "2.12", features = ["json"] }
 urlencoding = "2.1"
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Used by `cargo bundle` to make Radar.app on macOS.
+[package.metadata.bundle]
+name = "Radar"
+identifier = "io.github.d1dac0.radar"
+icon = ["assets/app/radar.icns"]
+category = "public.app-category.developer-tools"
+short_description = "Search and browse the Radicle network"
+
 [dev-dependencies]
 gpui = { version = "0.3.0", features = ["test-support"] }
 
