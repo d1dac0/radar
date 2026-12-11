@@ -90,7 +90,7 @@ Radar needs no configuration. These environment variables change its defaults:
 | `RADICLE_SEED_BASE_URL` | The seed node used for READMEs, delegate names and the fallback search. | `https://iris.radicle.xyz` |
 | `RADAR_THEME` | `light` or `dark`, in place of the system setting. | Follows the system |
 
-Radar keeps two files: saved results in `~/.rad-meta-index.json`, and the window's size and position in `radar/window.json` inside your system's config folder.
+Radar keeps two files: saved results in `~/.rad-meta-index.json`, and the window's size and position in `radar/window.json` inside your system's config folder. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
 
 ### When the search service is down
 
