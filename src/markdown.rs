@@ -497,10 +497,15 @@ pub fn build(blocks: &[Block], window: &mut Window, cx: &mut App) -> Vec<Node> {
     blocks
         .iter()
         .map(|block| match block {
-            Block::Heading { level, text } => Node::Heading(*level, text_entity(text, window, cx)),
+            Block::Heading { level, text } => {
+                let entity = text_entity(text, window, cx);
+                entity.update(cx, |text, _| text.set_heading(*level as usize));
+                Node::Heading(*level, entity)
+            }
             Block::Paragraph(text) => Node::Paragraph(text_entity(text, window, cx)),
             Block::Code(code) => Node::Code(cx.new(|cx| {
                 let mut text = SelectableText::new("md-code", window, cx);
+                text.set_code();
                 text.set_rich(code.clone(), Vec::new(), Vec::new(), cx);
                 text
             })),

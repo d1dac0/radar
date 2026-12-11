@@ -1,0 +1,40 @@
+# Accessibility
+
+Last checked on 2026-12-11 (#98).
+
+## How it was checked
+
+Windows screen readers (NVDA, Narrator, JAWS) read an app through UI Automation. Radar's window was opened in the background, against the sample server, and its UI Automation tree was read with `dev/a11y-tree.ps1`. Up and Down were sent to the window as window messages. The window tests read the same tree through gpui (`window.debug_a11y_tree_json`), so each finding below has a test that guards it.
+
+**Not done:**
+
+- **NVDA, by ear.** NVDA is not installed on the machine used, so no one has listened to Radar yet. The tree shows what NVDA is given, not how it phrases it.
+- **VoiceOver on macOS.** No Mac was available.
+- **Orca on Linux.** Not tried.
+
+## What was wrong, and what changed
+
+The tree before the fixes held 24 elements: the window, buttons and tabs. It had no search box, an empty Results list and no text.
+
+| Problem | Bug | Now |
+| --- | --- | --- |
+| The search box was missing | #112 | A text field named "Search Radicle", with what is typed as its value |
+| The Results list was empty to a screen reader | #113 | Each result is a list item: its title, kind, saved and on-this-computer state, and when it changed; its preview is the description; "selected" and its position, such as 2 of 12 |
+| The active view, tab and Save state were silent | #114 | Views and tabs report "selected" and include their count; Save is a toggle, "pressed" when saved |
+| The reading pane's text could not be read | #115 | The title is a heading (level 1), the README's name a heading (level 2), README headings keep their level; the kind line, description, counts and README paragraphs are read out. On Windows a label's words come from its value, so labels carry both |
+| Names that sound alike | #116 | "Latest repos" and so on in the sidebar; "Copy RID"; each delegate's copy button names the delegate; each copy button's description is the value it copies |
+| Status messages, errors and toasts were silent | #117 | The list header is a status ("Results for "sample": 12 results", "Searching…"); empty states and the fallback notice are statuses; search errors, README failures and toasts are alerts |
+
+## Known limits
+
+- **Up and Down from the search box.** The selection moves, but screen readers don't announce it, because the keyboard is still in the search box. Press Tab to move to the results list; there, Up and Down announce each result.
+- **Long READMEs** draw only the part near the view, so only that part is in the tree. Scroll to read further.
+- **README lists and tables** are read as their paragraphs, without "list" or "table".
+- **Announcements:** whether alerts and statuses are spoken when they appear depends on the screen reader. That needs checking by ear.
+
+## Checking again
+
+1. `cargo build`
+2. `python dev/mock_search.py` (the sample server)
+3. `powershell -File dev\a11y-tree.ps1 -Out target\a11y.txt`. Add `-Keys "Down,Down"` to move the selection first.
+4. Read `target\a11y.txt`: every control and every piece of text should have a name.
