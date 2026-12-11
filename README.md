@@ -18,19 +18,24 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - **Read** a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
 - **Read the README** of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, and links open in the browser.
 - **Copy** the RID, the web link or the `rad clone` command with one click.
-- **Clone with rad.** If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed.
 - **Open** any result on app.radicle.xyz.
 - **Select and copy** any text in the reading pane. Web addresses in it open in the browser.
 - **Keeps working when search is down** by asking a seed node instead. See [below](#when-the-search-service-is-down).
 - **Use it with the keyboard alone.** Every control is reachable with Tab. Screen readers get names, states and the text of each result and of the reading pane; see [accessibility](docs/accessibility.md).
 - **Light or dark**, following your system setting.
 - **Remembers** the window's size and position.
-- **See what you already have.** If you use Radicle, results whose repository is already on this computer say **On this computer**. Radar only lists the names in Radicle's storage folder (`$RAD_HOME/storage`, or `~/.radicle/storage`); it runs nothing and changes nothing.
 - **Save** results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
+- **Says when a newer version is out**, with a link to it. The sidebar shows the version you have.
+- **Explains itself the first time**, with a short welcome and a way to browse the latest repositories.
+
+If you use Radicle:
+
+- **See what you already have.** Results whose repository is already on this computer say **On this computer**. Radar only lists the names in Radicle's storage folder (`$RAD_HOME/storage`, or `~/.radicle/storage`); it runs nothing and changes nothing.
+- **Clone with rad.** If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed.
 
 ## Download
 
-Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest). The Intel Mac and Arm Linux builds start with the first release after 0.1.0.
+Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest). The latest release is 0.1.0. Everything merged since then comes with the next release: the version line and update notice, the welcome, the seed node list, the log file, **On this computer**, **Clone with rad**, the screen reader support, and the Intel Mac and Arm Linux builds. To use them now, [build Radar yourself](#build-and-run).
 
 | System | File | Then |
 | --- | --- | --- |
@@ -87,7 +92,7 @@ Platform notes:
 | `Ctrl K` (`Cmd K` on macOS) | Focus the search box and select its text |
 | `Ctrl C` / `Ctrl A` | Copy, or select all, in the reading pane or the search box |
 | `Enter` | Search now, without waiting for the pause |
-| `Up` / `Down` | Move through the results |
+| `Up` / `Down` | Move through the results. With a screen reader, Tab to the list first so each result is read out. |
 | `Ctrl O` | Open the selected result in the browser |
 | `Ctrl D` | Save or remove the selected result |
 | `Esc` | Close the reading pane |
@@ -112,7 +117,18 @@ Radar needs no configuration. These environment variables change its defaults:
 | `RAD_HOME` | Where Radicle keeps its files; Radar reads `storage` in it to mark what you already have. `rad` reads the same variable. | `~/.radicle` |
 | `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version. | On |
 
-Radar keeps two files: saved results in `~/.rad-meta-index.json`, and the window's size and position in `radar/window.json` inside your system's config folder. Warnings and errors go to `radar/radar.log` in your system's local data folder (on Windows `%LOCALAPPDATA%\radar\radar.log`). It is started again past 1 MB, keeping one older copy; attach its last lines to a bug report. Once a day Radar asks GitHub for the latest release (one request to `api.github.com`, nothing else sent) and shows a line in the sidebar when a newer version is out; the answer is kept in `radar/updates.json`, and **Don't check for new versions** under that line turns it off for good. To use other seed nodes without the variable, list them in `radar/seeds.txt` in the same folder, one address per line; `#` starts a comment. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
+Radar keeps these files. "Config" and "local data" are your system's folders: on Windows `%APPDATA%` and `%LOCALAPPDATA%`, on macOS `~/Library/Application Support`, on Linux `~/.config` and `~/.local/share`.
+
+| File | What it holds |
+| --- | --- |
+| `~/.rad-meta-index.json` | Saved results, shared with rad-meta. |
+| `radar/window.json` in config | The window's size and position. |
+| `radar/seeds.txt` in config | Optional: other seed nodes, one address per line; `#` starts a comment. The variable above overrides it. |
+| `radar/updates.json` in config | When Radar last checked for a new version, and what it found. |
+| `radar/welcomed` in config | Marks that the first-start welcome was shown. |
+| `radar/radar.log` in local data | Warnings and errors. It starts again past 1 MB, keeping one older copy (`radar.log.1`). Attach its last lines to a bug report. |
+
+Once a day Radar asks GitHub for the latest release: one request to `api.github.com`, with nothing else sent. When a newer version is out, a line in the sidebar says so; **Don't check for new versions** under that line turns the check off for good. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
 
 ### When the search service is down
 
@@ -134,7 +150,11 @@ The screenshot at the top of this page shows the fallback at work. Saved results
 | --- | --- |
 | `src/main.rs` | Starts the app and opens the window. |
 | `src/app.rs` | The window: title bar, sidebar, result list and reading pane. |
-| `src/api.rs` | API types, the query call and the local index, ported from rad-meta. Also the seed node calls: fallback search and repository detail. |
+| `src/api.rs` | API types, the query call and the local index, ported from rad-meta. Also the seed node calls: fallback search and repository detail, trying each node in turn. |
+| `src/local_node.rs` | A local Radicle install: which repositories it has, and cloning with `rad`. |
+| `src/updates.rs` | The daily check for a newer release. |
+| `src/log.rs` | The log file of warnings and errors. |
+| `src/old_files.rs` | Removes files that earlier versions left behind. |
 | `src/markdown.rs` | Markdown for READMEs and descriptions: parsing and layout. |
 | `src/selectable_text.rs` | Text in the reading pane that can be selected, copied and clicked. |
 | `src/text_input.rs` | The search box. Adapted from GPUI's `input` example. |
@@ -142,10 +162,11 @@ The screenshot at the top of this page shows the fallback at work. Saved results
 | `src/window_state.rs` | Saves and restores the window's size and position. |
 | `build.rs` | Puts the app icon into the Windows executable. |
 | `assets/` | The interface icons, the app icon (`dev/make_icon.py` draws it) and the Linux desktop entry. |
-| `dev/` | The sample search server and the screenshot script. |
+| `dev/` | The sample search server, the screenshot script and the screen reader tree script. |
+| `docs/` | Screenshots, the accessibility report, decisions (signing, `rad`), the dependency policy and past audits. |
 | `.github/workflows/` | The checks and the release build. |
 
-Run the tests with `cargo test`. They include tests that drive the whole window with simulated clicks and keys, against canned answers. Two tests talk to the real services and are skipped by default; run them with `cargo test -- --ignored`.
+Run the tests with `cargo test`. They include tests that drive the whole window with simulated clicks and keys, against canned answers. Other tests read the accessibility tree the way a screen reader does. Four tests talk to the real services (search, seed nodes, GitHub releases) and are skipped by default; run them with `cargo test -- --ignored`.
 
 ## Working offline
 
@@ -165,11 +186,11 @@ Every push and pull request is formatted, linted and tested on Windows, macOS an
 To release, set the version in `Cargo.toml`, merge that, and push the matching tag:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-`.github/workflows/release.yml` then checks that the tag is `v` plus the version in `Cargo.toml`, runs the tests, builds the three packages and attaches them, with a `SHA256SUMS` file, to a GitHub release with generated notes. If a run fails partway, re-run it: it updates the release that is there instead of failing. A Windows release build fails if the app icon can't be embedded.
+`.github/workflows/release.yml` then checks that the tag is `v` plus the version in `Cargo.toml`, runs the tests, builds the five packages (Windows x64, macOS Apple silicon and Intel, Linux x64 and Arm) and attaches them, with a `SHA256SUMS` file, to a GitHub release with generated notes. If a run fails partway, re-run it: it updates the release that is there instead of failing. A Windows release build fails if the app icon can't be embedded.
 
 The actions in the workflows are pinned to commit hashes, with their version in a comment, and `cargo-bundle` to a fixed version. Dependabot proposes updates to the actions.
 
