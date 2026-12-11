@@ -15,6 +15,7 @@ use crate::markdown;
 use crate::selectable_text::SelectableText;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
+use crate::updates;
 
 actions!(
     radar,
@@ -97,6 +98,7 @@ const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
 type SearchFn = dyn Fn(&str) -> Result<Vec<SearchResult>, api::SearchError> + Send + Sync;
 type FallbackFn = dyn Fn(&str) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
 type DetailFn = dyn Fn(&str) -> anyhow::Result<api::RepoDetail> + Send + Sync;
+type ReleaseFn = dyn Fn() -> anyhow::Result<updates::Release> + Send + Sync;
 
 /// Where Radar gets its data. The tests swap in canned answers.
 #[derive(Clone)]
@@ -107,6 +109,10 @@ pub struct Backend {
     /// Counts, delegate names and README for one repository.
     pub detail: Arc<DetailFn>,
     pub index_path: std::path::PathBuf,
+    /// The latest published release of Radar.
+    pub latest_release: Arc<ReleaseFn>,
+    /// Where the update check keeps its state. `None` turns the check off.
+    pub updates_path: Option<std::path::PathBuf>,
 }
 
 impl Backend {
@@ -117,6 +123,8 @@ impl Backend {
             fallback: Arc::new(api::seed_search),
             detail: Arc::new(api::repo_detail),
             index_path: LocalIndex::path(),
+            latest_release: Arc::new(updates::latest_release),
+            updates_path: updates::state_path(),
         }
     }
 }
@@ -216,6 +224,8 @@ pub struct Radar {
     /// Bumped on every selection change, so a pending detail load for a row
     /// the selection only passed through is dropped.
     detail_wait: u64,
+    /// A newer release of Radar, when one is out.
+    update: Option<updates::Release>,
     _input_events: Subscription,
     _appearance: Subscription,
 }
@@ -272,13 +282,76 @@ impl Radar {
             details: std::collections::HashMap::new(),
             detail_order: std::collections::VecDeque::new(),
             detail_wait: 0,
+            update: None,
             _input_events: input_events,
             _appearance: appearance,
         };
         if let Some(warning) = index_warning {
             this.show_toast_for(warning, INDEX_WARNING_TIME, cx);
         }
+        this.check_for_update(cx);
         this
+    }
+
+    // --- New releases ---
+
+    /// Shows a newer release already known, and asks GitHub again once a day.
+    /// A failed check says nothing and is tried again at the next start.
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.backend.updates_path.clone() else {
+            return;
+        };
+        let state = updates::UpdateState::load(&path);
+        self.update = state.newer().cloned();
+        if !state.due(updates::now()) {
+            return;
+        }
+        let latest = self.backend.latest_release.clone();
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move { latest() })
+                .await;
+            let Ok(release) = answer else {
+                return;
+            };
+            let state = updates::UpdateState {
+                checked_at: updates::now(),
+                latest: Some(release),
+                ..updates::UpdateState::load(&path)
+            };
+            if let Err(error) = state.save(&path) {
+                eprintln!(
+                    "Could not save the update check to {}: {error}",
+                    path.display()
+                );
+            }
+            this.update(cx, |this, cx| {
+                this.update = state.newer().cloned();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Stops the daily check for good, and hides the notice.
+    fn turn_off_update_check(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = &self.backend.updates_path {
+            let state = updates::UpdateState {
+                disabled: true,
+                ..updates::UpdateState::load(path)
+            };
+            if let Err(error) = state.save(path) {
+                eprintln!(
+                    "Could not save the update setting to {}: {error}",
+                    path.display()
+                );
+            }
+        }
+        self.update = None;
+        self.show_toast("Radar won't check for new versions", cx);
+        cx.notify();
     }
 
     // --- State changes ---
@@ -951,6 +1024,7 @@ impl Radar {
                         cx,
                     )),
             )
+            .children(self.render_update(cx))
             .child(
                 div()
                     .flex()
@@ -968,12 +1042,61 @@ impl Radar {
                             .child(div().text_xs().child("search.radicle.xyz"))
                             .child(
                                 div()
+                                    .debug_selector(|| "version".to_string())
                                     .text_size(px(10.))
                                     .text_color(theme::text_faint())
-                                    .child("Built with rad-meta and GPUI"),
+                                    .child(format!("Radar {}", updates::CURRENT)),
                             ),
                     ),
             )
+    }
+
+    /// A quiet line above the sidebar's foot when a newer release is out.
+    fn render_update(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let release = self.update.clone()?;
+        let link = |id: &'static str, label: String| {
+            div()
+                .id(id)
+                .debug_selector(move || id.to_string())
+                .control(Role::Link, label.clone())
+                .rounded_sm()
+                .cursor_pointer()
+                .child(label)
+        };
+        let url = release.url.clone();
+        Some(
+            div()
+                .mx_3()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded_lg()
+                .bg(theme::accent().opacity(0.1))
+                .border_1()
+                .border_color(theme::accent().opacity(0.3))
+                .text_xs()
+                .child(
+                    link(
+                        "update-available",
+                        format!("Radar {} is out", release.tag.trim_start_matches('v')),
+                    )
+                    .text_color(theme::accent())
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                )
+                .child(
+                    link("update-off", "Don't check for new versions".to_string())
+                        .text_size(px(10.))
+                        .text_color(theme::text_faint())
+                        .hover(|style| style.text_color(theme::text()))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.turn_off_update_check(cx)
+                        })),
+                ),
+        )
     }
 
     fn nav_item(
@@ -1854,10 +1977,8 @@ impl Radar {
             .items_start()
             .gap_2()
             .text_color(theme::text_faint())
-            .child(format!(
-                "Could not load the README from {}.",
-                api::seed_host()
-            ))
+            // The reason names the node, or each node tried.
+            .child("Could not load the README.")
             .child(div().text_xs().child(reason.to_string()))
             .child(
                 button("retry-detail", "icons/refresh.svg", "Retry").on_click(cx.listener(
@@ -2485,7 +2606,100 @@ mod ui_tests {
                 std::process::id(),
                 NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
             )),
+            latest_release: Arc::new(|| {
+                Ok(updates::Release {
+                    tag: format!("v{}", updates::CURRENT),
+                    url: "https://github.com/d1dac0/radar/releases/tag/current".to_string(),
+                })
+            }),
+            updates_path: Some(std::env::temp_dir().join(format!(
+                "radar-test-updates-{}-{}.json",
+                std::process::id(),
+                NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
+            ))),
         }
+    }
+
+    fn release(tag: &str) -> updates::Release {
+        updates::Release {
+            tag: tag.to_string(),
+            url: format!("https://github.com/d1dac0/radar/releases/tag/{tag}"),
+        }
+    }
+
+    #[gpui::test]
+    fn the_version_is_shown_and_a_newer_release_is_announced(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.latest_release = Arc::new(|| Ok(release("v99.0.0")));
+        let path = backend.updates_path.clone().unwrap();
+        let (view, cx) = open("", backend, cx);
+        assert!(cx.debug_bounds("version").is_some());
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.update.as_ref().map(|r| r.tag.as_str()),
+                Some("v99.0.0")
+            )
+        });
+        click("update-available", cx);
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/d1dac0/radar/releases/tag/v99.0.0")
+        );
+        // The answer is kept, so the next start doesn't ask again today.
+        let state = updates::UpdateState::load(&path);
+        assert!(!state.due(updates::now()));
+        std::fs::remove_file(path).ok();
+    }
+
+    #[gpui::test]
+    fn the_same_version_or_a_failed_check_shows_nothing(cx: &mut TestAppContext) {
+        let backend_same = backend(&Arc::new(AtomicBool::new(true)));
+        let same_path = backend_same.updates_path.clone().unwrap();
+        let (view, cx2) = open("", backend_same, cx);
+        view.read_with(cx2, |this, _| assert!(this.update.is_none()));
+        assert!(cx2.debug_bounds("update-available").is_none());
+        std::fs::remove_file(same_path).ok();
+
+        let mut failing = backend(&Arc::new(AtomicBool::new(true)));
+        failing.latest_release = Arc::new(|| anyhow::bail!("Could not reach GitHub"));
+        let path = failing.updates_path.clone().unwrap();
+        let (view, cx) = open("", failing, cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.update.is_none());
+            assert!(this.toast.is_none());
+        });
+        // Nothing is recorded, so the next start tries again.
+        assert!(!path.exists());
+    }
+
+    #[gpui::test]
+    fn the_check_can_be_turned_off(cx: &mut TestAppContext) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.latest_release = Arc::new({
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(release("v99.0.0"))
+            }
+        });
+        let path = backend.updates_path.clone().unwrap();
+        let (view, cx) = open("", backend.clone(), cx);
+        click("update-off", cx);
+        view.read_with(cx, |this, _| assert!(this.update.is_none()));
+        let state = updates::UpdateState::load(&path);
+        assert!(state.disabled);
+        // A later start neither asks nor shows the release it knew about.
+        let state = updates::UpdateState {
+            checked_at: 0,
+            ..state
+        };
+        state.save(&path).unwrap();
+        let (view, cx) = cx.add_window_view(|window, cx| Radar::new("", backend, window, cx));
+        settle(cx);
+        view.read_with(cx, |this, _| assert!(this.update.is_none()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        std::fs::remove_file(path).ok();
     }
 
     /// Lets the debounce, the background work and the redraw finish.

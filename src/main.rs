@@ -9,6 +9,7 @@ mod old_files;
 mod selectable_text;
 mod text_input;
 mod theme;
+mod updates;
 mod window_state;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
