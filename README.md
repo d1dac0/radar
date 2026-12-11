@@ -6,9 +6,9 @@ A desktop app for searching [Radicle](https://radicle.xyz) repositories, issues 
 
 Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the search logic from [rad-meta](https://github.com/killerdevildog/rad-meta), a command-line tool for the [search.radicle.xyz](https://search.radicle.xyz) API.
 
-![Radar showing search results and the reading pane](docs/screenshot.png)
+![Radar showing search results on the left and a repository with its README on the right](docs/screenshot.png)
 
-*The screenshot uses the sample data from `dev/mock_search.py`.*
+*Real data from the Radicle network, on a day the search service was down and Radar was answering from a seed node.*
 
 ## What it does
 
@@ -19,13 +19,16 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - **Read the README** of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, and links open in the browser.
 - **Copy** the RID, the web link or the `rad clone` command with one click.
 - **Open** any result on app.radicle.xyz.
+- **Select and copy** any text in the reading pane. Web addresses in it open in the browser.
+- **Keeps working when search is down** by asking a seed node instead. See [below](#when-the-search-service-is-down).
+- **Use it with the keyboard alone.** Every control is reachable with Tab and has a name for screen readers.
 - **Light or dark**, following your system setting.
 - **Remembers** the window's size and position.
 - **Save** results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
 
 ## Download
 
-Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest).
+Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest). Builds appear there once the first version is tagged; until then, build it yourself as described below.
 
 | System | File | Then |
 | --- | --- | --- |
@@ -71,13 +74,23 @@ Platform notes:
 | `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list and the buttons |
 | `Enter` or `Space` | Press the focused control |
 
-## Configuration
+## Light and dark
 
 ![Radar in the light theme, showing a repository and its README](docs/light.png)
 
-Radar follows the system's light or dark setting. Set `RADAR_THEME` to `light` or `dark` to choose one yourself.
+Radar follows the system's light or dark setting and switches when you change it.
 
-Set `RADICLE_SEARCH_BASE_URL` to point Radar at a different search server. The default is `https://search.radicle.xyz`. rad-meta reads the same variable.
+## Configuration
+
+Radar needs no configuration. These environment variables change its defaults:
+
+| Variable | What it does | Default |
+| --- | --- | --- |
+| `RADICLE_SEARCH_BASE_URL` | The search server. rad-meta reads the same variable. | `https://search.radicle.xyz` |
+| `RADICLE_SEED_BASE_URL` | The seed node used for READMEs, delegate names and the fallback search. | `https://iris.radicle.xyz` |
+| `RADAR_THEME` | `light` or `dark`, in place of the system setting. | Follows the system |
+
+Radar keeps two files: saved results in `~/.rad-meta-index.json`, and the window's size and position in `radar/window.json` inside your system's config folder.
 
 ### When the search service is down
 
@@ -89,23 +102,24 @@ search.radicle.xyz is the only search service for Radicle. If it does not answer
 - The fallback covers repositories only, so the Issues and Patches tabs and the Latest issues and Latest patches views are hidden until search is back.
 - Radar goes back to the search service by itself after two minutes, or when you click **Try search again**.
 
-![Radar showing repositories from the seed node, with the fallback banner](docs/fallback.png)
-
-The seed node is `https://iris.radicle.xyz`. Set `RADICLE_SEED_BASE_URL` to use another one. Saved results work offline either way.
+The screenshot at the top of this page shows the fallback at work. Saved results work offline either way.
 
 ## Project layout
 
 | File | Purpose |
 | --- | --- |
+| `src/main.rs` | Starts the app and opens the window. |
+| `src/app.rs` | The window: title bar, sidebar, result list and reading pane. |
 | `src/api.rs` | API types, the query call and the local index, ported from rad-meta. Also the seed node calls: fallback search and repository detail. |
-| `src/app.rs` | The window: sidebar, result list and reading pane. |
-| `src/text_input.rs` | The search box. Adapted from GPUI's `input` example. |
 | `src/markdown.rs` | Markdown for READMEs and descriptions: parsing and layout. |
 | `src/selectable_text.rs` | Text in the reading pane that can be selected, copied and clicked. |
+| `src/text_input.rs` | The search box. Adapted from GPUI's `input` example. |
 | `src/theme.rs` | The dark and light palettes, and the icons compiled into the binary. |
-| `build.rs` | Puts the app icon into the Windows executable. |
-| `assets/app/` | The app icon (`dev/make_icon.py` draws it) and the Linux desktop entry. |
 | `src/window_state.rs` | Saves and restores the window's size and position. |
+| `build.rs` | Puts the app icon into the Windows executable. |
+| `assets/` | The interface icons, the app icon (`dev/make_icon.py` draws it) and the Linux desktop entry. |
+| `dev/` | The sample search server and the screenshot script. |
+| `.github/workflows/` | The checks and the release build. |
 
 Run the tests with `cargo test`. They include tests that drive the whole window with simulated clicks and keys, against canned answers. Two tests talk to the real services and are skipped by default; run them with `cargo test -- --ignored`.
 
@@ -118,7 +132,7 @@ python dev/mock_search.py
 RADICLE_SEARCH_BASE_URL=http://127.0.0.1:47821 cargo run -- sample
 ```
 
-On Windows, `dev\screenshot.ps1` starts the app against that server and saves a picture of its window.
+On Windows, `dev\screenshot.ps1` starts the app against that server and saves a picture of its window. The window opens without keyboard focus and closes once the picture is saved.
 
 ## Checks and releases
 
