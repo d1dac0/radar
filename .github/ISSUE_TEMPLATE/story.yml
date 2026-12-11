@@ -1,0 +1,24 @@
+name: Story
+description: Something a user should be able to do
+labels: [story]
+body:
+  - type: textarea
+    id: story
+    attributes:
+      label: User story
+      description: As a ..., I want ..., so that ...
+    validations:
+      required: true
+  - type: textarea
+    id: criteria
+    attributes:
+      label: Acceptance criteria
+      description: A checklist of what must be true when this is done.
+      value: "- [ ] "
+    validations:
+      required: true
+  - type: input
+    id: epic
+    attributes:
+      label: Epic
+      description: The epic this belongs to, for example #4.
