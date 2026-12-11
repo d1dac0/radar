@@ -241,6 +241,7 @@ icons!(
     "copy",
     "link",
     "terminal",
+    "download",
     "seed",
     "clock",
     "user",

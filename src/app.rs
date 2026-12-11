@@ -101,6 +101,7 @@ type FallbackFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::FallbackAnsw
 type DetailFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::RepoDetail> + Send + Sync;
 type ReleaseFn = dyn Fn() -> anyhow::Result<updates::Release> + Send + Sync;
 type LocalReposFn = dyn Fn() -> std::collections::HashSet<String> + Send + Sync;
+type CloneFn = dyn Fn(&str, &std::path::Path) -> anyhow::Result<std::path::PathBuf> + Send + Sync;
 
 /// Where Radar gets its data. The tests swap in canned answers.
 #[derive(Clone)]
@@ -119,6 +120,8 @@ pub struct Backend {
     pub welcome_path: Option<std::path::PathBuf>,
     /// Repository ids the local Radicle node already has.
     pub local_repos: Arc<LocalReposFn>,
+    /// Clones a repository into a folder with `rad`; `None` without `rad`.
+    pub clone: Option<Arc<CloneFn>>,
 }
 
 impl Backend {
@@ -133,6 +136,11 @@ impl Backend {
             updates_path: updates::state_path(),
             welcome_path: dirs::config_dir().map(|dir| dir.join("radar").join("welcomed")),
             local_repos: Arc::new(crate::local_node::local_repos),
+            clone: crate::local_node::find_rad().map(|rad| {
+                Arc::new(move |rid: &str, dir: &std::path::Path| {
+                    crate::local_node::clone(&rad, rid, dir)
+                }) as Arc<CloneFn>
+            }),
         }
     }
 }
@@ -246,6 +254,8 @@ pub struct Radar {
     detail_cancels: std::collections::HashMap<String, api::Cancel>,
     /// Repository ids the local Radicle node has, marked "On this computer".
     local: std::collections::HashSet<String>,
+    /// Clones started from the reading pane, by repository id.
+    clones: std::collections::HashMap<String, CloneState>,
     _input_events: Subscription,
     _appearance: Subscription,
     _activation: gpui::Subscription,
@@ -319,6 +329,7 @@ impl Radar {
             search_cancel: api::Cancel::default(),
             detail_cancels: std::collections::HashMap::new(),
             local: std::collections::HashSet::new(),
+            clones: std::collections::HashMap::new(),
             _input_events: input_events,
             _appearance: appearance,
             _activation: activation,
@@ -350,6 +361,121 @@ impl Radar {
             .ok();
         })
         .detach();
+    }
+
+    /// Asks for a folder, then clones the repository into it with `rad`.
+    fn pick_and_clone(&mut self, rid: String, cx: &mut Context<Self>) {
+        if self.backend.clone.is_none() || self.clones.get(&rid) == Some(&CloneState::Running) {
+            return;
+        }
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Clone here".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let dir = match picked.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Err(error)) => {
+                    log::error(format!("Could not open the folder picker: {error:#}"));
+                    None
+                }
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                this.update(cx, |this, cx| this.start_clone(rid, dir, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Clones `rid` into `dir` off the UI thread; one clone per repository.
+    fn start_clone(&mut self, rid: String, dir: std::path::PathBuf, cx: &mut Context<Self>) {
+        let Some(clone) = self.backend.clone.clone() else {
+            return;
+        };
+        if self.clones.get(&rid) == Some(&CloneState::Running) {
+            return;
+        }
+        self.clones.insert(rid.clone(), CloneState::Running);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn({
+                    let rid = rid.clone();
+                    async move { clone(&rid, &dir) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let state = match outcome {
+                    Ok(path) => {
+                        this.refresh_local(cx);
+                        CloneState::Done(path)
+                    }
+                    Err(error) => {
+                        log::error(format!("Could not clone {rid}: {error:#}"));
+                        CloneState::Failed(format!("{error:#}"))
+                    }
+                };
+                this.clones.insert(rid, state);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The Clone button and what the last clone of `rid` did.
+    fn render_clone(&self, rid: &str, cx: &mut Context<Self>) -> Option<Div> {
+        self.backend.clone.as_ref()?;
+        let state = self.clones.get(rid);
+        let status = match state {
+            Some(CloneState::Running) => {
+                Some(("Cloning…".to_string(), theme::text_dim(), Role::Status))
+            }
+            Some(CloneState::Done(path)) => Some((
+                format!("Cloned into {}", path.display()),
+                theme::text_dim(),
+                Role::Status,
+            )),
+            Some(CloneState::Failed(why)) => {
+                Some((format!("Clone failed: {why}"), theme::danger(), Role::Alert))
+            }
+            None => None,
+        };
+        let running = state == Some(&CloneState::Running);
+        let rid = rid.to_string();
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .when(!running, |el| {
+                    el.child(
+                        button("clone-rad", "icons/download.svg", "Clone with rad…").on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.pick_and_clone(rid.clone(), cx)
+                            }),
+                        ),
+                    )
+                })
+                .when_some(status, |el, (text, color, role)| {
+                    el.child(
+                        div()
+                            .id("clone-status")
+                            .debug_selector(|| "clone-status".to_string())
+                            .role(role)
+                            .aria_label(text.clone())
+                            .flex_1()
+                            .text_xs()
+                            .text_color(color)
+                            .child(text),
+                    )
+                }),
+        )
     }
 
     fn is_local(&self, result: &SearchResult) -> bool {
@@ -2021,6 +2147,7 @@ impl Radar {
                     "Clone command",
                     cx,
                 ));
+                extras = extras.children(self.render_clone(&rid, cx));
                 let head = detail
                     .as_ref()
                     .and_then(|d| d.head.clone())
@@ -2578,6 +2705,14 @@ fn lower_first(text: &str) -> String {
     }
 }
 
+/// A clone started from the reading pane.
+#[derive(Clone, Debug, PartialEq)]
+enum CloneState {
+    Running,
+    Done(std::path::PathBuf),
+    Failed(String),
+}
+
 /// "On this computer": the local Radicle node has this repository.
 fn local_badge() -> Div {
     div()
@@ -2985,6 +3120,7 @@ mod ui_tests {
             ))),
             welcome_path: None,
             local_repos: Arc::new(std::collections::HashSet::new),
+            clone: None,
         }
     }
 
@@ -3150,6 +3286,109 @@ mod ui_tests {
                 .unwrap()
                 .starts_with("The search did not go through.")
         );
+    }
+
+    #[gpui::test]
+    fn without_rad_there_is_no_clone_button(cx: &mut TestAppContext) {
+        let (_view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        assert!(cx.debug_bounds("clone-rad").is_none());
+    }
+
+    #[gpui::test]
+    fn clone_asks_for_a_folder_then_runs_rad_there(cx: &mut TestAppContext) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.clone = Some(Arc::new({
+            let calls = calls.clone();
+            move |rid: &str, dir: &std::path::Path| {
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((rid.to_string(), dir.to_path_buf()));
+                Ok(dir.join("alpha"))
+            }
+        }));
+        let (view, cx) = open("alpha", backend, cx);
+        click("clone-rad", cx);
+        assert!(cx.did_prompt_for_paths());
+        let folder = std::path::PathBuf::from("projects");
+        cx.simulate_path_prompt_response({
+            let folder = folder.clone();
+            move |options| {
+                assert!(options.directories && !options.files && !options.multiple);
+                Some(vec![folder])
+            }
+        });
+        settle(cx);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [("rad:zalpha".to_string(), folder.clone())]
+        );
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.clones.get("rad:zalpha"),
+                Some(&CloneState::Done(folder.join("alpha")))
+            )
+        });
+        assert!(cx.debug_bounds("clone-status").is_some());
+        assert!(cx.debug_bounds("clone-rad").is_some());
+        let status = spoken(&a11y(cx), r#"Name("clone-status")"#);
+        assert_eq!(status["role"], "Status");
+        assert_eq!(
+            status["label"],
+            format!("Cloned into {}", folder.join("alpha").display())
+        );
+    }
+
+    #[gpui::test]
+    fn a_cancelled_folder_picker_clones_nothing(cx: &mut TestAppContext) {
+        let ran = Arc::new(AtomicBool::new(false));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.clone = Some(Arc::new({
+            let ran = ran.clone();
+            move |_: &str, dir: &std::path::Path| {
+                ran.store(true, Ordering::SeqCst);
+                Ok(dir.to_path_buf())
+            }
+        }));
+        let (view, cx) = open("alpha", backend, cx);
+        click("clone-rad", cx);
+        cx.simulate_path_prompt_response(|_| None);
+        settle(cx);
+        assert!(!ran.load(Ordering::SeqCst));
+        view.read_with(cx, |this, _| assert!(this.clones.is_empty()));
+    }
+
+    #[gpui::test]
+    fn a_failed_clone_says_why_and_only_one_runs_at_a_time(cx: &mut TestAppContext) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.clone = Some(Arc::new({
+            let runs = runs.clone();
+            move |_: &str, _: &std::path::Path| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("rad clone failed: no seeds found")
+            }
+        }));
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| {
+            this.start_clone("rad:zalpha".into(), "a".into(), cx);
+            // A second start while the first runs is ignored.
+            this.start_clone("rad:zalpha".into(), "b".into(), cx);
+            assert_eq!(this.clones.get("rad:zalpha"), Some(&CloneState::Running));
+        });
+        assert!(cx.debug_bounds("clone-rad").is_none());
+        settle(cx);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.clones.get("rad:zalpha"),
+                Some(&CloneState::Failed(
+                    "rad clone failed: no seeds found".into()
+                ))
+            )
+        });
+        assert!(cx.debug_bounds("clone-rad").is_some());
     }
 
     #[gpui::test]

@@ -18,6 +18,7 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - **Read** a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
 - **Read the README** of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, and links open in the browser.
 - **Copy** the RID, the web link or the `rad clone` command with one click.
+- **Clone with rad.** If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed.
 - **Open** any result on app.radicle.xyz.
 - **Select and copy** any text in the reading pane. Web addresses in it open in the browser.
 - **Keeps working when search is down** by asking a seed node instead. See [below](#when-the-search-service-is-down).
@@ -29,15 +30,17 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 
 ## Download
 
-Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest). Builds appear there once the first version is tagged; until then, build it yourself as described below.
+Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest). The Intel Mac and Arm Linux builds start with the first release after 0.1.0.
 
 | System | File | Then |
 | --- | --- | --- |
 | Windows | `radar-windows-x64.zip` | Unzip and run `radar.exe`. |
 | macOS (Apple silicon) | `radar-macos-arm64.zip` | Unzip and open `Radar.app`. It is not signed, so the first time right-click it and choose **Open**. |
-| Linux | `radar-linux-x64.tar.gz` | Unpack and run `./radar`. `radar.desktop` and `radar.png` are there for a menu entry. |
+| macOS (Intel) | `radar-macos-x64.zip` | As above. |
+| Linux (x64) | `radar-linux-x64.tar.gz` | Unpack and run `./radar`. `radar.desktop` and `radar.png` are there for a menu entry. |
+| Linux (Arm, 64-bit) | `radar-linux-arm64.tar.gz` | As above. |
 
-The builds are not signed, so Windows and macOS warn the first time you open them:
+The builds are not signed ([why](docs/signing.md)), so Windows and macOS warn the first time you open them:
 
 - **Windows:** SmartScreen says it protected your PC. Click **More info**, then **Run anyway**.
 - **macOS:** right-click `Radar.app` and choose **Open**, then **Open** again. Or, after the first warning, allow it in System Settings, Privacy & Security.
