@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context,
-    Div, Entity, Focusable, FontWeight, Hsla, KeyBinding, ScrollHandle, SharedString, Stateful,
-    Subscription, Svg, WeakEntity, Window, actions, div, linear_color_stop, linear_gradient,
-    prelude::*, pulsating_between, px, svg,
+    Div, Entity, Focusable, FontWeight, Hsla, KeyBinding, Role, ScrollHandle, SharedString,
+    Stateful, Subscription, Svg, WeakEntity, Window, WindowControlArea, actions, div,
+    linear_color_stop, linear_gradient, prelude::*, pulsating_between, px, svg,
 };
 
 use crate::api::{self, Kind, LocalIndex, SearchResult};
@@ -25,6 +25,8 @@ actions!(
         FocusSearch,
         OpenSelected,
         ToggleSaved,
+        FocusNext,
+        FocusPrevious,
     ]
 );
 
@@ -34,6 +36,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", SelectNext, context),
         KeyBinding::new("up", SelectPrevious, context),
         KeyBinding::new("escape", ClearSelection, context),
+        KeyBinding::new("tab", FocusNext, context),
+        KeyBinding::new("shift-tab", FocusPrevious, context),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-k"
@@ -68,6 +72,11 @@ const SUGGESTIONS: [&str; 5] = ["heartwood", "radicle", "rust", "nix", "zig"];
 const DEBOUNCE: Duration = Duration::from_millis(320);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
 /// After a failed search, go straight to the fallback for this long.
+/// Whether Radar draws the title bar itself, in place of the system's.
+pub const CUSTOM_TITLEBAR: bool = cfg!(any(target_os = "windows", target_os = "macos"));
+const SIDEBAR_WIDTH: f32 = 236.;
+const TITLEBAR_HEIGHT: f32 = 32.;
+
 const SEARCH_RETRY_AFTER: Duration = Duration::from_secs(120);
 /// How long the full fallback notice stays before it shrinks to one line.
 const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
@@ -687,7 +696,7 @@ impl Radar {
             0
         };
         div()
-            .w(px(236.))
+            .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -821,6 +830,7 @@ impl Radar {
         div()
             .id(id)
             .debug_selector(|| id.to_string())
+            .control(Role::Button, label)
             .flex()
             .items_center()
             .gap_2()
@@ -881,6 +891,14 @@ impl Radar {
             }
             Status::Ready => div()
                 .id("results")
+                .debug_selector(|| "results".to_string())
+                .control(Role::List, "Results")
+                // Enter on the list opens the first result; Up and Down move.
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    if matches!(event, ClickEvent::Keyboard(_)) && this.selected.is_none() {
+                        this.move_selection(1, cx);
+                    }
+                }))
                 .flex_1()
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
@@ -942,6 +960,7 @@ impl Radar {
                                 div()
                                     .id("notice-show")
                                     .debug_selector(|| "notice-show".to_string())
+                                    .control(Role::Button, "Show the fallback notice")
                                     .flex_shrink_0()
                                     .cursor_pointer()
                                     .text_color(theme::kind_color(Kind::Issue))
@@ -981,6 +1000,8 @@ impl Radar {
             div()
                 .id(id)
                 .debug_selector(|| id.to_string())
+                .control(Role::Link, label)
+                .rounded_sm()
                 .text_color(theme::accent())
                 .cursor_pointer()
                 .hover(|style| style.text_color(theme::text()))
@@ -1034,6 +1055,7 @@ impl Radar {
                         frame()
                             .id("notice-compact")
                             .debug_selector(|| "notice-compact".to_string())
+                            .control(Role::Button, "Show the whole notice")
                             .py(px(5.))
                             .items_center()
                             .cursor_pointer()
@@ -1106,6 +1128,7 @@ impl Radar {
         div()
             .id(id)
             .debug_selector(|| id.to_string())
+            .control(Role::Tab, label)
             .flex()
             .items_center()
             .gap(px(6.))
@@ -1390,12 +1413,12 @@ impl Radar {
             )
             .child(div().flex_1())
             .child(
-                icon_button("previous", "icons/up.svg").on_click(
+                icon_button("previous", "icons/up.svg", "Previous result").on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.move_selection(-1, cx)),
                 ),
             )
             .child(
-                icon_button("next", "icons/down.svg").on_click(
+                icon_button("next", "icons/down.svg", "Next result").on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.move_selection(1, cx)),
                 ),
             );
@@ -1664,6 +1687,7 @@ impl Radar {
     ) -> Stateful<Div> {
         div()
             .id(id)
+            .control(Role::Button, format!("Copy {}", what.to_lowercase()))
             .flex()
             .items_center()
             .gap_3()
@@ -1725,17 +1749,29 @@ impl Render for Radar {
                 this.input
                     .update(cx, |input, cx| input.select_everything(window, cx));
             }))
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
             .on_action(cx.listener(|this, _: &ToggleSaved, _, cx| this.toggle_saved(cx)))
             .relative()
             .size_full()
             .flex()
+            .flex_col()
             .bg(theme::bg())
             .text_color(theme::text())
             .text_size(px(13.))
-            .child(self.render_sidebar(cx))
-            .child(self.render_list(&visible, cx))
-            .child(self.render_detail(cx))
+            .when(CUSTOM_TITLEBAR && !window.is_fullscreen(), |el| {
+                el.child(render_titlebar(window))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.render_sidebar(cx))
+                    .child(self.render_list(&visible, cx))
+                    .child(self.render_detail(cx)),
+            )
             .when_some(self.toast.clone(), |el, message| {
                 el.child(
                     div()
@@ -1784,10 +1820,114 @@ fn toolbar() -> Div {
         .border_color(theme::border())
 }
 
+/// The strip at the top of the window that stands in for the system title
+/// bar: it drags the window, and on Windows carries the three window buttons.
+/// macOS draws its own buttons over the left end.
+fn render_titlebar(window: &Window) -> Stateful<Div> {
+    let caption = |id: &'static str, icon_path: &'static str, area: WindowControlArea| {
+        let close = area == WindowControlArea::Close;
+        div()
+            .id(id)
+            .debug_selector(|| id.to_string())
+            .occlude()
+            .w(px(46.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |style| {
+                if close {
+                    style.bg(gpui::rgb(0xe81123))
+                } else {
+                    style.bg(theme::hover())
+                }
+            })
+            .window_control_area(area)
+            .child(icon(icon_path, 14., theme::text_dim()))
+    };
+    div()
+        .id("titlebar")
+        .debug_selector(|| "titlebar".to_string())
+        .h(px(TITLEBAR_HEIGHT))
+        .flex_shrink_0()
+        .flex()
+        .window_control_area(WindowControlArea::Drag)
+        // macOS zooms or minimises on a double-click, as the user has it set.
+        .when(cfg!(target_os = "macos"), |el| {
+            el.on_click(|event, window, _| {
+                if event.click_count() == 2 {
+                    window.titlebar_double_click();
+                }
+            })
+        })
+        .child(
+            // The part over the sidebar takes the sidebar's colour, so the
+            // two read as one piece.
+            div()
+                .w(px(SIDEBAR_WIDTH))
+                .h_full()
+                .flex_shrink_0()
+                .bg(theme::sidebar_top())
+                .border_r_1()
+                .border_color(theme::border()),
+        )
+        .child(div().flex_1().h_full())
+        .when(cfg!(target_os = "windows"), |el| {
+            el.child(caption(
+                "window-minimize",
+                "icons/win-minimize.svg",
+                WindowControlArea::Min,
+            ))
+            .child(if window.is_maximized() {
+                caption(
+                    "window-restore",
+                    "icons/win-restore.svg",
+                    WindowControlArea::Max,
+                )
+            } else {
+                caption(
+                    "window-maximize",
+                    "icons/win-maximize.svg",
+                    WindowControlArea::Max,
+                )
+            })
+            .child(caption(
+                "window-close",
+                "icons/win-close.svg",
+                WindowControlArea::Close,
+            ))
+        })
+}
+
+/// Makes a control reachable with Tab, ringed when the keyboard focuses it,
+/// and named for assistive tools.
+trait Control {
+    fn control(self, role: Role, name: impl Into<SharedString>) -> Self;
+}
+
+impl Control for Stateful<Div> {
+    fn control(self, role: Role, name: impl Into<SharedString>) -> Self {
+        self.tab_index(0)
+            .role(role)
+            .aria_label(name)
+            .focus_visible(|mut style| {
+                style.box_shadow = Some(vec![gpui::BoxShadow {
+                    color: theme::accent(),
+                    offset: gpui::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    inset: false,
+                }]);
+                style
+            })
+    }
+}
+
 fn button(id: &'static str, icon_path: &'static str, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(|| id.to_string())
+        .control(Role::Button, label)
         .flex()
         .items_center()
         .gap(px(6.))
@@ -1801,10 +1941,11 @@ fn button(id: &'static str, icon_path: &'static str, label: &'static str) -> Sta
         .child(label)
 }
 
-fn icon_button(id: &'static str, icon_path: &'static str) -> Stateful<Div> {
+fn icon_button(id: &'static str, icon_path: &'static str, name: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(|| id.to_string())
+        .control(Role::Button, name)
         .size(px(28.))
         .flex()
         .items_center()
@@ -2160,6 +2301,15 @@ mod ui_tests {
         settle(cx);
     }
 
+    /// Presses and releases Enter. A focused control clicks on the release.
+    fn press_enter(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        settle(cx);
+    }
+
     fn command(key: &str) -> String {
         format!(
             "{}-{key}",
@@ -2307,6 +2457,29 @@ mod ui_tests {
             assert!(this.stale.is_none());
         });
         assert!(cx.debug_bounds("retry").is_some());
+    }
+
+    #[gpui::test]
+    fn tab_reaches_the_sidebar_the_tabs_and_the_list(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |this, _| assert_eq!(this.selected, None));
+
+        // From the search box: five sidebar entries, then All and Repos.
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab");
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert!(this.filter == Some(Kind::Repo)));
+        // Past Issues and Patches to the list.
+        cx.simulate_keystrokes("tab tab tab");
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(0)));
+        cx.simulate_keystrokes("down");
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
+
+        // Back to the sidebar, to Saved.
+        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab shift-tab");
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert!(this.view == View::Saved));
     }
 
     #[gpui::test]

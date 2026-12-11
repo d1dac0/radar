@@ -56,6 +56,8 @@ Platform notes:
 | `Ctrl O` | Open the selected result in the browser |
 | `Ctrl D` | Save or remove the selected result |
 | `Esc` | Close the reading pane |
+| `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list and the buttons |
+| `Enter` or `Space` | Press the focused control |
 
 ## Configuration
 
