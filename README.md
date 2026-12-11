@@ -18,6 +18,7 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - **Read** a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
 - **Read the README** of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, and links open in the browser.
 - **Copy** the RID, the web link or the `rad clone` command with one click.
+- **Clone with rad.** If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed.
 - **Open** any result on app.radicle.xyz.
 - **Select and copy** any text in the reading pane. Web addresses in it open in the browser.
 - **Keeps working when search is down** by asking a seed node instead. See [below](#when-the-search-service-is-down).
