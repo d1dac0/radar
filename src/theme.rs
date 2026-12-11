@@ -43,6 +43,11 @@ pub fn text_dim() -> Hsla {
 pub fn text_faint() -> Hsla {
     rgb(0x6c6e82).into()
 }
+/// Inline code inside running text.
+pub fn code_text() -> Hsla {
+    rgb(0xc9b8ff).into()
+}
+
 pub fn accent() -> Hsla {
     rgb(0x8b7bff).into()
 }

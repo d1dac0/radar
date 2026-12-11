@@ -24,6 +24,9 @@ public static class RadarWin {
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root "target\debug\radar.exe"
 $env:RADICLE_SEARCH_BASE_URL = $BaseUrl
+# Opens the window without keyboard focus, so it does not take over typing.
+# The window closes by itself once the picture is saved.
+$env:RADAR_BACKGROUND = "1"
 $arguments = @()
 if ($Query) { $arguments = @($Query) }
 if ($arguments.Count -gt 0) {

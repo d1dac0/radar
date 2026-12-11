@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::api::{self, Kind, LocalIndex, SearchResult};
+use crate::markdown;
 use crate::selectable_text::SelectableText;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
@@ -160,7 +161,11 @@ pub struct Radar {
     notice_generation: u64,
     /// The reading pane's selectable title and description.
     detail_title: Entity<SelectableText>,
-    detail_body: Entity<SelectableText>,
+    /// The description, as formatted Markdown.
+    detail_body: Vec<markdown::Node>,
+    /// The README of the repository named in `readme_for`.
+    readme: Vec<markdown::Node>,
+    readme_for: Option<String>,
     /// Which result those two currently hold.
     detail_key: Option<String>,
     /// Extra repository data from the seed node, by RID, kept for the session.
@@ -204,7 +209,9 @@ impl Radar {
             outage_announced: false,
             notice_generation: 0,
             detail_title: cx.new(|cx| SelectableText::new("detail-title", window, cx)),
-            detail_body: cx.new(|cx| SelectableText::new("detail-body", window, cx)),
+            detail_body: Vec::new(),
+            readme: Vec::new(),
+            readme_for: None,
             detail_key: None,
             details: std::collections::HashMap::new(),
             _input_events: input_events,
@@ -347,26 +354,53 @@ impl Radar {
 
     /// Puts the selected result's title and description into the reading
     /// pane's selectable text blocks.
-    fn sync_detail(&mut self, cx: &mut Context<Self>) {
+    fn sync_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.selected_result().map(SearchResult::index_key);
-        if key == self.detail_key {
+        if key != self.detail_key {
+            let (title, body) = match self.selected_result() {
+                Some(result) => (result.title().to_string(), result.description().to_string()),
+                None => (String::new(), String::new()),
+            };
+            self.detail_title
+                .update(cx, |text, cx| text.set_text(title, cx));
+            self.detail_body = markdown::build(
+                &markdown::parse(&body, markdown::RawHtml::AsText),
+                window,
+                cx,
+            );
+            self.detail_key = key;
+            if let Some(SearchResult::Repo(repo)) = self.selected_result() {
+                self.load_detail(repo.rid.clone(), cx);
+            }
+        }
+        self.sync_readme(window, cx);
+    }
+
+    /// Builds the README view once the selected repository's detail is in.
+    fn sync_readme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rid = match self.selected_result() {
+            Some(SearchResult::Repo(repo)) => Some(repo.rid.clone()),
+            _ => None,
+        };
+        if rid == self.readme_for {
             return;
         }
-        let (title, body) = match self.selected_result() {
-            Some(result) => (
-                result.title().to_string(),
-                readable_text(result.description(), 6000),
-            ),
-            None => (String::new(), String::new()),
+        let detail = rid.as_ref().and_then(|rid| match self.details.get(rid) {
+            Some(DetailState::Ready(detail)) => Some(detail.clone()),
+            _ => None,
+        });
+        let Some(detail) = detail else {
+            // Not loaded yet, or nothing selected: show no stale README.
+            self.readme.clear();
+            self.readme_for = None;
+            return;
         };
-        self.detail_title
-            .update(cx, |text, cx| text.set_text(title, cx));
-        self.detail_body
-            .update(cx, |text, cx| text.set_text(body, cx));
-        self.detail_key = key;
-        if let Some(SearchResult::Repo(repo)) = self.selected_result() {
-            self.load_detail(repo.rid.clone(), cx);
-        }
+        let blocks = match &detail.readme {
+            Some(readme) => readme_blocks(readme),
+            None => Vec::new(),
+        };
+        self.readme = markdown::build(&blocks, window, cx);
+        self.readme_for = rid;
     }
 
     /// Fetches a repository's counts, delegate names and README, once.
@@ -1302,10 +1336,13 @@ impl Radar {
                 .text_color(theme::text_faint())
                 .child("No description.")
         } else {
-            div()
-                .text_size(px(14.))
-                .line_height(px(22.))
-                .child(self.detail_body.clone())
+            markdown::render(&self.detail_body)
+        };
+
+        // The README, for repositories.
+        let readme = match &result {
+            SearchResult::Repo(repo) => Some(self.render_readme(&repo.rid)),
+            _ => None,
         };
 
         let mut cards = div().flex().flex_wrap().gap_3();
@@ -1483,8 +1520,67 @@ impl Radar {
                 )
                 .child(body)
                 .child(cards)
-                .child(extras),
+                .child(extras)
+                .children(readme),
         )
+    }
+
+    /// The README section of the reading pane, or the reason there is none.
+    fn render_readme(&self, rid: &str) -> Div {
+        let note = |text: String| {
+            div()
+                .px_5()
+                .py_4()
+                .text_color(theme::text_faint())
+                .child(text)
+        };
+        let (name, body) = match self.details.get(rid) {
+            Some(DetailState::Ready(detail)) => match &detail.readme {
+                Some(readme) => (
+                    readme.name.clone(),
+                    div().px_5().py_4().child(markdown::render(&self.readme)),
+                ),
+                None => (
+                    "README".to_string(),
+                    note("This repository has no README.".to_string()),
+                ),
+            },
+            Some(DetailState::Failed) => (
+                "README".to_string(),
+                note(format!(
+                    "Could not load the README from {}.",
+                    api::seed_host()
+                )),
+            ),
+            _ => (
+                "README".to_string(),
+                note("Loading the README…".to_string()),
+            ),
+        };
+        div()
+            .debug_selector(|| "readme".to_string())
+            .flex_shrink_0()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme::border())
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .h(px(36.))
+                    .bg(theme::surface())
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::text_dim())
+                    .child(icon("icons/repo.svg", 13., theme::text_dim()))
+                    .child(name),
+            )
+            .child(body)
     }
 
     /// A labelled value in a monospace box. Clicking it copies the value.
@@ -1536,7 +1632,7 @@ impl Radar {
 }
 
 impl Render for Radar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let visible = self.visible(cx);
         // A filter or new results can hide the selected item.
         if let Some(selected) = self.selected
@@ -1545,7 +1641,7 @@ impl Render for Radar {
             self.selected = None;
         }
 
-        self.sync_detail(cx);
+        self.sync_detail(window, cx);
 
         div()
             .key_context("Radar")
@@ -1808,27 +1904,37 @@ fn render_skeleton() -> Div {
     }))
 }
 
-/// Tidies a description for reading: no trailing spaces, at most one blank
-/// line in a row, and a length cap.
-fn readable_text(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut blank_lines = 0;
-    for line in text.trim().lines() {
-        let line = line.trim_end();
-        if line.trim().is_empty() {
-            blank_lines += 1;
-            if blank_lines > 1 {
-                continue;
-            }
-        } else {
-            blank_lines = 0;
+/// A README above this size is cut, so one huge file can't stall the window.
+const README_LIMIT: usize = 400_000;
+
+/// Turns a README into blocks: Markdown when its name says so, otherwise the
+/// text as written.
+fn readme_blocks(readme: &api::Readme) -> Vec<markdown::Block> {
+    let mut content = readme.content.as_str();
+    let cut = content.len() > README_LIMIT;
+    if cut {
+        let mut end = README_LIMIT;
+        while !content.is_char_boundary(end) {
+            end -= 1;
         }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(line);
+        content = &content[..end];
     }
-    out.chars().take(max_chars).collect()
+    let name = readme.name.to_lowercase();
+    let is_markdown = [".md", ".markdown", ".mdown"]
+        .iter()
+        .any(|ending| name.ends_with(ending));
+    let mut blocks = if is_markdown {
+        markdown::parse(content, markdown::RawHtml::Strip)
+    } else {
+        markdown::plain(content)
+    };
+    if cut {
+        blocks.extend(markdown::parse(
+            "*This README is very long. Open the repository to read the rest.*",
+            markdown::RawHtml::Strip,
+        ));
+    }
+    blocks
 }
 
 /// Shortens a long identifier to its start and end.
@@ -1866,9 +1972,19 @@ mod tests {
     }
 
     #[test]
-    fn readable_text_keeps_paragraphs_and_drops_extra_blank_lines() {
-        assert_eq!(readable_text("  a  \n\n\n\nb \n c\n", 100), "a\n\nb\n c");
-        assert_eq!(readable_text("abcdef", 3), "abc");
+    fn readme_is_markdown_by_name_and_plain_otherwise() {
+        let readme = |name: &str| api::Readme {
+            name: name.to_string(),
+            content: "# Title\n\ntext".to_string(),
+        };
+        assert!(matches!(
+            readme_blocks(&readme("README.md"))[0],
+            markdown::Block::Heading { level: 1, .. }
+        ));
+        assert_eq!(
+            readme_blocks(&readme("README")),
+            vec![markdown::Block::Code("# Title\n\ntext".to_string())]
+        );
     }
 
     #[test]
@@ -1929,7 +2045,12 @@ mod ui_tests {
                         did: "did:key:z6Mk1".to_string(),
                         alias: Some("cloudhead".to_string()),
                     }],
-                    readme: None,
+                    readme: Some(api::Readme {
+                        name: "README.md".to_string(),
+                        content:
+                            "# Hello\n\nSee [the site](https://example.org/site).\n\n- one\n- two\n"
+                                .to_string(),
+                    }),
                 })
             }),
             index_path: std::env::temp_dir().join(format!(
@@ -2043,8 +2164,38 @@ mod ui_tests {
             }
             _ => panic!("the detail did not load"),
         });
+        // Its README is on screen, formatted.
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.readme_for.as_deref(), Some("rad:zalpha"));
+            assert!(matches!(this.readme[0], markdown::Node::Heading(1, _)));
+            assert!(matches!(this.readme[2], markdown::Node::List { .. }));
+        });
+        assert!(cx.debug_bounds("readme").is_some());
         // The other rows are not fetched until they are opened.
         view.read_with(cx, |this, _| assert_eq!(this.details.len(), 1));
+    }
+
+    #[gpui::test]
+    fn a_long_readme_is_shown_whole_and_scrolls(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.detail = Arc::new(|_| {
+            Ok(api::RepoDetail {
+                head: None,
+                seeding: 1,
+                open_issues: 0,
+                open_patches: 0,
+                delegates: Vec::new(),
+                readme: Some(api::Readme {
+                    name: "README.md".to_string(),
+                    content: "A paragraph of the README.\n\n".repeat(120),
+                }),
+            })
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| assert_eq!(this.readme.len(), 120));
+        // Taller than any window: the pane scrolls, the README is not squeezed.
+        let readme = cx.debug_bounds("readme").unwrap();
+        assert!(readme.size.height > px(2000.), "{:?}", readme.size.height);
     }
 
     #[gpui::test]

@@ -1,0 +1,712 @@
+// Markdown for the reading pane: READMEs and descriptions.
+//
+// `parse` turns Markdown into plain blocks. `build` gives every text block a
+// `SelectableText`, so it can be selected, copied and its links clicked.
+// `render` lays the blocks out.
+
+use std::ops::Range;
+
+use gpui::{
+    AnyElement, App, Div, Entity, FontStyle, FontWeight, HighlightStyle, StrikethroughStyle,
+    Window, div, prelude::*, px,
+};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+use crate::selectable_text::{Link, SelectableText, find_links};
+use crate::theme;
+
+/// How a run of text inside a block is styled.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Inline {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strike: bool,
+}
+
+/// Text with its styled runs and links, as byte ranges into `text`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RichText {
+    pub text: String,
+    pub styles: Vec<(Range<usize>, Inline)>,
+    pub links: Vec<Link>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Block {
+    Heading {
+        level: u8,
+        text: RichText,
+    },
+    Paragraph(RichText),
+    Code(String),
+    Quote(Vec<Block>),
+    /// `start` is the first number of an ordered list.
+    List {
+        start: Option<u64>,
+        items: Vec<Vec<Block>>,
+    },
+    Table {
+        head: Vec<RichText>,
+        rows: Vec<Vec<RichText>>,
+    },
+    Rule,
+}
+
+/// What to do with HTML tags inside the Markdown.
+#[derive(Clone, Copy, PartialEq)]
+pub enum RawHtml {
+    /// Show the tags as written.
+    AsText,
+    /// Drop the tags and keep the words between them, as a web page would.
+    Strip,
+}
+
+pub fn parse(source: &str, html: RawHtml) -> Vec<Block> {
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    Reader {
+        events: Parser::new_ext(source, options),
+        html,
+    }
+    .blocks()
+}
+
+/// Text that is not Markdown, such as a `README.txt`: shown as written.
+pub fn plain(source: &str) -> Vec<Block> {
+    vec![Block::Code(source.trim_end().to_string())]
+}
+
+fn is_inline_tag(tag: &Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Emphasis
+            | Tag::Strong
+            | Tag::Strikethrough
+            | Tag::Link { .. }
+            | Tag::Image { .. }
+            | Tag::Superscript
+            | Tag::Subscript
+    )
+}
+
+fn is_inline_end(tag: &TagEnd) -> bool {
+    matches!(
+        tag,
+        TagEnd::Emphasis
+            | TagEnd::Strong
+            | TagEnd::Strikethrough
+            | TagEnd::Link
+            | TagEnd::Image
+            | TagEnd::Superscript
+            | TagEnd::Subscript
+    )
+}
+
+/// Only web and mail links open. A relative link has nowhere to go here.
+fn openable(url: &str) -> bool {
+    ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|scheme| url.starts_with(scheme))
+}
+
+#[derive(Default)]
+struct InlineBuilder {
+    out: RichText,
+    bold: u32,
+    italic: u32,
+    strike: u32,
+    /// Open links and images: where their text starts, and the address.
+    open: Vec<(usize, String)>,
+}
+
+impl InlineBuilder {
+    fn push(&mut self, text: &str, code: bool) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.out.text.len();
+        self.out.text.push_str(text);
+        let end = self.out.text.len();
+        let style = Inline {
+            bold: self.bold > 0,
+            italic: self.italic > 0,
+            strike: self.strike > 0,
+            code,
+        };
+        if style == Inline::default() {
+            return;
+        }
+        match self.out.styles.last_mut() {
+            Some((range, last)) if *last == style && range.end == start => range.end = end,
+            _ => self.out.styles.push((start..end, style)),
+        }
+    }
+
+    fn start(&mut self, tag: &Tag) {
+        match tag {
+            Tag::Strong => self.bold += 1,
+            Tag::Emphasis => self.italic += 1,
+            Tag::Strikethrough => self.strike += 1,
+            Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
+                self.open.push((self.out.text.len(), dest_url.to_string()));
+            }
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, tag: &TagEnd) {
+        match tag {
+            TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
+            TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
+            TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
+            TagEnd::Link | TagEnd::Image => {
+                let Some((start, url)) = self.open.pop() else {
+                    return;
+                };
+                // A picture can't be shown, so its description stands in.
+                if *tag == TagEnd::Image && start == self.out.text.len() {
+                    self.push("image", false);
+                }
+                let end = self.out.text.len();
+                if start < end && openable(&url) {
+                    // A linked picture: the outer link wins.
+                    self.out.links.retain(|link| link.range.start < start);
+                    self.out.links.push(Link {
+                        range: start..end,
+                        url,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes an event that belongs inside a block of text.
+    fn feed(&mut self, event: Event, html: RawHtml) {
+        match event {
+            Event::Text(text) => self.push(&text, false),
+            Event::Code(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
+                self.push(&text, true)
+            }
+            Event::SoftBreak => self.push(" ", false),
+            Event::HardBreak => self.push("\n", false),
+            Event::InlineHtml(tag) | Event::Html(tag) => match html {
+                RawHtml::AsText => self.push(&tag, false),
+                RawHtml::Strip if tag.to_ascii_lowercase().starts_with("<br") => {
+                    self.push("\n", false)
+                }
+                RawHtml::Strip => {}
+            },
+            Event::TaskListMarker(done) => self.push(if done { "☑ " } else { "☐ " }, false),
+            Event::FootnoteReference(name) => self.push(&format!("[{name}]"), false),
+            Event::Start(tag) => self.start(&tag),
+            Event::End(tag) => self.end(&tag),
+            Event::Rule => {}
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        self.out.text.trim().is_empty()
+    }
+
+    fn finish(mut self) -> RichText {
+        let end = self.out.text.trim_end().len();
+        self.out.text.truncate(end);
+        self.out.styles.retain_mut(|(range, _)| {
+            range.end = range.end.min(end);
+            range.start < range.end
+        });
+        self.out.links.retain_mut(|link| {
+            link.range.end = link.range.end.min(end);
+            link.range.start < link.range.end
+        });
+        self.out
+    }
+}
+
+struct Reader<'a> {
+    events: Parser<'a>,
+    html: RawHtml,
+}
+
+impl Reader<'_> {
+    /// Reads blocks up to the end of the container they are in.
+    fn blocks(&mut self) -> Vec<Block> {
+        let mut out = Vec::new();
+        // Text that sits straight in a list item, without a paragraph.
+        let mut loose = InlineBuilder::default();
+        fn flush(loose: &mut InlineBuilder, out: &mut Vec<Block>) {
+            let text = std::mem::take(loose);
+            if !text.is_blank() {
+                out.push(Block::Paragraph(text.finish()));
+            }
+        }
+
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::Start(tag) if is_inline_tag(&tag) => loose.start(&tag),
+                Event::End(tag) if is_inline_end(&tag) => loose.end(&tag),
+                Event::Start(tag) => {
+                    flush(&mut loose, &mut out);
+                    match tag {
+                        Tag::Paragraph => {
+                            let text = self.inline();
+                            if !text.text.is_empty() {
+                                out.push(Block::Paragraph(text));
+                            }
+                        }
+                        Tag::Heading { level, .. } => out.push(Block::Heading {
+                            level: level as u8,
+                            text: self.inline(),
+                        }),
+                        Tag::BlockQuote(_) => out.push(Block::Quote(self.blocks())),
+                        Tag::CodeBlock(_) => {
+                            let code = self.raw_text();
+                            out.push(Block::Code(code.trim_end().to_string()));
+                        }
+                        Tag::HtmlBlock => {
+                            let raw = self.raw_text();
+                            let text = match self.html {
+                                RawHtml::AsText => raw.trim().to_string(),
+                                RawHtml::Strip => strip_tags(&raw),
+                            };
+                            if !text.is_empty() {
+                                out.push(Block::Paragraph(RichText {
+                                    text,
+                                    ..Default::default()
+                                }));
+                            }
+                        }
+                        Tag::List(start) => out.push(Block::List {
+                            start,
+                            items: self.list_items(),
+                        }),
+                        Tag::Table(_) => out.push(self.table()),
+                        // Anything else: keep what is inside it.
+                        _ => out.extend(self.blocks()),
+                    }
+                }
+                Event::End(_) => {
+                    flush(&mut loose, &mut out);
+                    return out;
+                }
+                Event::Rule => {
+                    flush(&mut loose, &mut out);
+                    out.push(Block::Rule);
+                }
+                other => loose.feed(other, self.html),
+            }
+        }
+        flush(&mut loose, &mut out);
+        out
+    }
+
+    /// Reads the text of a paragraph, heading or table cell up to its end.
+    fn inline(&mut self) -> RichText {
+        let mut builder = InlineBuilder::default();
+        for event in self.events.by_ref() {
+            match event {
+                Event::End(tag) if !is_inline_end(&tag) => break,
+                other => builder.feed(other, self.html),
+            }
+        }
+        builder.finish()
+    }
+
+    /// Reads a code or HTML block as written, up to its end.
+    fn raw_text(&mut self) -> String {
+        let mut raw = String::new();
+        for event in self.events.by_ref() {
+            match event {
+                Event::Text(text) | Event::Html(text) => raw.push_str(&text),
+                Event::End(_) => break,
+                _ => {}
+            }
+        }
+        raw
+    }
+
+    fn list_items(&mut self) -> Vec<Vec<Block>> {
+        let mut items = Vec::new();
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::Start(Tag::Item) => items.push(self.blocks()),
+                Event::End(_) => break,
+                _ => {}
+            }
+        }
+        items
+    }
+
+    fn table(&mut self) -> Block {
+        let mut head = Vec::new();
+        let mut rows = Vec::new();
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::Start(Tag::TableHead) => head = self.cells(),
+                Event::Start(Tag::TableRow) => rows.push(self.cells()),
+                Event::End(_) => break,
+                _ => {}
+            }
+        }
+        Block::Table { head, rows }
+    }
+
+    fn cells(&mut self) -> Vec<RichText> {
+        let mut cells = Vec::new();
+        while let Some(event) = self.events.next() {
+            match event {
+                Event::Start(Tag::TableCell) => cells.push(self.inline()),
+                Event::End(_) => break,
+                _ => {}
+            }
+        }
+        cells
+    }
+}
+
+/// Drops HTML tags and comments and keeps the words, on one line.
+fn strip_tags(html: &str) -> String {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(open) = rest.find('<') {
+        text.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let close = if rest.starts_with("<!--") {
+            rest.find("-->").map(|at| at + 3)
+        } else {
+            rest.find('>').map(|at| at + 1)
+        };
+        match close {
+            Some(close) => {
+                text.push(' ');
+                rest = &rest[close..];
+            }
+            None => {
+                rest = "";
+            }
+        }
+    }
+    text.push_str(rest);
+    let text = text
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// --- View ---
+
+/// A block with the entities that make its text selectable.
+pub enum Node {
+    Heading(u8, Entity<SelectableText>),
+    Paragraph(Entity<SelectableText>),
+    Code(Entity<SelectableText>),
+    Quote(Vec<Node>),
+    List {
+        start: Option<u64>,
+        items: Vec<Vec<Node>>,
+    },
+    Table {
+        head: Vec<Entity<SelectableText>>,
+        rows: Vec<Vec<Entity<SelectableText>>>,
+    },
+    Rule,
+}
+
+fn highlight(style: Inline) -> HighlightStyle {
+    HighlightStyle {
+        font_weight: style.bold.then_some(FontWeight::BOLD),
+        font_style: style.italic.then_some(FontStyle::Italic),
+        strikethrough: style.strike.then_some(StrikethroughStyle {
+            thickness: px(1.),
+            color: None,
+        }),
+        color: style.code.then_some(theme::code_text()),
+        background_color: style.code.then_some(theme::surface()),
+        ..Default::default()
+    }
+}
+
+fn text_entity(rich: &RichText, window: &mut Window, cx: &mut App) -> Entity<SelectableText> {
+    let styles = rich
+        .styles
+        .iter()
+        .map(|(range, style)| (range.clone(), highlight(*style)))
+        .collect();
+    // Addresses written out in the text are links too.
+    let mut links = rich.links.clone();
+    for found in find_links(&rich.text) {
+        let overlaps = links
+            .iter()
+            .any(|link| link.range.start < found.range.end && found.range.start < link.range.end);
+        if !overlaps {
+            links.push(found);
+        }
+    }
+    cx.new(|cx| {
+        let mut text = SelectableText::new("md-text", window, cx);
+        text.set_rich(rich.text.clone(), styles, links, cx);
+        text
+    })
+}
+
+pub fn build(blocks: &[Block], window: &mut Window, cx: &mut App) -> Vec<Node> {
+    blocks
+        .iter()
+        .map(|block| match block {
+            Block::Heading { level, text } => Node::Heading(*level, text_entity(text, window, cx)),
+            Block::Paragraph(text) => Node::Paragraph(text_entity(text, window, cx)),
+            Block::Code(code) => Node::Code(cx.new(|cx| {
+                let mut text = SelectableText::new("md-code", window, cx);
+                text.set_rich(code.clone(), Vec::new(), Vec::new(), cx);
+                text
+            })),
+            Block::Quote(blocks) => Node::Quote(build(blocks, window, cx)),
+            Block::List { start, items } => Node::List {
+                start: *start,
+                items: items.iter().map(|item| build(item, window, cx)).collect(),
+            },
+            Block::Table { head, rows } => {
+                let mut cells = |row: &Vec<RichText>| {
+                    row.iter()
+                        .map(|cell| text_entity(cell, window, cx))
+                        .collect::<Vec<_>>()
+                };
+                Node::Table {
+                    head: cells(head),
+                    rows: rows.iter().map(&mut cells).collect(),
+                }
+            }
+            Block::Rule => Node::Rule,
+        })
+        .collect()
+}
+
+pub fn render(nodes: &[Node]) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .text_size(px(14.))
+        .line_height(px(22.))
+        .children(nodes.iter().map(render_node))
+}
+
+fn render_node(node: &Node) -> AnyElement {
+    match node {
+        Node::Heading(level, text) => {
+            let (size, line) = match level {
+                1 => (22., 30.),
+                2 => (18., 26.),
+                3 => (16., 24.),
+                _ => (14., 22.),
+            };
+            div()
+                .mt_2()
+                .text_size(px(size))
+                .line_height(px(line))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(*level <= 2, |el| {
+                    el.pb_1().border_b_1().border_color(theme::border())
+                })
+                .child(text.clone())
+                .into_any_element()
+        }
+        Node::Paragraph(text) => div().child(text.clone()).into_any_element(),
+        Node::Code(text) => div()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::surface())
+            .font_family(theme::mono_font())
+            .text_size(px(12.5))
+            .line_height(px(19.))
+            .child(text.clone())
+            .into_any_element(),
+        Node::Quote(nodes) => div()
+            .pl_4()
+            .border_l_2()
+            .border_color(theme::border())
+            .text_color(theme::text_dim())
+            .child(render(nodes))
+            .into_any_element(),
+        Node::List { start, items } => div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(items.iter().enumerate().map(|(ix, item)| {
+                let marker = match start {
+                    Some(first) => format!("{}.", first + ix as u64),
+                    None => "•".to_string(),
+                };
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .min_w(px(18.))
+                            .text_color(theme::text_dim())
+                            .child(marker),
+                    )
+                    .child(div().flex_1().min_w_0().child(render(item).gap_1()))
+            }))
+            .into_any_element(),
+        Node::Table { head, rows } => {
+            let row = |cells: &Vec<Entity<SelectableText>>| {
+                div()
+                    .flex()
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .children(cells.iter().map(|cell| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_3()
+                            .py(px(6.))
+                            .child(cell.clone())
+                    }))
+            };
+            div()
+                .rounded_md()
+                .border_1()
+                .border_color(theme::border())
+                .overflow_hidden()
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .child(
+                    row(head)
+                        .bg(theme::surface())
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .children(rows.iter().map(row))
+                .into_any_element()
+        }
+        Node::Rule => div()
+            .my_2()
+            .h(px(1.))
+            .bg(theme::border())
+            .into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(blocks: &[Block], ix: usize) -> &RichText {
+        match &blocks[ix] {
+            Block::Paragraph(text) | Block::Heading { text, .. } => text,
+            other => panic!("block {ix} has no text: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn headings_emphasis_code_and_links() {
+        let blocks = parse(
+            "# Title\n\nSome **bold**, *slanted* and `code` with a [link](https://example.org).\nSame paragraph.",
+            RawHtml::Strip,
+        );
+        assert!(matches!(&blocks[0], Block::Heading { level: 1, text } if text.text == "Title"));
+        let body = text(&blocks, 1);
+        assert_eq!(
+            body.text,
+            "Some bold, slanted and code with a link. Same paragraph."
+        );
+        let styled: Vec<(&str, Inline)> = body
+            .styles
+            .iter()
+            .map(|(range, style)| (&body.text[range.clone()], *style))
+            .collect();
+        assert_eq!(styled.len(), 3);
+        assert!(
+            styled[0]
+                == (
+                    "bold",
+                    Inline {
+                        bold: true,
+                        ..Default::default()
+                    }
+                )
+        );
+        assert!(styled[1].1.italic && styled[1].0 == "slanted");
+        assert!(styled[2].1.code && styled[2].0 == "code");
+        assert_eq!(body.links.len(), 1);
+        assert_eq!(&body.text[body.links[0].range.clone()], "link");
+        assert_eq!(body.links[0].url, "https://example.org");
+    }
+
+    #[test]
+    fn lists_nest_and_keep_their_numbers() {
+        let blocks = parse(
+            "- one\n- two\n  - inner\n\n3. three\n4. four\n\n- [x] done\n",
+            RawHtml::Strip,
+        );
+        let Block::List { start: None, items } = &blocks[0] else {
+            panic!("expected a bullet list")
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(text(&items[0], 0).text, "one");
+        assert!(matches!(&items[1][1], Block::List { items, .. } if items.len() == 1));
+        assert!(matches!(&blocks[1], Block::List { start: Some(3), items } if items.len() == 2));
+        let Block::List { items, .. } = &blocks[2] else {
+            panic!("expected a task list")
+        };
+        assert_eq!(text(&items[0], 0).text, "☑ done");
+    }
+
+    #[test]
+    fn code_blocks_quotes_rules_and_tables() {
+        let blocks = parse(
+            "```sh\ncargo run\n  --release\n```\n\n> quoted\n\n---\n\n| a | b |\n|---|---|\n| 1 | **2** |\n",
+            RawHtml::Strip,
+        );
+        assert_eq!(blocks[0], Block::Code("cargo run\n  --release".to_string()));
+        assert!(matches!(&blocks[1], Block::Quote(inner) if text(inner, 0).text == "quoted"));
+        assert_eq!(blocks[2], Block::Rule);
+        let Block::Table { head, rows } = &blocks[3] else {
+            panic!("expected a table")
+        };
+        assert_eq!(
+            head.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1].text, "2");
+        assert!(rows[0][1].styles[0].1.bold);
+    }
+
+    #[test]
+    fn html_is_stripped_for_readmes_and_kept_for_descriptions() {
+        let source = "<p align=\"center\"><!-- logo --><b>Radar</b> &amp; friends</p>\n\nLine<br>break and <kbd>Ctrl</kbd>";
+        let stripped = parse(source, RawHtml::Strip);
+        assert_eq!(text(&stripped, 0).text, "Radar & friends");
+        assert_eq!(text(&stripped, 1).text, "Line\nbreak and Ctrl");
+        let kept = parse(source, RawHtml::AsText);
+        assert!(text(&kept, 0).text.starts_with("<p align=\"center\">"));
+        assert_eq!(text(&kept, 1).text, "Line<br>break and <kbd>Ctrl</kbd>");
+    }
+
+    #[test]
+    fn images_become_links_and_relative_links_stay_text() {
+        let blocks = parse(
+            "![Build status](https://ci.example/badge.svg) ![](https://x.example/a.png) [docs](docs/guide.md)",
+            RawHtml::Strip,
+        );
+        let body = text(&blocks, 0);
+        assert_eq!(body.text, "Build status image docs");
+        assert_eq!(body.links.len(), 2);
+        assert_eq!(&body.text[body.links[1].range.clone()], "image");
+    }
+
+    #[test]
+    fn plain_text_is_kept_as_written() {
+        assert_eq!(plain("a\n  b\n"), vec![Block::Code("a\n  b".to_string())]);
+    }
+}

@@ -52,6 +52,8 @@ pub struct SelectableText {
     focus_handle: FocusHandle,
     text: SharedString,
     links: Vec<Link>,
+    /// Styled runs, such as bold or inline code.
+    styles: Vec<(Range<usize>, HighlightStyle)>,
     /// Where the drag started and where it is now, as byte offsets.
     anchor: usize,
     head: usize,
@@ -76,6 +78,7 @@ impl SelectableText {
             focus_handle,
             text: "".into(),
             links: Vec::new(),
+            styles: Vec::new(),
             anchor: 0,
             head: 0,
             dragging: false,
@@ -91,7 +94,26 @@ impl SelectableText {
             return;
         }
         self.links = find_links(&text);
+        self.styles.clear();
         self.text = text;
+        self.anchor = 0;
+        self.head = 0;
+        self.dragging = false;
+        self.layout = None;
+        cx.notify();
+    }
+
+    /// Sets text whose styled runs and links are already known.
+    pub fn set_rich(
+        &mut self,
+        text: impl Into<SharedString>,
+        styles: Vec<(Range<usize>, HighlightStyle)>,
+        links: Vec<Link>,
+        cx: &mut Context<Self>,
+    ) {
+        self.text = text.into();
+        self.styles = styles;
+        self.links = links;
         self.anchor = 0;
         self.head = 0;
         self.dragging = false;
@@ -179,25 +201,36 @@ impl SelectableText {
         cx.notify();
     }
 
-    /// Non-overlapping styled ranges for the links and the selection.
+    /// Non-overlapping styled ranges for the styles, links and selection.
     fn highlights(&self) -> Vec<(Range<usize>, HighlightStyle)> {
-        highlight_ranges(&self.links, self.selection())
+        let styled: Vec<Range<usize>> =
+            self.styles.iter().map(|(range, _)| range.clone()).collect();
+        highlight_ranges(&self.links, self.selection(), &styled)
             .into_iter()
             .map(|(range, is_link, is_selected)| {
                 let accent: Hsla = theme::accent();
-                (
-                    range,
-                    HighlightStyle {
-                        color: is_link.then_some(accent),
-                        underline: is_link.then_some(UnderlineStyle {
-                            thickness: px(1.),
-                            color: Some(accent.opacity(0.6)),
-                            wavy: false,
-                        }),
-                        background_color: is_selected.then_some(theme::selection()),
-                        ..Default::default()
-                    },
-                )
+                let mut style = HighlightStyle::default();
+                for (styled, extra) in &self.styles {
+                    if styled.start <= range.start && range.end <= styled.end {
+                        style.color = extra.color.or(style.color);
+                        style.font_weight = extra.font_weight.or(style.font_weight);
+                        style.font_style = extra.font_style.or(style.font_style);
+                        style.background_color = extra.background_color.or(style.background_color);
+                        style.strikethrough = extra.strikethrough.or(style.strikethrough);
+                    }
+                }
+                if is_link {
+                    style.color = Some(accent);
+                    style.underline = Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(accent.opacity(0.6)),
+                        wavy: false,
+                    });
+                }
+                if is_selected {
+                    style.background_color = Some(theme::selection());
+                }
+                (range, style)
             })
             .collect()
     }
@@ -229,12 +262,18 @@ impl Render for SelectableText {
     }
 }
 
-/// Splits the text into ranges that are a link, selected, or both.
+/// Splits the text into ranges that are a link, selected, styled, or a mix.
 /// Returns `(range, is_link, is_selected)`, in order, without plain ranges.
-fn highlight_ranges(links: &[Link], selection: Range<usize>) -> Vec<(Range<usize>, bool, bool)> {
+fn highlight_ranges(
+    links: &[Link],
+    selection: Range<usize>,
+    styled: &[Range<usize>],
+) -> Vec<(Range<usize>, bool, bool)> {
     let mut edges: Vec<usize> = links
         .iter()
-        .flat_map(|link| [link.range.start, link.range.end])
+        .map(|link| &link.range)
+        .chain(styled)
+        .flat_map(|range| [range.start, range.end])
         .collect();
     if !selection.is_empty() {
         edges.extend([selection.start, selection.end]);
@@ -249,7 +288,10 @@ fn highlight_ranges(links: &[Link], selection: Range<usize>) -> Vec<(Range<usize
                 .iter()
                 .any(|link| link.range.start <= range.start && range.end <= link.range.end);
             let is_selected = selection.start <= range.start && range.end <= selection.end;
-            (is_link || is_selected).then_some((range, is_link, is_selected))
+            let is_styled = styled
+                .iter()
+                .any(|styled| styled.start <= range.start && range.end <= styled.end);
+            (is_link || is_selected || is_styled).then_some((range, is_link, is_selected))
         })
         .collect()
 }
@@ -390,14 +432,26 @@ mod tests {
             url: String::new(),
         }];
         assert_eq!(
-            highlight_ranges(&links, 0..6),
+            highlight_ranges(&links, 0..6, &[]),
             vec![
                 (0..4, false, true),
                 (4..6, true, true),
                 (6..10, true, false)
             ]
         );
-        assert_eq!(highlight_ranges(&links, 3..3), vec![(4..10, true, false)]);
+        assert_eq!(
+            highlight_ranges(&links, 3..3, &[]),
+            vec![(4..10, true, false)]
+        );
+        // A styled run splits the link and adds its own range.
+        assert_eq!(
+            highlight_ranges(&links, 3..3, std::slice::from_ref(&(0..6))),
+            vec![
+                (0..4, false, false),
+                (4..6, true, false),
+                (6..10, true, false)
+            ]
+        );
     }
 }
 
