@@ -6,8 +6,8 @@ use std::ops::Range;
 use gpui::{
     App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, HighlightStyle, Hsla,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    SharedString, StyledText, Subscription, TextLayout, UnderlineStyle, Window, actions, div,
-    prelude::*, px,
+    PromptLevel, SharedString, StyledText, Subscription, TextLayout, UnderlineStyle, Window,
+    actions, anchored, deferred, div, point, prelude::*, px,
 };
 
 use crate::theme;
@@ -61,6 +61,9 @@ pub struct SelectableText {
     /// Set by a double or triple click, so releasing the button doesn't
     /// follow a link.
     multi_click: bool,
+    /// The link under the pointer and where the pointer is, so its address
+    /// can be shown beside it.
+    hovered: Option<(usize, Point<Pixels>)>,
     layout: Option<TextLayout>,
     _blur: Subscription,
 }
@@ -83,6 +86,7 @@ impl SelectableText {
             head: 0,
             dragging: false,
             multi_click: false,
+            hovered: None,
             layout: None,
             _blur: blur,
         }
@@ -99,6 +103,7 @@ impl SelectableText {
         self.anchor = 0;
         self.head = 0;
         self.dragging = false;
+        self.hovered = None;
         self.layout = None;
         cx.notify();
     }
@@ -117,6 +122,7 @@ impl SelectableText {
         self.anchor = 0;
         self.head = 0;
         self.dragging = false;
+        self.hovered = None;
         self.layout = None;
         cx.notify();
     }
@@ -127,6 +133,50 @@ impl SelectableText {
 
     pub fn selected_text(&self) -> &str {
         &self.text[self.selection()]
+    }
+
+    /// The address of the link under the pointer, if any.
+    pub fn hovered_url(&self) -> Option<&str> {
+        let (ix, _) = self.hovered?;
+        Some(self.links.get(ix)?.url.as_str())
+    }
+
+    /// The link drawn under a point. A point beside the text is on no link.
+    fn link_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let index = self.layout.as_ref()?.index_for_position(position).ok()?;
+        self.links
+            .iter()
+            .position(|link| link.range.contains(&index))
+    }
+
+    /// Opens a link. When its text is an address on another site than the
+    /// one it opens, asks first and shows where it goes.
+    fn open_link(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = self.links.get(ix) else {
+            return;
+        };
+        let shown = &self.text[link.range.clone()];
+        let Some(warning) = disguised_link(shown, &link.url) else {
+            cx.open_url(&link.url);
+            return;
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &warning,
+            Some(&format!(
+                "The text shows {shown}\nThe link opens {}",
+                link.url
+            )),
+            &["Open", "Cancel"],
+            cx,
+        );
+        let url = link.url.clone();
+        cx.spawn(async move |_, cx| {
+            if answer.await == Ok(0) {
+                cx.update(|cx| cx.open_url(&url));
+            }
+        })
+        .detach();
     }
 
     fn index_at(&self, position: Point<Pixels>) -> usize {
@@ -175,16 +225,32 @@ impl SelectableText {
                 self.head = index;
                 cx.notify();
             }
+            return;
+        }
+        let hovered = self.link_at(event.position).map(|ix| (ix, event.position));
+        if hovered.map(|(ix, _)| ix) != self.hovered.map(|(ix, _)| ix) {
+            self.hovered = hovered;
+            cx.notify();
         }
     }
 
-    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_hover(&mut self, hovered: &bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !hovered && self.hovered.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let was_dragging = std::mem::take(&mut self.dragging);
         // A plain click on a link, with nothing selected, opens it.
         if was_dragging && !self.multi_click && self.anchor == self.head {
             let index = self.index_at(event.position);
-            if let Some(link) = self.links.iter().find(|link| link.range.contains(&index)) {
-                cx.open_url(&link.url);
+            if let Some(ix) = self
+                .links
+                .iter()
+                .position(|link| link.range.contains(&index))
+            {
+                self.open_link(ix, window, cx);
             }
         }
     }
@@ -247,7 +313,34 @@ impl Render for SelectableText {
         let styled = StyledText::new(self.text.clone()).with_highlights(self.highlights());
         self.layout = Some(styled.layout().clone());
         let name = self.name;
+        // The address of the link under the pointer, shown below it, so a
+        // link's text can't hide where it goes.
+        let target = self.hovered.and_then(|(_, position)| {
+            let url = self.hovered_url()?.to_string();
+            Some(deferred(
+                anchored()
+                    .position(position + point(px(0.), px(20.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .debug_selector(|| "link-target".to_string())
+                            .max_w(px(560.))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme::border())
+                            .bg(theme::surface())
+                            .text_color(theme::text_dim())
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .font_weight(gpui::FontWeight::NORMAL)
+                            .child(url),
+                    ),
+            ))
+        });
         div()
+            .id(name)
             .key_context("SelectableText")
             .debug_selector(|| name.to_string())
             .track_focus(&self.focus_handle)
@@ -258,7 +351,9 @@ impl Render for SelectableText {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_hover(cx.listener(Self::on_hover))
             .child(styled)
+            .children(target)
     }
 }
 
@@ -294,6 +389,26 @@ fn highlight_ranges(
             (is_link || is_selected || is_styled).then_some((range, is_link, is_selected))
         })
         .collect()
+}
+
+/// The site an address points at: lower case, without `www.`, a port or a
+/// user name.
+fn host_of(url: &str) -> Option<String> {
+    let rest = &url[url.find("://")? + 3..];
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = host.split(':').next()?.trim_end_matches('.');
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+    (!host.is_empty()).then_some(host)
+}
+
+/// A warning when a link's text is itself an address, on another site than
+/// the link opens: `[https://github.com/x](https://evil.example)`.
+fn disguised_link(shown: &str, url: &str) -> Option<String> {
+    let shown_host = host_of(&as_url(shown.trim())?)?;
+    let real_host = host_of(url)?;
+    (shown_host != real_host).then(|| format!("This link opens {real_host}, not {shown_host}"))
 }
 
 fn floor_char_boundary(text: &str, mut index: usize) -> usize {
@@ -417,6 +532,30 @@ mod tests {
     }
 
     #[test]
+    fn a_link_whose_text_names_another_site_is_flagged() {
+        assert_eq!(
+            disguised_link(
+                "https://github.com/radicle-dev/heartwood",
+                "https://evil.example/login"
+            )
+            .as_deref(),
+            Some("This link opens evil.example, not github.com")
+        );
+        // The same site, written another way, is fine.
+        assert_eq!(
+            disguised_link("github.com/a/b", "HTTPS://www.GitHub.com:443/a/b"),
+            None
+        );
+        // Words that are not an address are fine too.
+        assert_eq!(disguised_link("the docs", "https://evil.example"), None);
+        // A user name before the host does not hide the real host.
+        assert_eq!(
+            host_of("https://github.com@evil.example/x").as_deref(),
+            Some("evil.example")
+        );
+    }
+
+    #[test]
     fn word_at_selects_the_word_under_the_cursor() {
         let text = "hello wörld_1, ok";
         assert_eq!(&text[word_at(text, 1)], "hello");
@@ -497,6 +636,80 @@ mod ui_tests {
             cx.opened_url().as_deref(),
             Some("https://example.org/a/long/enough/path/to/hit")
         );
+    }
+
+    fn open_rich<'a>(
+        text: &'static str,
+        url: &'static str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<SelectableText>, &'a mut VisualTestContext) {
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = SelectableText::new("block", window, cx);
+            let links = vec![Link {
+                range: 0..text.len(),
+                url: url.to_string(),
+            }];
+            view.set_rich(text, Vec::new(), links, cx);
+            view
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn a_disguised_link_asks_before_opening(cx: &mut TestAppContext) {
+        let (_, cx) = open_rich(
+            "https://github.com/radicle-dev/heartwood",
+            "https://evil.example/login",
+            cx,
+        );
+        let bounds = cx.debug_bounds("block").unwrap();
+        let on_link = gpui::point(bounds.left() + px(40.), bounds.top() + px(5.));
+        cx.simulate_click(on_link, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
+
+        cx.simulate_click(on_link, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_prompt_answer("Open");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://evil.example/login")
+        );
+    }
+
+    #[gpui::test]
+    fn hovering_a_link_shows_where_it_goes(cx: &mut TestAppContext) {
+        let (view, cx) = open_rich("the docs", "https://example.org/docs", cx);
+        let bounds = cx.debug_bounds("block").unwrap();
+        assert!(cx.debug_bounds("link-target").is_none());
+        cx.simulate_mouse_move(
+            gpui::point(bounds.left() + px(10.), bounds.top() + px(5.)),
+            None,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.hovered_url(), Some("https://example.org/docs"))
+        });
+        let target = cx.debug_bounds("link-target").unwrap();
+        assert!(target.top() > bounds.top());
+
+        // Beside the text there is no link.
+        cx.simulate_mouse_move(
+            gpui::point(bounds.right() - px(2.), bounds.top() + px(5.)),
+            None,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.hovered_url(), None));
+        assert!(cx.debug_bounds("link-target").is_none());
     }
 
     #[gpui::test]

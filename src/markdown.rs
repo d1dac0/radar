@@ -68,6 +68,7 @@ pub fn parse(source: &str, html: RawHtml) -> Vec<Block> {
     Reader {
         events: Parser::new_ext(source, options),
         html,
+        depth: 0,
     }
     .blocks()
 }
@@ -104,11 +105,18 @@ fn is_inline_end(tag: &TagEnd) -> bool {
 }
 
 /// Only web and mail links open. A relative link has nowhere to go here.
+/// Schemes are compared without regard to case, as in `HTTPS://`.
 fn openable(url: &str) -> bool {
-    ["http://", "https://", "mailto:"]
-        .iter()
-        .any(|scheme| url.starts_with(scheme))
+    ["http://", "https://", "mailto:"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    })
 }
+
+/// How deep quotes and lists nest before the rest is kept at one level.
+/// Reading, building and laying out the blocks all recurse, so without a
+/// limit a line of a few thousand `>` overflows the stack.
+const MAX_DEPTH: usize = 16;
 
 #[derive(Default)]
 struct InlineBuilder {
@@ -228,12 +236,26 @@ impl InlineBuilder {
 struct Reader<'a> {
     events: Parser<'a>,
     html: RawHtml,
+    /// How many quotes and list items the reader is inside.
+    depth: usize,
 }
 
 impl Reader<'_> {
+    /// Reads the blocks of a quote or list item, one level deeper.
+    fn nested(&mut self) -> Vec<Block> {
+        self.depth += 1;
+        let blocks = self.blocks();
+        self.depth -= 1;
+        blocks
+    }
+
     /// Reads blocks up to the end of the container they are in.
     fn blocks(&mut self) -> Vec<Block> {
         let mut out = Vec::new();
+        // Containers opened past `MAX_DEPTH`: their blocks join this level,
+        // and their ends don't end it.
+        let mut flattened = 0usize;
+        let flatten = self.depth >= MAX_DEPTH;
         // Text that sits straight in a list item, without a paragraph.
         let mut loose = InlineBuilder::default();
         fn flush(loose: &mut InlineBuilder, out: &mut Vec<Block>) {
@@ -250,6 +272,7 @@ impl Reader<'_> {
                 Event::Start(tag) => {
                     flush(&mut loose, &mut out);
                     match tag {
+                        Tag::BlockQuote(_) | Tag::List(_) | Tag::Item if flatten => flattened += 1,
                         Tag::Paragraph => {
                             let text = self.inline();
                             if !text.text.is_empty() {
@@ -260,7 +283,7 @@ impl Reader<'_> {
                             level: level as u8,
                             text: self.inline(),
                         }),
-                        Tag::BlockQuote(_) => out.push(Block::Quote(self.blocks())),
+                        Tag::BlockQuote(_) => out.push(Block::Quote(self.nested())),
                         Tag::CodeBlock(_) => {
                             let code = self.raw_text();
                             out.push(Block::Code(code.trim_end().to_string()));
@@ -284,12 +307,16 @@ impl Reader<'_> {
                         }),
                         Tag::Table(_) => out.push(self.table()),
                         // Anything else: keep what is inside it.
-                        _ => out.extend(self.blocks()),
+                        _ if flatten => flattened += 1,
+                        _ => out.extend(self.nested()),
                     }
                 }
                 Event::End(_) => {
                     flush(&mut loose, &mut out);
-                    return out;
+                    if flattened == 0 {
+                        return out;
+                    }
+                    flattened -= 1;
                 }
                 Event::Rule => {
                     flush(&mut loose, &mut out);
@@ -331,7 +358,7 @@ impl Reader<'_> {
         let mut items = Vec::new();
         while let Some(event) = self.events.next() {
             match event {
-                Event::Start(Tag::Item) => items.push(self.blocks()),
+                Event::Start(Tag::Item) => items.push(self.nested()),
                 Event::End(_) => break,
                 _ => {}
             }
@@ -703,6 +730,67 @@ mod tests {
         assert_eq!(body.text, "Build status image docs");
         assert_eq!(body.links.len(), 2);
         assert_eq!(&body.text[body.links[1].range.clone()], "image");
+    }
+
+    /// How many quotes and list items deep the blocks go.
+    fn depth(blocks: &[Block]) -> usize {
+        blocks
+            .iter()
+            .map(|block| match block {
+                Block::Quote(inner) => 1 + depth(inner),
+                Block::List { items, .. } => 1 + items.iter().map(|i| depth(i)).max().unwrap_or(0),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Parses on a thread with a small stack, as a release build's main
+    /// thread could have, so a deep recursion fails here and not by luck.
+    fn parse_on_small_stack(source: String) -> Vec<Block> {
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || parse(&source, RawHtml::Strip))
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[test]
+    fn deep_nesting_is_flattened_and_keeps_the_text() {
+        let quotes = parse_on_small_stack(format!("{} deep", ">".repeat(5000)));
+        assert!(depth(&quotes) <= MAX_DEPTH, "{}", depth(&quotes));
+        fn last_text(blocks: &[Block]) -> String {
+            match blocks.last() {
+                Some(Block::Quote(inner)) => last_text(inner),
+                Some(Block::List { items, .. }) => last_text(items.last().unwrap()),
+                Some(Block::Paragraph(text)) => text.text.clone(),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(last_text(&quotes), "deep");
+
+        let lists = parse_on_small_stack(format!("{}item\n\nafter", "> - ".repeat(3000)));
+        assert!(depth(&lists) <= MAX_DEPTH + 1, "{}", depth(&lists));
+        assert_eq!(last_text(&lists), "after");
+
+        // Shallow nesting is kept as it is.
+        let shallow = parse(">>> three", RawHtml::Strip);
+        assert_eq!(depth(&shallow), 3);
+    }
+
+    #[test]
+    fn link_schemes_are_compared_without_case() {
+        let blocks = parse(
+            "[a](HTTPS://example.org) [b](Mailto:me@example.org) [c](File:///etc/passwd)",
+            RawHtml::Strip,
+        );
+        let urls: Vec<&str> = text(&blocks, 0)
+            .links
+            .iter()
+            .map(|link| link.url.as_str())
+            .collect();
+        assert_eq!(urls, ["HTTPS://example.org", "Mailto:me@example.org"]);
     }
 
     #[test]
