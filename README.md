@@ -105,8 +105,9 @@ Radar needs no configuration. These environment variables change its defaults:
 | `RADICLE_SEARCH_BASE_URL` | The search server. rad-meta reads the same variable. | `https://search.radicle.xyz` |
 | `RADICLE_SEED_BASE_URL` | The seed nodes used for READMEs, delegate names and the fallback search, tried in order. One address, or several separated by commas. Overrides `seeds.txt`. | `https://iris.radicle.xyz`, then `https://rosa.radicle.xyz`, then `https://seed.radicle.xyz` |
 | `RADAR_THEME` | `light` or `dark`, in place of the system setting. | Follows the system |
+| `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version. | On |
 
-Radar keeps two files: saved results in `~/.rad-meta-index.json`, and the window's size and position in `radar/window.json` inside your system's config folder. To use other seed nodes without the variable, list them in `radar/seeds.txt` in the same folder, one address per line; `#` starts a comment. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
+Radar keeps two files: saved results in `~/.rad-meta-index.json`, and the window's size and position in `radar/window.json` inside your system's config folder. Once a day Radar asks GitHub for the latest release (one request to `api.github.com`, nothing else sent) and shows a line in the sidebar when a newer version is out; the answer is kept in `radar/updates.json`, and **Don't check for new versions** under that line turns it off for good. To use other seed nodes without the variable, list them in `radar/seeds.txt` in the same folder, one address per line; `#` starts a comment. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
 
 ### When the search service is down
 

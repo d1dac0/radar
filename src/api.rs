@@ -387,7 +387,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// One HTTP agent for every request, so connections are reused instead of
 /// paying a new TCP and TLS handshake each time.
-fn agent() -> &'static ureq::Agent {
+pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
     AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
