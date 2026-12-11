@@ -461,22 +461,31 @@ fn highlight(style: Inline) -> HighlightStyle {
     }
 }
 
+/// The text's links, and the addresses written out in it that are not
+/// already a link or inside inline code.
+fn with_bare_links(rich: &RichText) -> Vec<Link> {
+    let overlaps = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
+    let mut links = rich.links.clone();
+    for found in find_links(&rich.text) {
+        let taken = links.iter().any(|link| overlaps(&link.range, &found.range));
+        let in_code = rich
+            .styles
+            .iter()
+            .any(|(range, style)| style.code && overlaps(range, &found.range));
+        if !taken && !in_code {
+            links.push(found);
+        }
+    }
+    links
+}
+
 fn text_entity(rich: &RichText, window: &mut Window, cx: &mut App) -> Entity<SelectableText> {
     let styles = rich
         .styles
         .iter()
         .map(|(range, style)| (range.clone(), highlight(*style)))
         .collect();
-    // Addresses written out in the text are links too.
-    let mut links = rich.links.clone();
-    for found in find_links(&rich.text) {
-        let overlaps = links
-            .iter()
-            .any(|link| link.range.start < found.range.end && found.range.start < link.range.end);
-        if !overlaps {
-            links.push(found);
-        }
-    }
+    let links = with_bare_links(rich);
     cx.new(|cx| {
         let mut text = SelectableText::new("md-text", window, cx);
         text.set_rich(rich.text.clone(), styles, links, cx);
@@ -986,6 +995,19 @@ mod tests {
             .map(|link| link.url.as_str())
             .collect();
         assert_eq!(urls, ["HTTPS://example.org", "Mailto:me@example.org"]);
+    }
+
+    #[test]
+    fn addresses_in_inline_code_are_not_links() {
+        let blocks = parse(
+            "Run `curl https://example.org/install` or see https://example.org/docs",
+            RawHtml::Strip,
+        );
+        let urls: Vec<String> = with_bare_links(text(&blocks, 0))
+            .into_iter()
+            .map(|link| link.url)
+            .collect();
+        assert_eq!(urls, ["https://example.org/docs"]);
     }
 
     #[test]
