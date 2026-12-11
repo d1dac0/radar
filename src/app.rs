@@ -144,6 +144,10 @@ pub struct Radar {
     /// Bumped on every new request, so late answers can be dropped.
     generation: u64,
     active_query: String,
+    /// The search the results on screen answered.
+    results_query: String,
+    /// Why the last search failed, while the earlier results stay on screen.
+    stale: Option<SharedString>,
     elapsed: Option<Duration>,
     toast: Option<SharedString>,
     toast_generation: u64,
@@ -198,6 +202,8 @@ impl Radar {
             backend,
             generation: 0,
             active_query: String::new(),
+            results_query: String::new(),
+            stale: None,
             elapsed: None,
             toast: None,
             toast_generation: 0,
@@ -247,6 +253,7 @@ impl Radar {
         self.selected = None;
         self.elapsed = None;
         self.notice = None;
+        self.stale = None;
         self.active_query.clear();
         cx.notify();
     }
@@ -279,6 +286,8 @@ impl Radar {
                 match outcome {
                     Ok((results, notice)) => {
                         this.results = results;
+                        this.results_query = this.active_query.clone();
+                        this.stale = None;
                         if notice.is_some() {
                             // Only repositories come back from the fallback.
                             this.filter = None;
@@ -306,9 +315,14 @@ impl Radar {
                             );
                             return;
                         }
-                        this.results.clear();
-                        this.notice = None;
-                        this.status = Status::Failed(message);
+                        if this.results.is_empty() {
+                            this.notice = None;
+                            this.status = Status::Failed(message);
+                        } else {
+                            // Keep what was on screen and say what went wrong.
+                            this.stale = Some(message.into());
+                            this.status = Status::Ready;
+                        }
                     }
                 }
                 cx.notify();
@@ -506,6 +520,9 @@ impl Radar {
         self.view = view;
         self.filter = None;
         self.selected = None;
+        // Results from another view would mislead if the next load fails.
+        self.results.clear();
+        self.stale = None;
         match view {
             View::Search => {
                 let text = self.input_text(cx);
@@ -543,6 +560,9 @@ impl Radar {
     }
 
     fn retry(&mut self, cx: &mut Context<Self>) {
+        // Asking by hand always tries the search service again, even inside
+        // the pause that follows a failure.
+        self.search_down_at = None;
         if !self.active_query.is_empty() {
             self.run_query(self.active_query.clone(), false, cx);
         }
@@ -821,6 +841,9 @@ impl Radar {
     fn render_list(&self, visible: &[usize], cx: &mut Context<Self>) -> Div {
         let heading = match self.view {
             View::Search if self.active_query.is_empty() => "Search".to_string(),
+            View::Search if self.stale.is_some() => {
+                format!("Results for \"{}\"", self.results_query)
+            }
             View::Search => format!("Results for \"{}\"", self.active_query),
             View::Latest(kind) => format!("Latest {}", kind.label().to_lowercase()),
             View::Saved => "Saved".to_string(),
@@ -955,6 +978,44 @@ impl Radar {
                 .hover(|style| style.text_color(theme::text()))
                 .child(label)
         };
+
+        if let (Status::Ready, Some(error)) = (&self.status, &self.stale) {
+            let danger = theme::danger();
+            let what = if self.view == View::Search {
+                format!(
+                    "The search for \"{}\" failed. These are the earlier results.",
+                    self.active_query
+                )
+            } else {
+                "Reloading failed. These are the earlier results.".to_string()
+            };
+            return Some(
+                frame()
+                    .debug_selector(|| "stale-notice".to_string())
+                    .py_2()
+                    .bg(danger.opacity(0.1))
+                    .border_color(danger.opacity(0.3))
+                    .child(div().pt(px(1.)).child(icon("icons/alert.svg", 14., danger)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(what)
+                            .child(div().text_color(theme::text_faint()).child(error.clone()))
+                            .child(
+                                div()
+                                    .flex()
+                                    .child(link("retry-stale", "Try again").on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)),
+                                    )),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         match &self.status {
             Status::Ready => {
@@ -2196,6 +2257,48 @@ mod ui_tests {
         // Taller than any window: the pane scrolls, the README is not squeezed.
         let readme = cx.debug_bounds("readme").unwrap();
         assert!(readme.size.height > px(2000.), "{:?}", readme.size.height);
+    }
+
+    #[gpui::test]
+    fn a_failed_search_keeps_the_earlier_results(cx: &mut TestAppContext) {
+        let online = Arc::new(AtomicBool::new(true));
+        let mut backend = backend(&online);
+        // Nothing answers while offline, not even the fallback.
+        backend.fallback = Arc::new(|_| anyhow::bail!("Could not reach the seed node"));
+        let (view, cx) = open("alpha", backend, cx);
+        online.store(false, Ordering::SeqCst);
+
+        cx.simulate_keystrokes(&command("k"));
+        cx.simulate_input("beta");
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(this.status, Status::Ready));
+            assert_eq!(this.results.len(), 3);
+            assert!(this.stale.is_some());
+            assert_eq!(this.results_query, "alpha");
+        });
+        assert!(cx.debug_bounds("stale-notice").is_some());
+
+        // Try again, back online: the new search replaces the old results.
+        online.store(true, Ordering::SeqCst);
+        click("retry-stale", cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.stale.is_none());
+            assert_eq!(this.results_query, "beta");
+        });
+        assert!(cx.debug_bounds("stale-notice").is_none());
+    }
+
+    #[gpui::test]
+    fn the_first_failed_search_shows_the_full_error(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(false)));
+        backend.fallback = Arc::new(|_| anyhow::bail!("Could not reach the seed node"));
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(this.status, Status::Failed(_)));
+            assert!(this.stale.is_none());
+        });
+        assert!(cx.debug_bounds("retry").is_some());
     }
 
     #[gpui::test]
