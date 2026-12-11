@@ -13,7 +13,8 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - **Search** the Radicle network as you type.
 - **Filter** results by type: repos, issues or patches.
 - **Browse** the latest repos, issues and patches.
-- **Read** a result in the side pane: description, seed, patch and issue counts, delegates and the head commit.
+- **Read** a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
+- **Read the README** of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, and links open in the browser.
 - **Copy** the RID, the web link or the `rad clone` command with one click.
 - **Open** any result on app.radicle.xyz.
 - **Save** results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
@@ -79,6 +80,7 @@ The seed node is `https://iris.radicle.xyz`. Set `RADICLE_SEED_BASE_URL` to use 
 | `src/api.rs` | API types, the query call and the local index, ported from rad-meta. Also the seed node calls: fallback search and repository detail. |
 | `src/app.rs` | The window: sidebar, result list and reading pane. |
 | `src/text_input.rs` | The search box. Adapted from GPUI's `input` example. |
+| `src/markdown.rs` | Markdown for READMEs and descriptions: parsing and layout. |
 | `src/selectable_text.rs` | Text in the reading pane that can be selected, copied and clicked. |
 | `src/theme.rs` | Colours and the icons compiled into the binary. |
 

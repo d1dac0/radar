@@ -4,6 +4,7 @@
 
 mod api;
 mod app;
+mod markdown;
 mod selectable_text;
 mod text_input;
 mod theme;
@@ -29,6 +30,9 @@ fn main() {
             // `radar heartwood` opens with that search already running.
             let initial_query = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
 
+            // The screenshot script sets this, so its window opens without
+            // keyboard focus and can't catch what the user is typing elsewhere.
+            let background = std::env::var_os("RADAR_BACKGROUND").is_some();
             let bounds = Bounds::centered(None, size(px(1320.), px(820.)), cx);
             cx.open_window(
                 WindowOptions {
@@ -38,6 +42,7 @@ fn main() {
                         title: Some("Radar".into()),
                         ..Default::default()
                     }),
+                    focus: !background,
                     ..Default::default()
                 },
                 move |window, cx| {
