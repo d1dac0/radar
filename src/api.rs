@@ -476,44 +476,169 @@ pub fn query(query: &str) -> Result<Vec<SearchResult>, SearchError> {
 // also where the reading pane gets what the search index leaves out: delegate
 // names and the README.
 
-const DEFAULT_SEED_URL: &str = "https://iris.radicle.xyz";
+/// Seed nodes tried in order when nothing else is set. Each is a separate
+/// node (seed.radicle.garden and ash.radicle.garden are other names for the
+/// first two). Checked on 2026-12-11: all three answer `/repos/search`. rosa
+/// is slower (about 5 s) but holds far more than seed.radicle.xyz, which
+/// listed 13 repositories, so it comes second.
+const DEFAULT_SEEDS: [&str; 3] = [
+    "https://iris.radicle.xyz",
+    "https://rosa.radicle.xyz",
+    "https://seed.radicle.xyz",
+];
 /// The node caps a page at 100 repos whatever is asked for.
 pub const SEED_PAGE_SIZE: usize = 100;
 
-fn seed_url() -> String {
-    std::env::var("RADICLE_SEED_BASE_URL").unwrap_or_else(|_| DEFAULT_SEED_URL.to_string())
+/// The file that can replace the default list: one address per line, `#`
+/// starts a comment. In the system's config folder, next to `window.json`.
+pub fn seeds_file() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("radar").join("seeds.txt"))
 }
 
-/// Host name of the seed node, for messages.
-pub fn seed_host() -> String {
-    let url = seed_url();
+/// Reads a list of seed addresses: separated by lines, commas or spaces, with
+/// `#` comments. Anything that isn't an http(s) address is skipped.
+pub fn parse_seed_list_text(text: &str) -> Vec<String> {
+    let mut seeds: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        for item in line.split([',', ' ', '\t']) {
+            let item = item.trim().trim_end_matches('/');
+            let lower = item.to_ascii_lowercase();
+            let host = lower
+                .strip_prefix("https://")
+                .or_else(|| lower.strip_prefix("http://"));
+            if host.is_some_and(|host| !host.is_empty()) && !seeds.iter().any(|s| s == item) {
+                seeds.push(item.to_string());
+            }
+        }
+    }
+    seeds
+}
+
+/// The seed nodes to try, in order: `RADICLE_SEED_BASE_URL` if set (one or
+/// more addresses), else `seeds.txt` if it lists any, else the defaults.
+pub fn seed_urls() -> Vec<String> {
+    let from_env = std::env::var("RADICLE_SEED_BASE_URL")
+        .map(|value| parse_seed_list_text(&value))
+        .unwrap_or_default();
+    if !from_env.is_empty() {
+        return from_env;
+    }
+    let from_file = seeds_file()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| parse_seed_list_text(&text))
+        .unwrap_or_default();
+    if !from_file.is_empty() {
+        return from_file;
+    }
+    DEFAULT_SEEDS.iter().map(|seed| seed.to_string()).collect()
+}
+
+/// Host name of a seed address, for messages.
+pub fn host_of(url: &str) -> String {
     url.split("://")
         .last()
-        .unwrap_or(&url)
+        .unwrap_or(url)
         .trim_end_matches('/')
         .to_string()
 }
 
-fn seed_get(path: &str) -> Result<String> {
-    seed_fetch(path)?
-        .ok_or_else(|| anyhow::anyhow!("The seed node {} returned status 404", seed_host()))
+/// The node that answered last, so the next request starts there.
+static LAST_GOOD_SEED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Host name of the seed node in use: the one that answered last, or the
+/// first in the list.
+pub fn seed_host() -> String {
+    let last = LAST_GOOD_SEED.lock().ok().and_then(|last| last.clone());
+    host_of(&last.unwrap_or_else(|| seed_urls().remove(0)))
 }
 
-/// One request to the seed node. `Ok(None)` when it answers 404 Not Found.
-fn seed_fetch(path: &str) -> Result<Option<String>> {
-    let url = format!("{}/api/v1/{path}", seed_url());
-    match agent().get(&url).call() {
-        Ok(response) => response
-            .into_string()
-            .map(Some)
-            .context("Could not read the seed node's answer"),
-        Err(ureq::Error::Status(404, _)) => Ok(None),
-        Err(ureq::Error::Status(code, _)) => {
-            anyhow::bail!("The seed node {} returned status {code}", seed_host())
-        }
-        Err(error) => Err(anyhow::Error::new(error)
-            .context(format!("Could not reach the seed node {}", seed_host()))),
+/// The nodes in the order to try them: the last one that answered first.
+fn ordered(mut nodes: Vec<String>, preferred: Option<&str>) -> Vec<String> {
+    if let Some(at) = preferred.and_then(|p| nodes.iter().position(|node| node == p)) {
+        let node = nodes.remove(at);
+        nodes.insert(0, node);
     }
+    nodes
+}
+
+/// What one request to one seed node came to.
+#[derive(Debug)]
+enum Fetch {
+    Body(String),
+    NotFound,
+    /// Unreachable, cut off, a server error or a rate limit: another node
+    /// may still answer.
+    Unavailable(anyhow::Error),
+    /// The node refused the request (4xx): another node would too.
+    Refused(anyhow::Error),
+}
+
+/// Fetches `path` from the seed node at `base`. Blocking.
+type Fetcher<'a> = &'a dyn Fn(&str, &str) -> Fetch;
+
+fn fetch_seed(base: &str, path: &str) -> Fetch {
+    let host = host_of(base);
+    match agent().get(&format!("{base}/api/v1/{path}")).call() {
+        Ok(response) => match response.into_string() {
+            Ok(body) => Fetch::Body(body),
+            Err(error) => Fetch::Unavailable(
+                anyhow::Error::new(error).context(format!("The answer from {host} was cut off")),
+            ),
+        },
+        Err(ureq::Error::Status(404, _)) => Fetch::NotFound,
+        Err(ureq::Error::Status(code, _)) if code >= 500 || code == 429 => Fetch::Unavailable(
+            anyhow::anyhow!("The seed node {host} returned status {code}"),
+        ),
+        Err(ureq::Error::Status(code, _)) => Fetch::Refused(anyhow::anyhow!(
+            "The seed node {host} returned status {code}"
+        )),
+        Err(error) => Fetch::Unavailable(
+            anyhow::Error::new(error).context(format!("Could not reach the seed node {host}")),
+        ),
+    }
+}
+
+/// What trying one node came to.
+enum Attempt<T> {
+    Done(T),
+    /// Try the next node, keeping this reason in case none answers.
+    Next(anyhow::Error),
+    /// Stop: the request itself is the problem.
+    Stop(anyhow::Error),
+}
+
+/// Tries each node in turn until one gives an answer. Returns the answer and
+/// the address of the node that gave it.
+fn first_answer<T>(
+    nodes: &[String],
+    mut attempt: impl FnMut(&str) -> Attempt<T>,
+) -> Result<(T, String)> {
+    let mut reasons = Vec::new();
+    for node in nodes {
+        match attempt(node) {
+            Attempt::Done(value) => return Ok((value, node.clone())),
+            Attempt::Next(error) => reasons.push(format!("{error:#}")),
+            Attempt::Stop(error) => return Err(error),
+        }
+    }
+    match reasons.len() {
+        0 => anyhow::bail!("No seed node is set"),
+        1 => anyhow::bail!("{}", reasons.remove(0)),
+        _ => anyhow::bail!("No seed node answered: {}", reasons.join("; ")),
+    }
+}
+
+/// Runs `job` over the configured nodes, starting with the last one that
+/// answered, and remembers which one answered this time.
+fn with_seeds<T>(job: impl FnOnce(&[String], Fetcher) -> Result<(T, String)>) -> Result<T> {
+    let preferred = LAST_GOOD_SEED.lock().ok().and_then(|last| last.clone());
+    let nodes = ordered(seed_urls(), preferred.as_deref());
+    let (value, node) = job(&nodes, &fetch_seed)?;
+    if let Ok(mut last) = LAST_GOOD_SEED.lock() {
+        *last = Some(node);
+    }
+    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -666,32 +791,92 @@ pub fn fallback_can_answer(query: &str) -> bool {
     kinds.is_empty() || kinds.iter().any(|kind| kind == "repo")
 }
 
-/// What the seed node answered in place of the search service.
+/// What a seed node answered in place of the search service.
 pub struct FallbackAnswer {
     pub results: Vec<SearchResult>,
     /// True when the node has more matches than this one page.
     pub more: bool,
+    /// Host name of the node that answered.
+    pub node: String,
 }
 
-/// Asks the seed node for repositories matching the query's words. With no
-/// words (the Latest view) it returns the first page of the node's list.
-/// One request either way. Blocking: call it off the UI thread.
+/// Asks the seed nodes, in turn, for repositories matching the query's words.
+/// With no words (the Latest view) it returns the first page of a node's list.
+/// Blocking: call it off the UI thread.
 pub fn seed_search(query: &str) -> Result<FallbackAnswer> {
+    with_seeds(|nodes, fetch| seed_search_on(nodes, fetch, query))
+}
+
+/// The first page of a node's repository list.
+fn list_page(fetch: Fetcher, node: &str) -> Attempt<Vec<SearchResult>> {
+    let path = format!("repos?show=all&perPage={SEED_PAGE_SIZE}&page=0");
+    match fetch(node, &path) {
+        Fetch::Body(json) => match parse_seed_list(&json) {
+            Ok(results) => Attempt::Done(results),
+            Err(error) => Attempt::Next(error.context(format!("From {}", host_of(node)))),
+        },
+        Fetch::NotFound => Attempt::Next(anyhow::anyhow!(
+            "The seed node {} does not list repositories",
+            host_of(node)
+        )),
+        Fetch::Unavailable(error) => Attempt::Next(error),
+        Fetch::Refused(error) => Attempt::Stop(error),
+    }
+}
+
+/// Whether a listed repository matches every word, by name or description.
+fn matches_words(result: &SearchResult, words: &[String]) -> bool {
+    let SearchResult::Repo(repo) = result else {
+        return false;
+    };
+    let text = format!(
+        "{} {}",
+        repo.name.as_deref().unwrap_or(""),
+        repo.description.as_deref().unwrap_or("")
+    )
+    .to_lowercase();
+    words.iter().all(|word| text.contains(&word.to_lowercase()))
+}
+
+fn seed_search_on(
+    nodes: &[String],
+    fetch: Fetcher,
+    query: &str,
+) -> Result<(FallbackAnswer, String)> {
     let (words, _) = split_query(query);
-    let results = if words.is_empty() {
-        parse_seed_list(&seed_get(&format!(
-            "repos?show=all&perPage={SEED_PAGE_SIZE}&page=0"
-        ))?)?
-    } else {
-        parse_seed_search(&seed_get(&format!(
+    let (results, node) = first_answer(nodes, |node| {
+        if words.is_empty() {
+            return list_page(fetch, node);
+        }
+        let path = format!(
             "repos/search?q={}&perPage={SEED_PAGE_SIZE}&page=0",
             urlencoding::encode(&words.join(" "))
-        ))?)?
-    };
-    Ok(FallbackAnswer {
+        );
+        match fetch(node, &path) {
+            Fetch::Body(json) => match parse_seed_search(&json) {
+                Ok(results) => Attempt::Done(results),
+                Err(error) => Attempt::Next(error.context(format!("From {}", host_of(node)))),
+            },
+            // An older node without search: filter the first page of its list.
+            Fetch::NotFound => match list_page(fetch, node) {
+                Attempt::Done(results) => Attempt::Done(
+                    results
+                        .into_iter()
+                        .filter(|result| matches_words(result, &words))
+                        .collect(),
+                ),
+                other => other,
+            },
+            Fetch::Unavailable(error) => Attempt::Next(error),
+            Fetch::Refused(error) => Attempt::Stop(error),
+        }
+    })?;
+    let answer = FallbackAnswer {
         more: results.len() >= SEED_PAGE_SIZE,
         results,
-    })
+        node: host_of(&node),
+    };
+    Ok((answer, node))
 }
 
 /// A delegate with the name its node announces, when it has one.
@@ -779,17 +964,43 @@ fn readme_outcome(response: Result<Option<String>>) -> (Option<Readme>, Option<S
     }
 }
 
-/// Loads a repository's counts, delegate names and README from the seed node.
-/// Two requests. A repository without a README is not an error.
-/// Blocking: call it off the UI thread.
+/// Loads a repository's counts, delegate names and README from the first seed
+/// node that has it. Two requests to that node. A repository without a README
+/// is not an error. Blocking: call it off the UI thread.
 pub fn repo_detail(rid: &str) -> Result<RepoDetail> {
     anyhow::ensure!(is_rid(rid), "Not a repository id: {rid}");
-    let mut detail = parse_repo_detail(&seed_get(&format!("repos/{rid}"))?)?;
-    if let Some(head) = &detail.head {
-        (detail.readme, detail.readme_error) =
-            readme_outcome(seed_fetch(&format!("repos/{rid}/readme/{head}")));
-    }
-    Ok(detail)
+    with_seeds(|nodes, fetch| repo_detail_on(nodes, fetch, rid))
+}
+
+fn repo_detail_on(nodes: &[String], fetch: Fetcher, rid: &str) -> Result<(RepoDetail, String)> {
+    first_answer(nodes, |node| {
+        let mut detail = match fetch(node, &format!("repos/{rid}")) {
+            Fetch::Body(json) => match parse_repo_detail(&json) {
+                Ok(detail) => detail,
+                Err(error) => {
+                    return Attempt::Next(error.context(format!("From {}", host_of(node))));
+                }
+            },
+            Fetch::NotFound => {
+                return Attempt::Next(anyhow::anyhow!(
+                    "The seed node {} does not have this repository",
+                    host_of(node)
+                ));
+            }
+            Fetch::Unavailable(error) => return Attempt::Next(error),
+            Fetch::Refused(error) => return Attempt::Stop(error),
+        };
+        // The README comes from the same node, so it matches the head.
+        if let Some(head) = &detail.head {
+            let response = match fetch(node, &format!("repos/{rid}/readme/{head}")) {
+                Fetch::Body(json) => Ok(Some(json)),
+                Fetch::NotFound => Ok(None),
+                Fetch::Unavailable(error) | Fetch::Refused(error) => Err(error),
+            };
+            (detail.readme, detail.readme_error) = readme_outcome(response);
+        }
+        Attempt::Done(detail)
+    })
 }
 
 // --- Display helpers ---
@@ -996,7 +1207,171 @@ mod tests {
         assert!(!fallback_can_answer("type:patch sync"));
     }
 
-    /// Talks to the real seed node. Run with `cargo test -- --ignored --nocapture`.
+    /// A node, a path prefix and what that node answers for it.
+    type FakeAnswer = (&'static str, &'static str, fn() -> Fetch);
+
+    /// A fake network: answers by node and path, and records every request.
+    struct FakeSeeds {
+        answers: Vec<FakeAnswer>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakeSeeds {
+        fn new(answers: Vec<FakeAnswer>) -> Self {
+            FakeSeeds {
+                answers,
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn fetch(&self, node: &str, path: &str) -> Fetch {
+            self.asked.lock().unwrap().push(format!("{node} {path}"));
+            self.answers
+                .iter()
+                .find(|(n, prefix, _)| node == *n && path.starts_with(prefix))
+                .map_or(Fetch::NotFound, |(_, _, answer)| answer())
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    fn nodes() -> Vec<String> {
+        vec![
+            "https://a.example".to_string(),
+            "https://b.example".to_string(),
+        ]
+    }
+
+    fn down() -> Fetch {
+        Fetch::Unavailable(anyhow::anyhow!("Could not reach the seed node"))
+    }
+
+    fn search_body() -> Fetch {
+        Fetch::Body(
+            r#"[{"rid":"rad:z3Jc","payloads":{"xyz.radicle.project":{"name":"heartwood","description":"Protocol"}},"delegates":[],"seeds":9}]"#
+                .to_string(),
+        )
+    }
+
+    fn list_body() -> Fetch {
+        Fetch::Body(SEED_SAMPLE.to_string())
+    }
+
+    #[test]
+    fn a_node_that_is_down_hands_over_to_the_next() {
+        let fake = FakeSeeds::new(vec![
+            ("https://a.example", "repos/search", down),
+            ("https://b.example", "repos/search", search_body),
+        ]);
+        let (answer, node) =
+            seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "heartwood").unwrap();
+        assert_eq!(node, "https://b.example");
+        assert_eq!(answer.node, "b.example");
+        assert_eq!(answer.results[0].title(), "heartwood");
+        assert_eq!(fake.asked().len(), 2);
+    }
+
+    #[test]
+    fn a_node_without_search_filters_its_list_instead() {
+        let fake = FakeSeeds::new(vec![("https://a.example", "repos?show=all", list_body)]);
+        let (answer, node) =
+            seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "CI broker").unwrap();
+        assert_eq!(node, "https://a.example");
+        let titles: Vec<_> = answer
+            .results
+            .iter()
+            .map(|r| r.title().to_string())
+            .collect();
+        assert_eq!(titles, ["radicle-ci-broker"]);
+        assert!(
+            !fake
+                .asked()
+                .iter()
+                .any(|asked| asked.starts_with("https://b.example"))
+        );
+    }
+
+    #[test]
+    fn a_refused_request_is_not_sent_to_the_next_node() {
+        fn refused() -> Fetch {
+            Fetch::Refused(anyhow::anyhow!(
+                "The seed node a.example returned status 400"
+            ))
+        }
+        let fake = FakeSeeds::new(vec![("https://a.example", "repos/search", refused)]);
+        let error = seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "x")
+            .err()
+            .unwrap();
+        assert!(format!("{error:#}").contains("400"));
+        assert_eq!(fake.asked().len(), 1);
+    }
+
+    #[test]
+    fn when_every_node_fails_each_reason_is_given() {
+        let fake = FakeSeeds::new(vec![
+            ("https://a.example", "repos", down),
+            ("https://b.example", "repos", down),
+        ]);
+        let error = seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "")
+            .err()
+            .unwrap();
+        let message = format!("{error:#}");
+        assert!(message.starts_with("No seed node answered"), "{message}");
+        assert_eq!(message.matches("Could not reach").count(), 2, "{message}");
+    }
+
+    #[test]
+    fn detail_comes_from_the_first_node_that_has_the_repository() {
+        fn repo_body() -> Fetch {
+            Fetch::Body(
+                r#"{"payloads":{"xyz.radicle.project":{"data":{"name":"x"},"meta":{"head":"d7d3"}}},"delegates":[],"rid":"rad:zwTx","seeding":5}"#
+                    .to_string(),
+            )
+        }
+        fn readme_body() -> Fetch {
+            Fetch::Body(r#"{"binary":false,"name":"README.md","content":"Hello"}"#.to_string())
+        }
+        // a.example doesn't seed it (404); b.example does.
+        let fake = FakeSeeds::new(vec![
+            ("https://b.example", "repos/rad:zwTx/readme/", readme_body),
+            ("https://b.example", "repos/rad:zwTx", repo_body),
+        ]);
+        let (detail, node) =
+            repo_detail_on(&nodes(), &|n, p| fake.fetch(n, p), "rad:zwTx").unwrap();
+        assert_eq!(node, "https://b.example");
+        assert_eq!(detail.seeding, 5);
+        assert_eq!(detail.readme.map(|r| r.content).as_deref(), Some("Hello"));
+        assert_eq!(
+            fake.asked(),
+            [
+                "https://a.example repos/rad:zwTx",
+                "https://b.example repos/rad:zwTx",
+                "https://b.example repos/rad:zwTx/readme/d7d3",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_last_node_that_answered_is_tried_first() {
+        let order = ordered(nodes(), Some("https://b.example"));
+        assert_eq!(order, ["https://b.example", "https://a.example"]);
+        assert_eq!(ordered(nodes(), Some("https://gone.example")), nodes());
+        assert_eq!(ordered(nodes(), None), nodes());
+    }
+
+    #[test]
+    fn seed_lists_accept_lines_commas_and_comments() {
+        let text = "# my nodes\nhttps://a.example/\nhttps://b.example, http://c.example  # local\nftp://no.example\nnot a url\nhttps://a.example\nhttps://\n";
+        assert_eq!(
+            parse_seed_list_text(text),
+            ["https://a.example", "https://b.example", "http://c.example"]
+        );
+        assert!(parse_seed_list_text("  \n# nothing\n").is_empty());
+    }
+
+    /// Talks to the real seed nodes. Run with `cargo test -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn live_seed_search_and_detail() {
@@ -1008,17 +1383,23 @@ mod tests {
             started.elapsed()
         );
         assert!(!answer.results.is_empty());
-        let latest = seed_search("type:repo").expect("the seed node should list repos");
-        assert_eq!(latest.results.len(), SEED_PAGE_SIZE);
+        println!("answered by {}", answer.node);
+        let latest = seed_search("type:repo").expect("a seed node should list repos");
+        println!("{} listed by {}", latest.results.len(), latest.node);
+        assert!(!latest.results.is_empty());
+        assert!(latest.results.len() <= SEED_PAGE_SIZE);
+        let started = std::time::Instant::now();
         let detail = repo_detail(answer.results[0].rid()).expect("the repo should load");
         println!(
-            "detail: head {:?}, {} delegates, readme {:?}",
+            "detail in {:?}: head {:?}, {} delegates, readme {:?}, readme error {:?}",
+            started.elapsed(),
             detail.head,
             detail.delegates.len(),
             detail
                 .readme
                 .as_ref()
-                .map(|r| (r.name.clone(), r.content.len()))
+                .map(|r| (r.name.clone(), r.content.len())),
+            detail.readme_error
         );
     }
 

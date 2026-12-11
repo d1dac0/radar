@@ -190,6 +190,8 @@ pub struct Radar {
     search_down_at: Option<Instant>,
     /// Shown above the results when they come from the fallback.
     notice: Option<SharedString>,
+    /// Host name of the seed node that gave the results on screen.
+    fallback_node: Option<String>,
     scroll: ScrollHandle,
     /// Set when the app starts with a query: the first answer opens its top hit.
     select_first_on_load: bool,
@@ -256,6 +258,7 @@ impl Radar {
             toast_generation: 0,
             search_down_at: None,
             notice: None,
+            fallback_node: None,
             scroll: ScrollHandle::new(),
             select_first_on_load: !initial_query.trim().is_empty(),
             notice_mode: NoticeMode::Full,
@@ -670,8 +673,11 @@ impl Radar {
             }
         };
 
+        this.update(cx, |this, _| this.fallback_node = Some(answer.node.clone()))
+            .ok();
         let mut notice = format!(
-            "search.radicle.xyz is unreachable. Showing repositories from {seed}. Issues and patches are not available."
+            "search.radicle.xyz is unreachable. Showing repositories from {}. Issues and patches are not available.",
+            answer.node
         );
         if answer.more {
             notice.push_str(&format!(
@@ -1221,7 +1227,7 @@ impl Radar {
                             .child(icon("icons/alert.svg", 13., color))
                             .child(div().flex_1().truncate().child(format!(
                                 "Search is down. Repositories from {}.",
-                                api::seed_host()
+                                self.fallback_node.clone().unwrap_or_else(api::seed_host)
                             )))
                             .child(icon("icons/down.svg", 13., theme::text_faint()))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2452,6 +2458,7 @@ mod ui_tests {
                 Ok(api::FallbackAnswer {
                     results: vec![repo("seeded")],
                     more: false,
+                    node: "seed.example".to_string(),
                 })
             }),
             detail: Arc::new(|_| {
@@ -2627,6 +2634,7 @@ mod ui_tests {
                 Ok(api::FallbackAnswer {
                     results: vec![repo("seeded")],
                     more: false,
+                    node: "seed.example".to_string(),
                 })
             }
         });
@@ -2639,6 +2647,26 @@ mod ui_tests {
         });
         assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
         assert!(cx.debug_bounds("nav-issues").is_some());
+    }
+
+    #[gpui::test]
+    fn the_fallback_notice_names_the_node_that_answered(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(false)));
+        // The first node failed inside the fallback; the second answered.
+        backend.fallback = Arc::new(|_| {
+            Ok(api::FallbackAnswer {
+                results: vec![repo("seeded")],
+                more: false,
+                node: "second.example".to_string(),
+            })
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.results.len(), 1);
+            let notice = this.notice.as_ref().expect("a fallback notice");
+            assert!(notice.contains("second.example"), "{notice}");
+            assert_eq!(this.fallback_node.as_deref(), Some("second.example"));
+        });
     }
 
     #[gpui::test]
