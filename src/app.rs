@@ -83,7 +83,7 @@ const SEARCH_RETRY_AFTER: Duration = Duration::from_secs(120);
 /// How long the full fallback notice stays before it shrinks to one line.
 const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
 
-type SearchFn = dyn Fn(&str) -> anyhow::Result<Vec<SearchResult>> + Send + Sync;
+type SearchFn = dyn Fn(&str) -> Result<Vec<SearchResult>, api::SearchError> + Send + Sync;
 type FallbackFn = dyn Fn(&str) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
 type DetailFn = dyn Fn(&str) -> anyhow::Result<api::RepoDetail> + Send + Sync;
 
@@ -283,6 +283,10 @@ impl Radar {
     }
 
     fn run_query(&mut self, query: String, debounce: bool, cx: &mut Context<Self>) {
+        // Only the very first search may open its top hit by itself.
+        if self.generation > 0 {
+            self.select_first_on_load = false;
+        }
         self.generation += 1;
         let generation = self.generation;
         self.status = Status::Loading;
@@ -302,7 +306,10 @@ impl Radar {
                 }
             }
             let started = Instant::now();
-            let outcome = Self::answer(&this, query, cx).await;
+            let Some(outcome) = Self::answer(&this, query, generation, cx).await else {
+                // A newer request took over; this answer changes nothing.
+                return;
+            };
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
@@ -327,6 +334,7 @@ impl Radar {
                         this.elapsed = Some(started.elapsed());
                     }
                     Err(message) => {
+                        this.select_first_on_load = false;
                         // Issues and patches can't be listed during an
                         // outage: move to the view that still works.
                         if this.search_down_at.is_some()
@@ -477,13 +485,30 @@ impl Radar {
         .detach();
     }
 
-    /// Asks the search service, and the seed node if that fails. Returns the
-    /// results with a notice when they came from the fallback.
+    /// Records whether the search service is down, and redraws when that
+    /// changes.
+    fn set_search_down(&mut self, down: bool, cx: &mut Context<Self>) {
+        let was_down = self.search_down_at.is_some();
+        self.search_down_at = down.then(Instant::now);
+        if was_down != down {
+            cx.notify();
+        }
+    }
+
+    /// Asks the search service, and the seed node if the service is down.
+    /// Returns the results with a notice when they came from the fallback,
+    /// or `None` when request `generation` has been superseded: a late answer
+    /// neither changes the outage flag nor asks the fallback.
     async fn answer(
         this: &WeakEntity<Self>,
         query: String,
+        generation: u64,
         cx: &mut AsyncApp,
-    ) -> Result<(Vec<SearchResult>, Option<SharedString>), String> {
+    ) -> Option<Result<(Vec<SearchResult>, Option<SharedString>), String>> {
+        let current = |this: &WeakEntity<Self>, cx: &mut AsyncApp| {
+            this.read_with(cx, |this, _| this.generation == generation)
+                .unwrap_or(false)
+        };
         let (skip_search, backend) = this
             .read_with(cx, |this, _| {
                 (
@@ -492,7 +517,7 @@ impl Radar {
                     this.backend.clone(),
                 )
             })
-            .map_err(|_| "The window closed".to_string())?;
+            .ok()?;
         let mut search_error = "search.radicle.xyz is unreachable".to_string();
         if !skip_search {
             let search_query = query.clone();
@@ -503,14 +528,25 @@ impl Radar {
                     async move { search(&search_query) }
                 })
                 .await;
+            if !current(this, cx) {
+                return None;
+            }
             match outcome {
                 Ok(results) => {
-                    this.update(cx, |this, _| this.search_down_at = None).ok();
-                    return Ok((results, None));
+                    this.update(cx, |this, cx| this.set_search_down(false, cx))
+                        .ok();
+                    return Some(Ok((results, None)));
                 }
-                Err(error) => {
+                // The service is up but could not answer this search: say
+                // why, and don't treat it as an outage.
+                Err(api::SearchError::Failed(error)) => {
+                    this.update(cx, |this, cx| this.set_search_down(false, cx))
+                        .ok();
+                    return Some(Err(format!("{error:#}")));
+                }
+                Err(api::SearchError::Down(error)) => {
                     search_error = format!("{error:#}");
-                    this.update(cx, |this, _| this.search_down_at = Some(Instant::now()))
+                    this.update(cx, |this, cx| this.set_search_down(true, cx))
                         .ok();
                 }
             }
@@ -518,12 +554,12 @@ impl Radar {
 
         let seed = api::seed_host();
         if !api::fallback_can_answer(&query) {
-            return Err(format!(
+            return Some(Err(format!(
                 "{search_error}. The fallback, {seed}, lists repositories only, not issues or patches."
-            ));
+            )));
         }
 
-        let answer = cx
+        let answer = match cx
             .background_executor()
             .spawn({
                 let fallback = backend.fallback.clone();
@@ -531,9 +567,14 @@ impl Radar {
                 async move { fallback(&fallback_query) }
             })
             .await
-            .map_err(|error| {
-                format!("{search_error}. The fallback did not answer either: {error:#}")
-            })?;
+        {
+            Ok(answer) => answer,
+            Err(error) => {
+                return Some(Err(format!(
+                    "{search_error}. The fallback did not answer either: {error:#}"
+                )));
+            }
+        };
 
         let mut notice = format!(
             "search.radicle.xyz is unreachable. Showing repositories from {seed}. Issues and patches are not available."
@@ -545,7 +586,7 @@ impl Radar {
             ));
         }
         let results = answer.results;
-        Ok((results, Some(notice.into())))
+        Some(Ok((results, Some(notice.into()))))
     }
 
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
@@ -2263,7 +2304,9 @@ mod ui_tests {
                 if search_up.load(Ordering::SeqCst) {
                     Ok(vec![repo("alpha"), repo("beta"), repo("gamma")])
                 } else {
-                    anyhow::bail!("Could not reach the search service")
+                    Err(api::SearchError::Down(anyhow::anyhow!(
+                        "Could not reach the search service"
+                    )))
                 }
             }),
             fallback: Arc::new(|_| {
@@ -2422,6 +2465,79 @@ mod ui_tests {
         assert!(on_disk.contains(&repo("outside")));
         view.read_with(cx, |this, _| assert!(this.saved.contains(&repo("outside"))));
         std::fs::remove_file(index_path).ok();
+    }
+
+    #[gpui::test]
+    fn a_refused_search_is_an_error_not_an_outage(cx: &mut TestAppContext) {
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|_| {
+            Err(api::SearchError::Failed(anyhow::anyhow!(
+                "The search API returned status 400"
+            )))
+        });
+        backend.fallback = Arc::new({
+            let calls = fallback_calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(api::FallbackAnswer {
+                    results: vec![repo("seeded")],
+                    more: false,
+                })
+            }
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(&this.status, Status::Failed(message) if message.contains("400")));
+            assert!(this.search_down_at.is_none());
+            assert!(this.notice.is_none());
+            assert_eq!(this.listable_kinds().len(), 3);
+        });
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+        assert!(cx.debug_bounds("nav-issues").is_some());
+    }
+
+    #[gpui::test]
+    fn a_superseded_search_does_not_touch_the_outage_flag(cx: &mut TestAppContext) {
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend(&Arc::new(AtomicBool::new(false)));
+        backend.fallback = Arc::new({
+            let calls = fallback_calls.clone();
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("Could not reach the seed node")
+            }
+        });
+        let (view, cx) = open("", backend, cx);
+        // A search starts, then the user moves to Saved before it answers.
+        view.update(cx, |this, cx| {
+            this.run_query("alpha".to_string(), false, cx);
+            this.set_view(View::Saved, cx);
+        });
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.search_down_at.is_none());
+            assert!(this.view == View::Saved);
+        });
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[gpui::test]
+    fn a_failed_first_search_does_not_select_a_later_result(cx: &mut TestAppContext) {
+        let search_up = Arc::new(AtomicBool::new(false));
+        let mut backend = backend(&search_up);
+        backend.fallback = Arc::new(|_| anyhow::bail!("Could not reach the seed node"));
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(this.status, Status::Failed(_)));
+            assert!(!this.select_first_on_load);
+        });
+        search_up.store(true, Ordering::SeqCst);
+        click("retry", cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.results.len(), 3);
+            assert_eq!(this.selected, None);
+        });
     }
 
     #[gpui::test]
