@@ -80,6 +80,11 @@ const SIDEBAR_WIDTH: f32 = 236.;
 const TITLEBAR_HEIGHT: f32 = 32.;
 
 const SEARCH_RETRY_AFTER: Duration = Duration::from_secs(120);
+/// A repository's detail loads once the selection has rested this long, so
+/// moving through a list doesn't send a request for every row passed.
+const DETAIL_REST: Duration = Duration::from_millis(200);
+/// How many repositories' details are kept. The oldest go first.
+const DETAIL_CACHE: usize = 50;
 /// How long the full fallback notice stays before it shrinks to one line.
 const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
 
@@ -132,7 +137,20 @@ enum NoticeMode {
 enum DetailState {
     Loading,
     Ready(Arc<api::RepoDetail>),
-    Failed,
+    /// Why the load failed. Retried on reselect or with the Retry button.
+    Failed(String),
+}
+
+impl DetailState {
+    /// True when loading again could give more: the load failed, or the
+    /// README request did.
+    fn retryable(&self) -> bool {
+        match self {
+            DetailState::Loading => false,
+            DetailState::Ready(detail) => detail.readme_error.is_some(),
+            DetailState::Failed(_) => true,
+        }
+    }
 }
 
 enum Status {
@@ -183,8 +201,13 @@ pub struct Radar {
     readme_for: Option<String>,
     /// Which result those two currently hold: its key, title and description.
     detail_key: Option<(String, String, String)>,
-    /// Extra repository data from the seed node, by RID, kept for the session.
+    /// Extra repository data from the seed node, by RID.
     details: std::collections::HashMap<String, DetailState>,
+    /// The RIDs in `details`, least recently selected first.
+    detail_order: std::collections::VecDeque<String>,
+    /// Bumped on every selection change, so a pending detail load for a row
+    /// the selection only passed through is dropped.
+    detail_wait: u64,
     _input_events: Subscription,
     _appearance: Subscription,
 }
@@ -239,6 +262,8 @@ impl Radar {
             readme_for: None,
             detail_key: None,
             details: std::collections::HashMap::new(),
+            detail_order: std::collections::VecDeque::new(),
+            detail_wait: 0,
             _input_events: input_events,
             _appearance: appearance,
         };
@@ -423,8 +448,9 @@ impl Radar {
                 cx,
             );
             self.detail_key = key;
+            self.detail_wait += 1;
             if let Some(SearchResult::Repo(repo)) = self.selected_result() {
-                self.load_detail(repo.rid.clone(), cx);
+                self.load_detail_at_rest(repo.rid.clone(), cx);
             }
         }
         self.sync_readme(window, cx);
@@ -471,12 +497,42 @@ impl Radar {
         .detach();
     }
 
-    /// Fetches a repository's counts, delegate names and README, once.
+    /// Loads a repository's detail once the selection has rested on it.
+    fn load_detail_at_rest(&mut self, rid: String, cx: &mut Context<Self>) {
+        if !self.details.get(&rid).is_none_or(DetailState::retryable) {
+            // Already here or on its way: no need to wait.
+            self.load_detail(rid, cx);
+            return;
+        }
+        let wait = self.detail_wait;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DETAIL_REST).await;
+            this.update(cx, |this, cx| {
+                if this.detail_wait == wait {
+                    this.load_detail(rid, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fetches a repository's counts, delegate names and README. A detail
+    /// that is loaded or loading is reused; a failed one is loaded again.
     fn load_detail(&mut self, rid: String, cx: &mut Context<Self>) {
-        if self.details.contains_key(&rid) {
+        self.detail_order.retain(|known| *known != rid);
+        self.detail_order.push_back(rid.clone());
+        if !self.details.get(&rid).is_none_or(DetailState::retryable) {
             return;
         }
         self.details.insert(rid.clone(), DetailState::Loading);
+        while self.details.len() > DETAIL_CACHE {
+            let Some(oldest) = self.detail_order.pop_front() else {
+                break;
+            };
+            self.details.remove(&oldest);
+        }
+        cx.notify();
         let detail = self.backend.detail.clone();
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -487,11 +543,19 @@ impl Radar {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if !matches!(this.details.get(&rid), Some(DetailState::Loading)) {
+                    // Dropped from the cache while it loaded.
+                    return;
+                }
                 let state = match outcome {
                     Ok(detail) => DetailState::Ready(Arc::new(detail)),
-                    Err(_) => DetailState::Failed,
+                    Err(error) => DetailState::Failed(format!("{error:#}")),
                 };
-                this.details.insert(rid, state);
+                this.details.insert(rid.clone(), state);
+                // A README shown for this repository is built again.
+                if this.readme_for.as_ref() == Some(&rid) {
+                    this.readme_for = None;
+                }
                 cx.notify();
             })
             .ok();
@@ -1515,7 +1579,7 @@ impl Radar {
 
         // The README, for repositories.
         let readme = match &result {
-            SearchResult::Repo(repo) => Some(self.render_readme(&repo.rid)),
+            SearchResult::Repo(repo) => Some(self.render_readme(&repo.rid, cx)),
             _ => None,
         };
 
@@ -1700,7 +1764,7 @@ impl Radar {
     }
 
     /// The README section of the reading pane, or the reason there is none.
-    fn render_readme(&self, rid: &str) -> Div {
+    fn render_readme(&self, rid: &str, cx: &mut Context<Self>) -> Div {
         let note = |text: String| {
             div()
                 .px_5()
@@ -1718,18 +1782,17 @@ impl Radar {
                     readme.name.clone(),
                     div().px_5().py_4().child(markdown::render(&self.readme)),
                 ),
-                None => (
-                    "README".to_string(),
-                    note("This repository has no README.".to_string()),
-                ),
+                None => match &detail.readme_error {
+                    Some(reason) => ("README".to_string(), self.detail_failure(rid, reason, cx)),
+                    None => (
+                        "README".to_string(),
+                        note("This repository has no README.".to_string()),
+                    ),
+                },
             },
-            Some(DetailState::Failed) => (
-                "README".to_string(),
-                note(format!(
-                    "Could not load the README from {}.",
-                    api::seed_host()
-                )),
-            ),
+            Some(DetailState::Failed(reason)) => {
+                ("README".to_string(), self.detail_failure(rid, reason, cx))
+            }
             _ => (
                 "README".to_string(),
                 note("Loading the README…".to_string()),
@@ -1759,6 +1822,29 @@ impl Radar {
                     .child(name),
             )
             .child(body)
+    }
+
+    /// Says the README could not be loaded and why, with a Retry button.
+    fn detail_failure(&self, rid: &str, reason: &str, cx: &mut Context<Self>) -> Div {
+        let rid = rid.to_string();
+        div()
+            .px_5()
+            .py_4()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_2()
+            .text_color(theme::text_faint())
+            .child(format!(
+                "Could not load the README from {}.",
+                api::seed_host()
+            ))
+            .child(div().text_xs().child(reason.to_string()))
+            .child(
+                button("retry-detail", "icons/refresh.svg", "Retry").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| this.load_detail(rid.clone(), cx),
+                )),
+            )
     }
 
     /// A labelled value in a monospace box. Clicking it copies the value.
@@ -2349,6 +2435,7 @@ mod ui_tests {
                             "# Hello\n\nSee [the site](https://example.org/site).\n\n- one\n- two\n"
                                 .to_string(),
                     }),
+                    readme_error: None,
                 })
             }),
             index_path: std::env::temp_dir().join(format!(
@@ -2363,6 +2450,10 @@ mod ui_tests {
     fn settle(cx: &mut VisualTestContext) {
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        // A search's answer can select a row, whose detail loads at rest.
+        cx.executor()
+            .advance_clock(DETAIL_REST + Duration::from_millis(50));
         cx.run_until_parked();
     }
 
@@ -2641,6 +2732,119 @@ mod ui_tests {
         std::fs::remove_file(index_path).ok();
     }
 
+    /// A backend with `rows` repositories whose detail loads are counted,
+    /// and fail while `detail_up` is false.
+    fn counting(rows: usize, detail_up: &Arc<AtomicBool>) -> (Backend, Arc<AtomicUsize>) {
+        let loads = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let detail = backend.detail.clone();
+        backend.search =
+            Arc::new(move |_| Ok((0..rows).map(|row| repo(&format!("r{row}"))).collect()));
+        backend.detail = Arc::new({
+            let loads = loads.clone();
+            let detail_up = detail_up.clone();
+            move |rid| {
+                loads.fetch_add(1, Ordering::SeqCst);
+                if detail_up.load(Ordering::SeqCst) {
+                    detail(rid)
+                } else {
+                    anyhow::bail!("Could not reach the seed node")
+                }
+            }
+        });
+        (backend, loads)
+    }
+
+    #[gpui::test]
+    fn moving_quickly_loads_only_where_the_selection_rests(cx: &mut TestAppContext) {
+        let (backend, loads) = counting(25, &Arc::new(AtomicBool::new(true)));
+        let (view, cx) = open("alpha", backend, cx);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        cx.simulate_keystrokes(&["down"; 20].join(" "));
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.selected, Some(20));
+            assert!(matches!(
+                this.details.get("rad:zr20"),
+                Some(DetailState::Ready(_))
+            ));
+        });
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
+    fn a_failed_detail_is_retried_from_the_pane_and_on_reselect(cx: &mut TestAppContext) {
+        let detail_up = Arc::new(AtomicBool::new(false));
+        let (backend, loads) = counting(3, &detail_up);
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(
+                this.details.get("rad:zr0"),
+                Some(DetailState::Failed(reason)) if reason.contains("seed node")
+            ));
+        });
+        // The Retry button loads it again.
+        click("retry-detail", cx);
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+
+        // Moving away and back retries too, and this time it works.
+        detail_up.store(true, Ordering::SeqCst);
+        click("row-1", cx);
+        click("row-0", cx);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(
+                this.details.get("rad:zr0"),
+                Some(DetailState::Ready(_))
+            ));
+            assert_eq!(this.readme_for.as_deref(), Some("rad:zr0"));
+        });
+        assert!(cx.debug_bounds("retry-detail").is_none());
+    }
+
+    #[gpui::test]
+    fn a_failed_readme_is_not_shown_as_missing(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.detail = Arc::new(|_| {
+            Ok(api::RepoDetail {
+                head: Some("abc123".to_string()),
+                seeding: 1,
+                open_issues: 0,
+                open_patches: 0,
+                delegates: Vec::new(),
+                readme: None,
+                readme_error: Some("The seed node returned status 503".to_string()),
+            })
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        assert!(cx.debug_bounds("retry-detail").is_some());
+        view.read_with(cx, |this, _| {
+            assert!(this.details.get("rad:zalpha").unwrap().retryable());
+        });
+    }
+
+    #[gpui::test]
+    fn the_detail_cache_has_a_limit(cx: &mut TestAppContext) {
+        let (backend, loads) = counting(3, &Arc::new(AtomicBool::new(true)));
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| {
+            for n in 0..(DETAIL_CACHE + 20) {
+                this.load_detail(format!("rad:zextra{n}"), cx);
+            }
+        });
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.details.len(), DETAIL_CACHE);
+            assert_eq!(this.detail_order.len(), DETAIL_CACHE);
+            // The oldest went first; the newest stay.
+            assert!(!this.details.contains_key("rad:zr0"));
+            assert!(
+                this.details
+                    .contains_key(&format!("rad:zextra{}", DETAIL_CACHE + 19))
+            );
+        });
+        assert_eq!(loads.load(Ordering::SeqCst), DETAIL_CACHE + 21);
+    }
+
     #[gpui::test]
     fn a_long_readme_is_shown_whole_and_scrolls(cx: &mut TestAppContext) {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
@@ -2655,6 +2859,7 @@ mod ui_tests {
                     name: "README.md".to_string(),
                     content: "A paragraph of the README.\n\n".repeat(120),
                 }),
+                readme_error: None,
             })
         });
         let (view, cx) = open("alpha", backend, cx);
@@ -2686,6 +2891,7 @@ mod ui_tests {
                     name: "README.md".to_string(),
                     content: content.clone(),
                 }),
+                readme_error: None,
             })
         });
         backend
