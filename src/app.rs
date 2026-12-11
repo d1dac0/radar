@@ -179,8 +179,8 @@ pub struct Radar {
     /// The README of the repository named in `readme_for`.
     readme: Vec<markdown::Node>,
     readme_for: Option<String>,
-    /// Which result those two currently hold.
-    detail_key: Option<String>,
+    /// Which result those two currently hold: its key, title and description.
+    detail_key: Option<(String, String, String)>,
     /// Extra repository data from the seed node, by RID, kept for the session.
     details: std::collections::HashMap<String, DetailState>,
     _input_events: Subscription,
@@ -386,10 +386,18 @@ impl Radar {
     /// Puts the selected result's title and description into the reading
     /// pane's selectable text blocks.
     fn sync_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = self.selected_result().map(SearchResult::index_key);
+        // Compare what the selection shows, not only its key: two results can
+        // share a key and still read differently.
+        let key = self.selected_result().map(|result| {
+            (
+                result.index_key(),
+                result.title().to_string(),
+                result.description().to_string(),
+            )
+        });
         if key != self.detail_key {
-            let (title, body) = match self.selected_result() {
-                Some(result) => (result.title().to_string(), result.description().to_string()),
+            let (title, body) = match &key {
+                Some((_, title, body)) => (title.clone(), body.clone()),
                 None => (String::new(), String::new()),
             };
             self.detail_title
@@ -2392,6 +2400,38 @@ mod ui_tests {
         assert!(cx.debug_bounds("readme").is_some());
         // The other rows are not fetched until they are opened.
         view.read_with(cx, |this, _| assert_eq!(this.details.len(), 1));
+    }
+
+    #[gpui::test]
+    fn an_issue_without_an_id_reads_and_saves_apart_from_its_repository(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        backend.search = Arc::new(|_| {
+            Ok(vec![
+                repo("alpha"),
+                SearchResult::Issue(api::IssueResult {
+                    rid: "rad:zalpha".to_string(),
+                    id: None,
+                    title: Some("An issue without an id".to_string()),
+                    description: Some("Its own text".to_string()),
+                    timestamp: None,
+                }),
+            ])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        cx.simulate_keystrokes(&command("d"));
+        cx.simulate_keystrokes("down");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.selected, Some(1));
+            let (_, title, body) = this.detail_key.clone().unwrap();
+            assert_eq!(
+                (title.as_str(), body.as_str()),
+                ("An issue without an id", "Its own text")
+            );
+            let issue = this.selected_result().unwrap();
+            assert!(!this.saved.contains(issue));
+        });
+        std::fs::remove_file(index_path).ok();
     }
 
     #[gpui::test]
