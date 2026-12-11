@@ -449,12 +449,26 @@ impl Radar {
             self.readme_for = None;
             return;
         };
-        let blocks = match &detail.readme {
-            Some(readme) => readme_blocks(readme),
-            None => Vec::new(),
+        self.readme.clear();
+        self.readme_for = rid.clone();
+        let Some(readme) = detail.readme.clone() else {
+            return;
         };
-        self.readme = markdown::build(&blocks, window, cx);
-        self.readme_for = rid;
+        // A long README takes a while to parse: do it off the UI thread,
+        // then show it as a document that lays out only what is in view.
+        let parse = cx.background_spawn(async move { readme_blocks(&readme) });
+        cx.spawn_in(window, async move |this, cx| {
+            let blocks = parse.await;
+            this.update(cx, |this, cx| {
+                if this.readme_for == rid {
+                    let document = cx.new(|_| markdown::Document::new(blocks));
+                    this.readme = vec![markdown::Node::Document(document)];
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Fetches a repository's counts, delegate names and README, once.
@@ -1696,6 +1710,10 @@ impl Radar {
         };
         let (name, body) = match self.details.get(rid) {
             Some(DetailState::Ready(detail)) => match &detail.readme {
+                // Still being parsed.
+                Some(readme) if self.readme.is_empty() => {
+                    (readme.name.clone(), note("Loading the README…".to_string()))
+                }
                 Some(readme) => (
                     readme.name.clone(),
                     div().px_5().py_4().child(markdown::render(&self.readme)),
@@ -2577,10 +2595,14 @@ mod ui_tests {
             _ => panic!("the detail did not load"),
         });
         // Its README is on screen, formatted.
-        view.read_with(cx, |this, _| {
+        view.read_with(cx, |this, cx| {
             assert_eq!(this.readme_for.as_deref(), Some("rad:zalpha"));
-            assert!(matches!(this.readme[0], markdown::Node::Heading(1, _)));
-            assert!(matches!(this.readme[2], markdown::Node::List { .. }));
+            let blocks = readme_document(this).read(cx).blocks();
+            assert!(matches!(
+                blocks[0],
+                markdown::Block::Heading { level: 1, .. }
+            ));
+            assert!(matches!(blocks[2], markdown::Block::List { .. }));
         });
         assert!(cx.debug_bounds("readme").is_some());
         // The other rows are not fetched until they are opened.
@@ -2636,10 +2658,79 @@ mod ui_tests {
             })
         });
         let (view, cx) = open("alpha", backend, cx);
-        view.read_with(cx, |this, _| assert_eq!(this.readme.len(), 120));
+        view.read_with(cx, |this, cx| {
+            assert_eq!(readme_document(this).read(cx).blocks().len(), 120)
+        });
         // Taller than any window: the pane scrolls, the README is not squeezed.
         let readme = cx.debug_bounds("readme").unwrap();
         assert!(readme.size.height > px(2000.), "{:?}", readme.size.height);
+    }
+
+    fn readme_document(this: &Radar) -> &Entity<markdown::Document> {
+        match this.readme.as_slice() {
+            [markdown::Node::Document(document)] => document,
+            _ => panic!("the README is not a document"),
+        }
+    }
+
+    fn with_readme(content: String) -> Backend {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.detail = Arc::new(move |_| {
+            Ok(api::RepoDetail {
+                head: None,
+                seeding: 1,
+                open_issues: 0,
+                open_patches: 0,
+                delegates: Vec::new(),
+                readme: Some(api::Readme {
+                    name: "README.md".to_string(),
+                    content: content.clone(),
+                }),
+            })
+        });
+        backend
+    }
+
+    #[gpui::test]
+    fn a_huge_readme_draws_only_the_blocks_in_view(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", with_readme(markdown::bench::big_readme()), cx);
+        let drawn = view.read_with(cx, |this, cx| {
+            let document = readme_document(this).read(cx);
+            assert!(document.blocks().len() > 10_000);
+            document.drawn()
+        });
+        assert_eq!(drawn.start, 0);
+        assert!(drawn.len() < 150, "{drawn:?}");
+
+        // Scrolled far down, other blocks are drawn, and still only a few.
+        let readme = cx.debug_bounds("readme").unwrap();
+        for _ in 0..5 {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: gpui::point(readme.center().x, px(400.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-4000.))),
+                ..Default::default()
+            });
+            settle(cx);
+        }
+        let drawn = view.read_with(cx, |this, cx| readme_document(this).read(cx).drawn());
+        assert!(drawn.start > 100, "{drawn:?}");
+        assert!(drawn.len() < 150, "{drawn:?}");
+    }
+
+    #[gpui::test]
+    fn links_in_the_readme_still_open(cx: &mut TestAppContext) {
+        let (_, cx) = open(
+            "alpha",
+            with_readme("[the site](https://example.org/site) and more words".to_string()),
+            cx,
+        );
+        // The README's paragraph is the last text drawn.
+        let text = cx.debug_bounds("md-text").unwrap();
+        cx.simulate_click(
+            gpui::point(text.left() + px(10.), text.top() + px(5.)),
+            Modifiers::default(),
+        );
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.org/site"));
     }
 
     #[gpui::test]

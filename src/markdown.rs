@@ -7,8 +7,8 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, App, Div, Entity, FontStyle, FontWeight, HighlightStyle, StrikethroughStyle,
-    Window, div, prelude::*, px,
+    AnyElement, App, Bounds, Context, Div, Entity, FontStyle, FontWeight, HighlightStyle, Pixels,
+    StrikethroughStyle, Window, div, prelude::*, px,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
@@ -443,6 +443,8 @@ pub enum Node {
         rows: Vec<Vec<Entity<SelectableText>>>,
     },
     Rule,
+    /// A long document that draws only the blocks near the view.
+    Document(Entity<Document>),
 }
 
 fn highlight(style: Inline) -> HighlightStyle {
@@ -620,6 +622,199 @@ fn render_node(node: &Node) -> AnyElement {
             .h(px(1.))
             .bg(theme::border())
             .into_any_element(),
+        Node::Document(document) => document.clone().into_any_element(),
+    }
+}
+
+// --- Long documents ---
+
+/// Space between top-level blocks, as `render` leaves with `gap_3`.
+const BLOCK_GAP: f32 = 12.;
+/// How far above and below the view blocks are drawn, so a scroll shows
+/// drawn text before the next frame measures the new place.
+const OVERSCAN: f32 = 1000.;
+/// What is taken to be in view before the first paint says.
+const FIRST_VIEW: f32 = 1200.;
+
+/// A README or other long Markdown. Its top-level blocks are given their
+/// entities and laid out only near the part of the pane in view; the rest
+/// is empty space of their measured, or else estimated, height. A README of
+/// thousands of blocks then costs about as much per frame as a short one.
+pub struct Document {
+    blocks: Vec<Block>,
+    /// Built the first time a block comes near the view, then kept, so a
+    /// selection survives scrolling away and back.
+    nodes: Vec<Option<Node>>,
+    /// Each block's height with the gap below it, once it has been laid out
+    /// at `width`.
+    heights: Vec<Option<Pixels>>,
+    width: Option<Pixels>,
+    /// The part of the document in view at the last paint, measured from
+    /// its top.
+    view_top: Pixels,
+    view_bottom: Pixels,
+    /// The blocks the last render drew, and the space above them.
+    drawn: std::ops::Range<usize>,
+    drawn_top: Pixels,
+}
+
+impl Document {
+    pub fn new(blocks: Vec<Block>) -> Self {
+        let count = blocks.len();
+        Self {
+            blocks,
+            nodes: (0..count).map(|_| None).collect(),
+            heights: vec![None; count],
+            width: None,
+            view_top: px(0.),
+            view_bottom: px(FIRST_VIEW),
+            drawn: 0..0,
+            drawn_top: px(0.),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    #[cfg(test)]
+    /// The top-level blocks the last frame laid out.
+    pub fn drawn(&self) -> std::ops::Range<usize> {
+        self.drawn.clone()
+    }
+
+    fn height(&self, ix: usize) -> Pixels {
+        self.heights[ix].unwrap_or_else(|| {
+            let width = self.width.unwrap_or(px(700.));
+            px(estimate(&self.blocks[ix], f32::from(width)) + BLOCK_GAP)
+        })
+    }
+
+    /// The blocks within `OVERSCAN` of the view, and the space above them.
+    fn in_view(&self) -> (std::ops::Range<usize>, Pixels) {
+        let from = self.view_top - px(OVERSCAN);
+        let to = self.view_bottom + px(OVERSCAN);
+        let mut top = px(0.);
+        let mut start = None;
+        let mut start_top = px(0.);
+        for ix in 0..self.blocks.len() {
+            let bottom = top + self.height(ix);
+            if start.is_none() && bottom > from {
+                start = Some(ix);
+                start_top = top;
+            }
+            if top >= to {
+                return (start.unwrap_or(ix)..ix, start_top);
+            }
+            top = bottom;
+        }
+        let len = self.blocks.len();
+        (start.unwrap_or(len)..len, start_top)
+    }
+
+    /// Takes the drawn blocks' sizes and where the view is from the frame
+    /// being painted, and draws again if that changes what should be drawn.
+    fn measured(&mut self, children: Vec<Bounds<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+        let Some(first) = children.first() else {
+            return;
+        };
+        let mut changed = false;
+        if self.width != Some(first.size.width) {
+            // Text wraps differently at another width.
+            self.width = Some(first.size.width);
+            self.heights.iter_mut().for_each(|height| *height = None);
+            changed = true;
+        }
+        for (ix, bounds) in self.drawn.clone().zip(&children) {
+            if self.heights[ix] != Some(bounds.size.height) {
+                self.heights[ix] = Some(bounds.size.height);
+                changed = true;
+            }
+        }
+        let top = first.top() - self.drawn_top;
+        let view = window.content_mask().bounds;
+        let (view_top, view_bottom) = (view.top() - top, view.bottom() - top);
+        if (view_top, view_bottom) != (self.view_top, self.view_bottom) {
+            self.view_top = view_top;
+            self.view_bottom = view_bottom;
+            changed = true;
+        }
+        if changed && self.in_view().0 != self.drawn {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for Document {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (range, top) = self.in_view();
+        for ix in range.clone() {
+            if self.nodes[ix].is_none() {
+                let node = build(std::slice::from_ref(&self.blocks[ix]), window, cx).pop();
+                self.nodes[ix] = node;
+            }
+        }
+        let bottom: Pixels = (range.end..self.blocks.len())
+            .map(|ix| self.height(ix))
+            .sum();
+        self.drawn = range.clone();
+        self.drawn_top = top;
+        let last = self.blocks.len().saturating_sub(1);
+        let this = cx.entity().downgrade();
+        div()
+            .flex()
+            .flex_col()
+            .child(div().h(top))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .on_children_prepainted(move |children, window, cx| {
+                        this.update(cx, |this, cx| this.measured(children, window, cx))
+                            .ok();
+                    })
+                    .children(range.map(|ix| {
+                        div()
+                            .when(ix < last, |el| el.pb(px(BLOCK_GAP)))
+                            .children(self.nodes[ix].as_ref().map(render_node))
+                    })),
+            )
+            .child(div().h(bottom))
+    }
+}
+
+/// A guess at a block's height before it is laid out, from its length.
+fn estimate(block: &Block, width: f32) -> f32 {
+    let lines = |text: &str, char_width: f32| {
+        let per_line = (width / char_width).max(10.);
+        text.split('\n')
+            .map(|line| (line.chars().count() as f32 / per_line).ceil().max(1.))
+            .sum::<f32>()
+    };
+    match block {
+        Block::Heading { level, text } => {
+            let line = match level {
+                1 => 30.,
+                2 => 26.,
+                3 => 24.,
+                _ => 22.,
+            };
+            8. + lines(&text.text, 9.) * line + if *level <= 2 { 5. } else { 0. }
+        }
+        Block::Paragraph(text) => lines(&text.text, 7.5) * 22.,
+        Block::Code(code) => 26. + lines(code, 7.5) * 19.,
+        Block::Quote(inner) => inner
+            .iter()
+            .map(|block| estimate(block, width - 16.) + BLOCK_GAP)
+            .sum::<f32>(),
+        Block::List { items, .. } => items
+            .iter()
+            .flat_map(|item| item.iter())
+            .map(|block| estimate(block, width - 26.) + 4.)
+            .sum::<f32>(),
+        Block::Table { rows, .. } => 34. * (rows.len() as f32 + 1.),
+        Block::Rule => 17.,
     }
 }
 
@@ -796,5 +991,93 @@ mod tests {
     #[test]
     fn plain_text_is_kept_as_written() {
         assert_eq!(plain("a\n  b\n"), vec![Block::Code("a\n  b".to_string())]);
+    }
+}
+
+#[cfg(test)]
+pub mod bench {
+    use super::*;
+    use gpui::{TestAppContext, TestDispatcher};
+    use std::time::Instant;
+
+    /// A README like a long changelog: about 400,000 characters in 12,600
+    /// blocks.
+    pub fn big_readme() -> String {
+        let mut text = String::new();
+        let mut n = 0;
+        while text.len() < 399_000 {
+            n += 1;
+            match n % 4 {
+                0 => text.push_str(&format!("## Release {n}\n\n")),
+                1 => text.push_str(&format!("Fixed bug {n} in the **parser**.\n\n")),
+                2 => text.push_str(&format!("- item {n}\n- see https://example.org/{n}\n\n")),
+                _ => text.push_str(&format!("```\ncode line {n}\n```\n\n")),
+            }
+        }
+        text
+    }
+
+    struct Pane {
+        document: Entity<Document>,
+    }
+    impl Render for Pane {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div()
+                .id("pane")
+                .size_full()
+                .overflow_y_scroll()
+                .child(render(&[Node::Document(self.document.clone())]))
+        }
+    }
+
+    /// The README of the audit (#71) with real text shaping: parse, open
+    /// and draw, redraw, then scroll through it a frame at a time.
+    #[test]
+    #[ignore = "benchmark: cargo test --release -- --ignored bench --nocapture"]
+    fn bench_big_readme() {
+        let source = big_readme();
+        let text_system = gpui_platform::current_platform(true).text_system();
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
+        let start = Instant::now();
+        let blocks = parse(&source, RawHtml::Strip);
+        let parsed = start.elapsed();
+        let count = blocks.len();
+
+        let start = Instant::now();
+        let (view, cx) = cx.add_window_view(|_, cx| Pane {
+            document: cx.new(|_| Document::new(blocks)),
+        });
+        cx.run_until_parked();
+        let first = start.elapsed();
+
+        let mut frames = Vec::new();
+        for step in 0..40 {
+            let start = Instant::now();
+            if step < 2 {
+                cx.update(|window, _| window.refresh());
+            } else {
+                cx.simulate_event(gpui::ScrollEvent {
+                    position: gpui::point(px(200.), px(200.)),
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-3000.))),
+                    ..Default::default()
+                });
+            }
+            cx.run_until_parked();
+            frames.push(start.elapsed());
+        }
+        let drawn = view.read_with(cx, |pane, cx| pane.document.read(cx).drawn());
+        let slowest = frames.iter().max().unwrap();
+        println!(
+            "chars {} blocks {count} parse {parsed:?} open+first frame {first:?} \
+             redraws {:?} slowest of {} frames {slowest:?} drawn at the end {drawn:?}",
+            source.len(),
+            &frames[..2],
+            frames.len(),
+        );
+        assert!(drawn.start > 1000, "{drawn:?}");
+        if !cfg!(debug_assertions) {
+            assert!(first.as_millis() < 100 && slowest.as_millis() < 100);
+        }
     }
 }
