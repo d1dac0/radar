@@ -5,6 +5,7 @@
 // Copyright (c) 2026 Quaylyn Rimer (KillerDevildog), MIT License.
 // See NOTICE for the full attribution.
 
+use crate::i18n::{t, tn};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,11 +40,12 @@ impl Kind {
         }
     }
 
-    pub fn label(self) -> &'static str {
+    /// The plural name, as tabs and the sidebar show it.
+    pub fn label(self) -> String {
         match self {
-            Kind::Repo => "Repos",
-            Kind::Issue => "Issues",
-            Kind::Patch => "Patches",
+            Kind::Repo => t!("kind.repos"),
+            Kind::Issue => t!("kind.issues"),
+            Kind::Patch => t!("kind.patches"),
         }
     }
 }
@@ -1071,20 +1073,17 @@ pub fn format_timestamp(ts: i64) -> String {
     // must not overflow. A time in the future reads as today.
     let days = now.saturating_sub(ts).max(0) / 86400;
     if days == 0 {
-        "today".into()
+        t!("time.today")
     } else if days == 1 {
-        "yesterday".into()
+        t!("time.yesterday")
     } else if days < 7 {
-        format!("{days} days ago")
+        tn!("time.days", days)
     } else if days < 30 {
-        let w = days / 7;
-        format!("{w} week{} ago", if w > 1 { "s" } else { "" })
+        tn!("time.weeks", days / 7)
     } else if days < 365 {
-        let m = days / 30;
-        format!("{m} month{} ago", if m > 1 { "s" } else { "" })
+        tn!("time.months", days / 30)
     } else {
-        let y = days / 365;
-        format!("{y} year{} ago", if y > 1 { "s" } else { "" })
+        tn!("time.years", days / 365)
     }
 }
 

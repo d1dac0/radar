@@ -4,6 +4,7 @@
 
 mod api;
 mod app;
+mod i18n;
 mod local_node;
 mod log;
 mod markdown;
@@ -21,6 +22,7 @@ fn main() {
     application()
         .with_assets(theme::Assets)
         .run(|cx: &mut App| {
+            i18n::init();
             text_input::bind_keys(cx);
             selectable_text::bind_keys(cx);
             app::bind_keys(cx);

@@ -1,6 +1,7 @@
 // Read-only text that can be selected with the mouse and copied, with
 // clickable links.
 
+use crate::i18n::t;
 use std::ops::Range;
 
 use gpui::{
@@ -188,11 +189,8 @@ impl SelectableText {
         let answer = window.prompt(
             PromptLevel::Warning,
             &warning,
-            Some(&format!(
-                "The text shows {shown}\nThe link opens {}",
-                link.url
-            )),
-            &["Open", "Cancel"],
+            Some(&t!("link.confirm", shown = shown, url = link.url)),
+            &[t!("action.open").as_str(), t!("action.cancel").as_str()],
             cx,
         );
         let url = link.url.clone();
@@ -521,7 +519,7 @@ fn host_of(url: &str) -> Option<String> {
 fn disguised_link(shown: &str, url: &str) -> Option<String> {
     let shown_host = host_of(&as_url(shown.trim())?)?;
     let real_host = host_of(url)?;
-    (shown_host != real_host).then(|| format!("This link opens {real_host}, not {shown_host}"))
+    (shown_host != real_host).then(|| t!("link.disguised", real = real_host, shown = shown_host))
 }
 
 fn floor_char_boundary(text: &str, mut index: usize) -> usize {

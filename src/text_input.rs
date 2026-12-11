@@ -136,6 +136,13 @@ impl TextInput {
         }
     }
 
+    /// Changes the placeholder, and the name screen readers give the box.
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = text.into();
+        self.label = self.placeholder.clone();
+        cx.notify();
+    }
+
     pub fn content(&self) -> &str {
         &self.content
     }
