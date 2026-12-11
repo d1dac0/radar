@@ -57,18 +57,29 @@ Platform notes:
 
 Set `RADICLE_SEARCH_BASE_URL` to point Radar at a different search server. The default is `https://search.radicle.xyz`. rad-meta reads the same variable.
 
-If that server is unreachable, Radar shows the error with a **Try again** button. Saved results still work offline.
+### When the search service is down
+
+search.radicle.xyz is the only search service for Radicle. If it does not answer, Radar falls back to a seed node:
+
+- It downloads the node's repository list and filters it on your computer. A banner above the results says so.
+- The first download takes up to a minute, because the node hands out 100 repositories per request. Radar keeps the list on disk for a day (an hour if some pages were missing).
+- The fallback covers repositories only. Seed nodes don't list issues or patches, and the list has no "last updated" dates.
+- Radar goes back to the search service by itself after two minutes, or when you click **Try the search service again**.
+
+![Radar showing repositories from the seed node, with the fallback banner](docs/fallback.png)
+
+The seed node is `https://iris.radicle.xyz`. Set `RADICLE_SEED_BASE_URL` to use another one. Saved results work offline either way.
 
 ## Project layout
 
 | File | Purpose |
 | --- | --- |
-| `src/api.rs` | API types, the query call and the local index. Ported from rad-meta. |
+| `src/api.rs` | API types, the query call and the local index, ported from rad-meta. Also the seed node fallback. |
 | `src/app.rs` | The window: sidebar, result list and reading pane. |
 | `src/text_input.rs` | The search box. Adapted from GPUI's `input` example. |
 | `src/theme.rs` | Colours and the icons compiled into the binary. |
 
-Run the tests with `cargo test`. One test talks to the real API and is skipped by default; run it with `cargo test -- --ignored`.
+Run the tests with `cargo test`. Two tests talk to the real services and are skipped by default; run them with `cargo test -- --ignored`.
 
 ## Working offline
 
