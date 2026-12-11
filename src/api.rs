@@ -380,6 +380,24 @@ fn back_up_damaged(path: &Path, contents: &[u8]) -> Result<PathBuf> {
 
 // --- HTTP ---
 
+/// An unreachable host gives up after this long.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A whole request, answer included, gives up after this long.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// One HTTP agent for every request, so connections are reused instead of
+/// paying a new TCP and TLS handshake each time.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .user_agent(concat!("radar/", env!("CARGO_PKG_VERSION")))
+            .timeout_connect(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+    })
+}
+
 fn base_url() -> String {
     std::env::var("RADICLE_SEARCH_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
 }
@@ -436,12 +454,8 @@ fn parse_results(json: &str) -> Result<Vec<SearchResult>> {
 
 /// Runs one query against the search API. Blocking: call it off the UI thread.
 pub fn query(query: &str) -> Result<Vec<SearchResult>, SearchError> {
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(concat!("radar/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(20))
-        .build();
     let url = format!("{}/api/query?q={}", base_url(), urlencoding::encode(query));
-    let body = agent
+    let body = agent()
         .get(&url)
         .call()
         .map_err(search_error)?
@@ -481,15 +495,19 @@ pub fn seed_host() -> String {
 }
 
 fn seed_get(path: &str) -> Result<String> {
-    let agent = ureq::AgentBuilder::new()
-        .user_agent(concat!("radar/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(20))
-        .build();
+    seed_fetch(path)?
+        .ok_or_else(|| anyhow::anyhow!("The seed node {} returned status 404", seed_host()))
+}
+
+/// One request to the seed node. `Ok(None)` when it answers 404 Not Found.
+fn seed_fetch(path: &str) -> Result<Option<String>> {
     let url = format!("{}/api/v1/{path}", seed_url());
-    match agent.get(&url).call() {
+    match agent().get(&url).call() {
         Ok(response) => response
             .into_string()
+            .map(Some)
             .context("Could not read the seed node's answer"),
+        Err(ureq::Error::Status(404, _)) => Ok(None),
         Err(ureq::Error::Status(code, _)) => {
             anyhow::bail!("The seed node {} returned status {code}", seed_host())
         }
@@ -697,7 +715,11 @@ pub struct RepoDetail {
     pub open_issues: u32,
     pub open_patches: u32,
     pub delegates: Vec<Delegate>,
+    /// `None` with no `readme_error` means the repository has no README.
     pub readme: Option<Readme>,
+    /// Why the README could not be loaded, when the request failed. Only a
+    /// 404 from the seed node means there is no README.
+    pub readme_error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -731,18 +753,30 @@ fn parse_repo_detail(json: &str) -> Result<RepoDetail> {
             })
             .collect(),
         readme: None,
+        readme_error: None,
     })
 }
 
-fn parse_readme(json: &str) -> Option<Readme> {
-    let readme: SeedReadme = serde_json::from_str(json).ok()?;
+/// A README the pane can show, or `None` when it is binary or empty.
+fn parse_readme(json: &str) -> Result<Option<Readme>> {
+    let readme: SeedReadme =
+        serde_json::from_str(json).context("Could not read the seed node's README")?;
     if readme.binary {
-        return None;
+        return Ok(None);
     }
-    Some(Readme {
+    Ok(non_blank(readme.content).map(|content| Readme {
         name: readme.name.unwrap_or_else(|| "README".to_string()),
-        content: non_blank(readme.content)?,
-    })
+        content,
+    }))
+}
+
+/// Turns the README request's outcome into the README and, when the
+/// request failed, why. A 404 (`Ok(None)`) means there is none.
+fn readme_outcome(response: Result<Option<String>>) -> (Option<Readme>, Option<String>) {
+    match response.and_then(|json| json.as_deref().map(parse_readme).transpose()) {
+        Ok(readme) => (readme.flatten(), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    }
 }
 
 /// Loads a repository's counts, delegate names and README from the seed node.
@@ -752,9 +786,8 @@ pub fn repo_detail(rid: &str) -> Result<RepoDetail> {
     anyhow::ensure!(is_rid(rid), "Not a repository id: {rid}");
     let mut detail = parse_repo_detail(&seed_get(&format!("repos/{rid}"))?)?;
     if let Some(head) = &detail.head {
-        detail.readme = seed_get(&format!("repos/{rid}/readme/{head}"))
-            .ok()
-            .and_then(|json| parse_readme(&json));
+        (detail.readme, detail.readme_error) =
+            readme_outcome(seed_fetch(&format!("repos/{rid}/readme/{head}")));
     }
     Ok(detail)
 }
@@ -914,14 +947,45 @@ mod tests {
 
     #[test]
     fn readme_is_skipped_when_binary_or_empty() {
-        let readme =
-            parse_readme(r##"{"binary":false,"name":"README.md","content":"# Hi"}"##).unwrap();
+        let readme = parse_readme(r##"{"binary":false,"name":"README.md","content":"# Hi"}"##)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (readme.name.as_str(), readme.content.as_str()),
             ("README.md", "# Hi")
         );
-        assert!(parse_readme(r#"{"binary":true,"name":"README","content":"x"}"#).is_none());
-        assert!(parse_readme(r#"{"binary":false,"name":"README","content":" "}"#).is_none());
+        assert!(
+            parse_readme(r#"{"binary":true,"name":"README","content":"x"}"#)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_readme(r#"{"binary":false,"name":"README","content":" "}"#)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn only_a_404_means_there_is_no_readme() {
+        let (readme, error) = readme_outcome(Ok(None));
+        assert!(readme.is_none() && error.is_none());
+        let (readme, error) = readme_outcome(Ok(Some(
+            r#"{"binary":false,"name":"README","content":"hi"}"#.to_string(),
+        )));
+        assert!(readme.is_some() && error.is_none());
+        let (readme, error) = readme_outcome(Err(anyhow::anyhow!(
+            "The seed node iris.radicle.xyz returned status 503"
+        )));
+        assert!(readme.is_none());
+        assert!(error.unwrap().contains("503"));
+        let (readme, error) = readme_outcome(Ok(Some("<html>".to_string())));
+        assert!(readme.is_none() && error.is_some());
+    }
+
+    #[test]
+    fn every_request_shares_one_agent() {
+        assert!(std::ptr::eq(agent(), agent()));
     }
 
     #[test]
