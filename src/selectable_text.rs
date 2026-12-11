@@ -47,6 +47,8 @@ pub struct Link {
 }
 
 pub struct SelectableText {
+    /// Names the block for the UI tests.
+    name: &'static str,
     focus_handle: FocusHandle,
     text: SharedString,
     links: Vec<Link>,
@@ -62,7 +64,7 @@ pub struct SelectableText {
 }
 
 impl SelectableText {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(name: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         // Only one block shows a selection at a time.
         let blur = cx.on_blur(&focus_handle, window, |this, _, cx| {
@@ -70,6 +72,7 @@ impl SelectableText {
             cx.notify();
         });
         Self {
+            name,
             focus_handle,
             text: "".into(),
             links: Vec::new(),
@@ -210,8 +213,10 @@ impl Render for SelectableText {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let styled = StyledText::new(self.text.clone()).with_highlights(self.highlights());
         self.layout = Some(styled.layout().clone());
+        let name = self.name;
         div()
             .key_context("SelectableText")
+            .debug_selector(|| name.to_string())
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::copy))
@@ -393,5 +398,105 @@ mod tests {
             ]
         );
         assert_eq!(highlight_ranges(&links, 3..3), vec![(4..10, true, false)]);
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+
+    fn open<'a>(
+        text: &'static str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<SelectableText>, &'a mut VisualTestContext) {
+        cx.update(bind_keys);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = SelectableText::new("block", window, cx);
+            view.set_text(text, cx);
+            view
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn command(key: &str) -> String {
+        format!(
+            "{}-{key}",
+            if cfg!(target_os = "macos") {
+                "cmd"
+            } else {
+                "ctrl"
+            }
+        )
+    }
+
+    #[gpui::test]
+    fn clicking_a_link_opens_it(cx: &mut TestAppContext) {
+        let (_, cx) = open("https://example.org/a/long/enough/path/to/hit", cx);
+        let bounds = cx.debug_bounds("block").unwrap();
+        cx.simulate_click(
+            gpui::point(bounds.left() + px(40.), bounds.top() + px(5.)),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://example.org/a/long/enough/path/to/hit")
+        );
+    }
+
+    #[gpui::test]
+    fn select_all_then_copy_puts_the_text_on_the_clipboard(cx: &mut TestAppContext) {
+        let (view, cx) = open("plain words here", cx);
+        let bounds = cx.debug_bounds("block").unwrap();
+        cx.simulate_click(
+            gpui::point(bounds.left() + px(3.), bounds.top() + px(5.)),
+            Modifiers::default(),
+        );
+        cx.simulate_keystrokes(&command("a"));
+        cx.simulate_keystrokes(&command("c"));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("plain words here".to_string())
+        );
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_text(), "plain words here")
+        });
+    }
+
+    #[gpui::test]
+    fn dragging_selects_part_and_double_click_selects_a_word(cx: &mut TestAppContext) {
+        let (view, cx) = open("plain words here", cx);
+        let bounds = cx.debug_bounds("block").unwrap();
+        let y = bounds.top() + px(5.);
+        cx.simulate_mouse_down(
+            gpui::point(bounds.left(), y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            gpui::point(bounds.left() + px(60.), y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            gpui::point(bounds.left() + px(60.), y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        view.read_with(cx, |view, _| {
+            let selected = view.selected_text();
+            assert!(!selected.is_empty() && "plain words here".starts_with(selected));
+            assert!(selected.len() < "plain words here".len());
+        });
+
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: gpui::point(bounds.left() + px(3.), y),
+            modifiers: Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        view.read_with(cx, |view, _| assert_eq!(view.selected_text(), "plain"));
     }
 }

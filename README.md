@@ -46,7 +46,8 @@ Platform notes:
 
 | Keys | Action |
 | --- | --- |
-| `Ctrl K` (`Cmd K` on macOS) | Focus the search box |
+| `Ctrl K` (`Cmd K` on macOS) | Focus the search box and select its text |
+| `Ctrl C` / `Ctrl A` | Copy, or select all, in the reading pane or the search box |
 | `Enter` | Search now, without waiting for the pause |
 | `Up` / `Down` | Move through the results |
 | `Ctrl O` | Open the selected result in the browser |
@@ -61,10 +62,11 @@ Set `RADICLE_SEARCH_BASE_URL` to point Radar at a different search server. The d
 
 search.radicle.xyz is the only search service for Radicle. If it does not answer, Radar falls back to a seed node:
 
-- It downloads the node's repository list and filters it on your computer. A banner above the results says so.
-- The first download takes up to a minute, because the node hands out 100 repositories per request. Radar keeps the list on disk for a day (an hour if some pages were missing).
-- The fallback covers repositories only. Seed nodes don't list issues or patches, and the list has no "last updated" dates.
-- Radar goes back to the search service by itself after two minutes, or when you click **Try the search service again**.
+- It sends your search to the node, which answers with the matching repositories in about a second. Nothing is downloaded ahead of time.
+- The node matches on repository names, so it finds fewer results than the search service does.
+- A notice above the results says so. It shrinks to one line after eight seconds, and you can hide it.
+- The fallback covers repositories only, so the Issues and Patches tabs and the Latest issues and Latest patches views are hidden until search is back.
+- Radar goes back to the search service by itself after two minutes, or when you click **Try search again**.
 
 ![Radar showing repositories from the seed node, with the fallback banner](docs/fallback.png)
 
@@ -74,12 +76,13 @@ The seed node is `https://iris.radicle.xyz`. Set `RADICLE_SEED_BASE_URL` to use 
 
 | File | Purpose |
 | --- | --- |
-| `src/api.rs` | API types, the query call and the local index, ported from rad-meta. Also the seed node fallback. |
+| `src/api.rs` | API types, the query call and the local index, ported from rad-meta. Also the seed node calls: fallback search and repository detail. |
 | `src/app.rs` | The window: sidebar, result list and reading pane. |
 | `src/text_input.rs` | The search box. Adapted from GPUI's `input` example. |
+| `src/selectable_text.rs` | Text in the reading pane that can be selected, copied and clicked. |
 | `src/theme.rs` | Colours and the icons compiled into the binary. |
 
-Run the tests with `cargo test`. Two tests talk to the real services and are skipped by default; run them with `cargo test -- --ignored`.
+Run the tests with `cargo test`. They include tests that drive the whole window with simulated clicks and keys, against canned answers. Two tests talk to the real services and are skipped by default; run them with `cargo test -- --ignored`.
 
 ## Working offline
 

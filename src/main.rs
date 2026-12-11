@@ -40,7 +40,9 @@ fn main() {
                     }),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| app::Radar::new(&initial_query, window, cx)),
+                move |window, cx| {
+                    cx.new(|cx| app::Radar::new(&initial_query, app::Backend::live(), window, cx))
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);
