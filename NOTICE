@@ -1,0 +1,21 @@
+Radar includes code from two other projects.
+
+1. rad-meta
+   https://github.com/killerdevildog/rad-meta
+   Copyright (c) 2026 Quaylyn Rimer (KillerDevildog)
+   MIT License
+
+   src/api.rs is ported from rad-meta's src/main.rs: the search API types, the
+   local index file format, format_timestamp and app_url. The MIT permission
+   notice in LICENSE applies to this code too, under the copyright line above.
+
+2. GPUI
+   https://github.com/zed-industries/gpui
+   Copyright Zed Industries, Inc.
+   Apache License, Version 2.0
+   https://www.apache.org/licenses/LICENSE-2.0
+
+   src/text_input.rs is adapted from crates/gpui/examples/input.rs. The changes
+   are listed at the top of that file.
+
+Radar is not affiliated with Radicle, Zed Industries or the rad-meta author.

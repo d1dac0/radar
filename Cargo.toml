@@ -1,0 +1,25 @@
+[package]
+name = "radar"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A desktop app for searching Radicle repositories, issues and patches"
+repository = "https://github.com/d1dac0/radar"
+keywords = ["radicle", "gpui", "search", "desktop"]
+categories = ["gui"]
+
+[dependencies]
+anyhow = "1.0"
+dirs = "6.0"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-segmentation = "1.10"
+ureq = { version = "2.12", features = ["json"] }
+urlencoding = "2.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

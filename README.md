@@ -1,0 +1,92 @@
+# Radar
+
+A desktop app for searching [Radicle](https://radicle.xyz) repositories, issues and patches. You don't need to clone or seed anything first.
+
+Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the search logic from [rad-meta](https://github.com/killerdevildog/rad-meta), a command-line tool for the [search.radicle.xyz](https://search.radicle.xyz) API.
+
+![Radar showing search results and the reading pane](docs/screenshot.png)
+
+*The screenshot uses the sample data from `dev/mock_search.py`.*
+
+## What it does
+
+- **Search** the Radicle network as you type.
+- **Filter** results by type: repos, issues or patches.
+- **Browse** the latest repos, issues and patches.
+- **Read** a result in the side pane: description, seed, patch and issue counts, delegates and the head commit.
+- **Copy** the RID, the web link or the `rad clone` command with one click.
+- **Open** any result on app.radicle.xyz.
+- **Save** results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
+
+## Build and run
+
+You need a recent stable [Rust toolchain](https://rustup.rs). GPUI tracks the latest stable release, so run `rustup update stable` first if the build complains.
+
+```sh
+git clone https://github.com/d1dac0/radar.git
+cd radar
+cargo run --release
+```
+
+Pass a search on the command line to open with it already running, with the top hit open:
+
+```sh
+cargo run --release -- heartwood
+```
+
+`rust-toolchain.toml` pins the Rust version GPUI 0.3 needs. rustup installs it the first time you build.
+
+Platform notes:
+
+- **Windows:** install the Visual Studio C++ build tools and the Windows SDK.
+- **macOS:** install the Xcode command line tools.
+- **Linux:** see the [GPUI setup guide](https://gpui.rs/get-started) for the system packages.
+
+## Keyboard
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl K` (`Cmd K` on macOS) | Focus the search box |
+| `Enter` | Search now, without waiting for the pause |
+| `Up` / `Down` | Move through the results |
+| `Ctrl O` | Open the selected result in the browser |
+| `Ctrl D` | Save or remove the selected result |
+| `Esc` | Close the reading pane |
+
+## Configuration
+
+Set `RADICLE_SEARCH_BASE_URL` to point Radar at a different search server. The default is `https://search.radicle.xyz`. rad-meta reads the same variable.
+
+If that server is unreachable, Radar shows the error with a **Try again** button. Saved results still work offline.
+
+## Project layout
+
+| File | Purpose |
+| --- | --- |
+| `src/api.rs` | API types, the query call and the local index. Ported from rad-meta. |
+| `src/app.rs` | The window: sidebar, result list and reading pane. |
+| `src/text_input.rs` | The search box. Adapted from GPUI's `input` example. |
+| `src/theme.rs` | Colours and the icons compiled into the binary. |
+
+Run the tests with `cargo test`. One test talks to the real API and is skipped by default; run it with `cargo test -- --ignored`.
+
+## Working offline
+
+`dev/mock_search.py` is a small local server that answers like the search API, with made-up sample data. Use it for interface work, or when search.radicle.xyz is unreachable:
+
+```sh
+python dev/mock_search.py
+RADICLE_SEARCH_BASE_URL=http://127.0.0.1:47821 cargo run -- sample
+```
+
+On Windows, `dev\screenshot.ps1` starts the app against that server and saves a picture of its window.
+
+## How the work is planned
+
+The backlog lives in [GitHub issues](https://github.com/d1dac0/radar/issues). Epics group user stories, each story has acceptance criteria, and milestones are the sprints.
+
+## Credits and licence
+
+Radar is MIT licensed. See [LICENSE](LICENSE).
+
+It includes code from rad-meta (MIT, Quaylyn Rimer) and from GPUI's examples (Apache-2.0, Zed Industries). See [NOTICE](NOTICE) for details. Radar is not affiliated with Radicle, Zed Industries or the rad-meta author.
