@@ -4,6 +4,7 @@
 
 mod api;
 mod app;
+mod log;
 mod markdown;
 mod old_files;
 mod selectable_text;
@@ -45,10 +46,10 @@ fn main() {
                 .and_then(|path| {
                     window_state::SavedWindow::load(path)
                         .inspect_err(|error| {
-                            eprintln!(
+                            log::error(format!(
                                 "Could not read the window's place {}: {error}",
                                 path.display()
-                            )
+                            ))
                         })
                         .ok()
                         .flatten()
@@ -86,12 +87,7 @@ fn main() {
                         window.on_window_should_close(cx, move |window, _| {
                             let saved =
                                 window_state::SavedWindow::from_window(window.window_bounds());
-                            if let Err(error) = saved.save(&path) {
-                                eprintln!(
-                                    "Could not save the window's place to {}: {error}",
-                                    path.display()
-                                );
-                            }
+                            saved.save_or_log(&path, &log::error);
                             true
                         });
                     }

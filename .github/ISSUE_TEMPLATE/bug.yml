@@ -42,3 +42,11 @@ body:
         - The search service
         - The seed-node fallback
         - Not sure
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: >-
+        The last lines of Radar's log, if any. Windows: %LOCALAPPDATA%\radar\radar.log.
+        macOS: ~/Library/Application Support/radar/radar.log. Linux: ~/.local/share/radar/radar.log.
+      render: text

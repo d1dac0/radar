@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::api::{self, Kind, LocalIndex, SearchResult};
+use crate::log;
 use crate::markdown;
 use crate::selectable_text::SelectableText;
 use crate::text_input::{InputEvent, TextInput};
@@ -287,6 +288,7 @@ impl Radar {
             _appearance: appearance,
         };
         if let Some(warning) = index_warning {
+            log::error(&warning);
             this.show_toast_for(warning, INDEX_WARNING_TIME, cx);
         }
         this.check_for_update(cx);
@@ -321,10 +323,10 @@ impl Radar {
                 ..updates::UpdateState::load(&path)
             };
             if let Err(error) = state.save(&path) {
-                eprintln!(
+                log::error(format!(
                     "Could not save the update check to {}: {error}",
                     path.display()
-                );
+                ));
             }
             this.update(cx, |this, cx| {
                 this.update = state.newer().cloned();
@@ -343,10 +345,10 @@ impl Radar {
                 ..updates::UpdateState::load(path)
             };
             if let Err(error) = state.save(path) {
-                eprintln!(
+                log::error(format!(
                     "Could not save the update setting to {}: {error}",
                     path.display()
-                );
+                ));
             }
         }
         self.update = None;
@@ -641,7 +643,10 @@ impl Radar {
                 }
                 let state = match outcome {
                     Ok(detail) => DetailState::Ready(Arc::new(detail)),
-                    Err(error) => DetailState::Failed(format!("{error:#}")),
+                    Err(error) => {
+                        log::error(format!("Could not load {rid}: {error:#}"));
+                        DetailState::Failed(format!("{error:#}"))
+                    }
                 };
                 this.details.insert(rid.clone(), state);
                 // A README shown for this repository is built again.
@@ -716,6 +721,7 @@ impl Radar {
                 }
                 Err(api::SearchError::Down(error)) => {
                     search_error = format!("{error:#}");
+                    log::error(format!("Search is down: {search_error}"));
                     this.update(cx, |this, cx| this.set_search_down(true, cx))
                         .ok();
                 }
@@ -740,6 +746,7 @@ impl Radar {
         {
             Ok(answer) => answer,
             Err(error) => {
+                log::error(format!("The fallback did not answer: {error:#}"));
                 return Some(Err(format!(
                     "{search_error}. The fallback did not answer either: {error:#}"
                 )));
@@ -881,7 +888,10 @@ impl Radar {
             Ok((index, now_saved, warning)) => {
                 self.saved = index;
                 match warning {
-                    Some(warning) => self.show_toast_for(warning, INDEX_WARNING_TIME, cx),
+                    Some(warning) => {
+                        log::error(&warning);
+                        self.show_toast_for(warning, INDEX_WARNING_TIME, cx)
+                    }
                     None if now_saved => self.show_toast("Saved to your local index", cx),
                     None => self.show_toast("Removed from your local index", cx),
                 }

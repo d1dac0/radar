@@ -40,6 +40,16 @@ impl SavedWindow {
 
     /// Writes a temporary file beside the target and renames it over the
     /// target, so a save cut short leaves the last good file in place.
+    /// Saves, and reports a failure to `log`.
+    pub fn save_or_log(&self, path: &Path, log: &dyn Fn(String)) {
+        if let Err(error) = self.save(path) {
+            log(format!(
+                "Could not save the window's place to {}: {error}",
+                path.display()
+            ));
+        }
+    }
+
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         use std::io::Write;
         if let Some(folder) = path.parent() {
@@ -208,5 +218,30 @@ mod tests {
         assert!(saved(3., 4.).save(&path).is_err());
         assert_eq!(SavedWindow::load(&path).unwrap(), Some(saved(1., 2.)));
         std::fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn a_failed_save_is_logged() {
+        // A folder where the file should be makes the save fail.
+        let path =
+            std::env::temp_dir().join(format!("radar-window-blocked-{}", std::process::id()));
+        std::fs::create_dir_all(path.join("inside")).unwrap();
+        let logged = std::sync::Mutex::new(Vec::new());
+        let saved = SavedWindow {
+            x: 10.0,
+            y: 10.0,
+            width: 1200.0,
+            height: 800.0,
+            maximized: false,
+        };
+        saved.save_or_log(&path, &|line| logged.lock().unwrap().push(line));
+        let logged = logged.into_inner().unwrap();
+        assert_eq!(logged.len(), 1);
+        assert!(
+            logged[0].starts_with("Could not save the window's place"),
+            "{}",
+            logged[0]
+        );
+        std::fs::remove_dir_all(path).ok();
     }
 }
