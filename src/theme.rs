@@ -2,65 +2,169 @@
 
 use std::borrow::Cow;
 
-use gpui::{AssetSource, Hsla, SharedString, rgb, rgba};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::{AssetSource, Hsla, SharedString, WindowAppearance, rgb, rgba};
 
 use crate::api::Kind;
 
-pub fn bg() -> Hsla {
-    rgb(0x0d0d13).into()
-}
-pub fn sidebar_top() -> Hsla {
-    rgb(0x15111d).into()
-}
-pub fn sidebar_bottom() -> Hsla {
-    rgb(0x1d0f1c).into()
-}
-pub fn list_bg() -> Hsla {
-    rgb(0x101017).into()
-}
-pub fn border() -> Hsla {
-    rgba(0xffffff14).into()
-}
-pub fn hover() -> Hsla {
-    rgba(0xffffff0d).into()
-}
-pub fn selected() -> Hsla {
-    rgba(0x7c6cff2e).into()
-}
-/// Background of selected text.
-pub fn selection() -> Hsla {
-    rgba(0x7c6cff66).into()
-}
-pub fn surface() -> Hsla {
-    rgba(0xffffff0a).into()
-}
-pub fn text() -> Hsla {
-    rgb(0xececf4).into()
-}
-pub fn text_dim() -> Hsla {
-    rgb(0xa7a9bb).into()
-}
-pub fn text_faint() -> Hsla {
-    rgb(0x6c6e82).into()
-}
-/// Inline code inside running text.
-pub fn code_text() -> Hsla {
-    rgb(0xc9b8ff).into()
+/// Every colour of one theme, as `0xRRGGBBAA`.
+pub struct Palette {
+    pub bg: u32,
+    pub sidebar_top: u32,
+    pub sidebar_bottom: u32,
+    pub list_bg: u32,
+    pub border: u32,
+    pub hover: u32,
+    pub selected: u32,
+    /// Background of selected text.
+    pub selection: u32,
+    pub surface: u32,
+    pub toast: u32,
+    pub text: u32,
+    pub text_dim: u32,
+    pub text_faint: u32,
+    /// Inline code inside running text.
+    pub code_text: u32,
+    pub accent: u32,
+    pub danger: u32,
+    pub repo: u32,
+    pub issue: u32,
+    pub patch: u32,
 }
 
+pub const DARK: Palette = Palette {
+    bg: 0x0d0d13ff,
+    sidebar_top: 0x15111dff,
+    sidebar_bottom: 0x1d0f1cff,
+    list_bg: 0x101017ff,
+    border: 0xffffff14,
+    hover: 0xffffff0d,
+    selected: 0x7c6cff2e,
+    selection: 0x7c6cff66,
+    surface: 0xffffff0a,
+    toast: 0x23233aff,
+    text: 0xececf4ff,
+    text_dim: 0xa7a9bbff,
+    text_faint: 0x8e90a6ff,
+    code_text: 0xc9b8ffff,
+    accent: 0x9d8fffff,
+    danger: 0xff6b81ff,
+    repo: 0x35d6a4ff,
+    issue: 0xffb454ff,
+    patch: 0x9d8fffff,
+};
+
+pub const LIGHT: Palette = Palette {
+    bg: 0xffffffff,
+    sidebar_top: 0xf4f2faff,
+    sidebar_bottom: 0xf3ecf4ff,
+    list_bg: 0xfafafcff,
+    border: 0x0000001c,
+    hover: 0x0000000d,
+    selected: 0x6a58f024,
+    selection: 0x6a58f055,
+    surface: 0x0000000a,
+    toast: 0xffffffff,
+    text: 0x1b1b26ff,
+    text_dim: 0x4a4c61ff,
+    text_faint: 0x5c5e73ff,
+    code_text: 0x4b30c4ff,
+    accent: 0x4f3bd1ff,
+    danger: 0xb3203aff,
+    repo: 0x0a6b4dff,
+    issue: 0x8a5000ff,
+    patch: 0x4f3bd1ff,
+};
+
+static USE_LIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The theme in use.
+pub fn palette() -> &'static Palette {
+    if USE_LIGHT.load(Ordering::Relaxed) {
+        &LIGHT
+    } else {
+        &DARK
+    }
+}
+
+/// Follows the system's light or dark setting. `RADAR_THEME=light` or
+/// `RADAR_THEME=dark` overrides it.
+pub fn follow(appearance: WindowAppearance) {
+    let light = match std::env::var("RADAR_THEME").ok().as_deref() {
+        Some("light") => true,
+        Some("dark") => false,
+        _ => matches!(
+            appearance,
+            WindowAppearance::Light | WindowAppearance::VibrantLight
+        ),
+    };
+    USE_LIGHT.store(light, Ordering::Relaxed);
+}
+
+fn color(value: u32) -> Hsla {
+    rgba(value).into()
+}
+
+pub fn bg() -> Hsla {
+    color(palette().bg)
+}
+pub fn sidebar_top() -> Hsla {
+    color(palette().sidebar_top)
+}
+pub fn sidebar_bottom() -> Hsla {
+    color(palette().sidebar_bottom)
+}
+pub fn list_bg() -> Hsla {
+    color(palette().list_bg)
+}
+pub fn border() -> Hsla {
+    color(palette().border)
+}
+pub fn hover() -> Hsla {
+    color(palette().hover)
+}
+pub fn selected() -> Hsla {
+    color(palette().selected)
+}
+pub fn selection() -> Hsla {
+    color(palette().selection)
+}
+pub fn surface() -> Hsla {
+    color(palette().surface)
+}
+pub fn toast() -> Hsla {
+    color(palette().toast)
+}
+pub fn text() -> Hsla {
+    color(palette().text)
+}
+pub fn text_dim() -> Hsla {
+    color(palette().text_dim)
+}
+pub fn text_faint() -> Hsla {
+    color(palette().text_faint)
+}
+pub fn code_text() -> Hsla {
+    color(palette().code_text)
+}
 pub fn accent() -> Hsla {
-    rgb(0x8b7bff).into()
+    color(palette().accent)
 }
 pub fn danger() -> Hsla {
-    rgb(0xff6b81).into()
+    color(palette().danger)
+}
+/// Initials on an avatar. The avatar colours are the same in both themes.
+pub fn avatar_text() -> Hsla {
+    color(DARK.bg)
 }
 
 pub fn kind_color(kind: Kind) -> Hsla {
-    match kind {
-        Kind::Repo => rgb(0x35d6a4).into(),
-        Kind::Issue => rgb(0xffb454).into(),
-        Kind::Patch => rgb(0x8b7bff).into(),
-    }
+    color(match kind {
+        Kind::Repo => palette().repo,
+        Kind::Issue => palette().issue,
+        Kind::Patch => palette().patch,
+    })
 }
 
 pub fn kind_icon(kind: Kind) -> &'static str {
@@ -162,6 +266,80 @@ impl AssetSource for Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WCAG relative luminance of an opaque colour.
+    fn luminance(rgb: [f64; 3]) -> f64 {
+        let channel = |value: f64| {
+            let value = value / 255.;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
+    }
+
+    fn channels(value: u32) -> ([f64; 3], f64) {
+        let byte = |shift: u32| ((value >> shift) & 0xff) as f64;
+        ([byte(24), byte(16), byte(8)], byte(0) / 255.)
+    }
+
+    /// A colour laid over an opaque background.
+    fn over(top: u32, under: u32) -> [f64; 3] {
+        let ((top, alpha), (under, _)) = (channels(top), channels(under));
+        [0, 1, 2].map(|ix| top[ix] * alpha + under[ix] * (1. - alpha))
+    }
+
+    fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_contrast_meets_wcag_aa_in_both_themes() {
+        for (name, palette) in [("dark", &DARK), ("light", &LIGHT)] {
+            let backgrounds = [
+                ("window", over(palette.bg, palette.bg)),
+                ("list", over(palette.list_bg, palette.list_bg)),
+                (
+                    "sidebar top",
+                    over(palette.sidebar_top, palette.sidebar_top),
+                ),
+                (
+                    "sidebar bottom",
+                    over(palette.sidebar_bottom, palette.sidebar_bottom),
+                ),
+                ("selected row", over(palette.selected, palette.list_bg)),
+                (
+                    "selected nav",
+                    over(palette.selected, palette.sidebar_bottom),
+                ),
+                ("surface", over(palette.surface, palette.bg)),
+                ("hovered row", over(palette.hover, palette.list_bg)),
+            ];
+            let texts = [
+                ("text", palette.text),
+                ("dim text", palette.text_dim),
+                ("faint text", palette.text_faint),
+                ("link", palette.accent),
+                ("error", palette.danger),
+                ("code", palette.code_text),
+                ("repo", palette.repo),
+                ("issue", palette.issue),
+                ("patch", palette.patch),
+            ];
+            for (background_name, background) in backgrounds {
+                for (text_name, text) in texts {
+                    let ratio = contrast(channels(text).0, background);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name}: {text_name} on {background_name} is {ratio:.2}, below 4.5"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn initials_use_two_words_or_two_letters() {

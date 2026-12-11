@@ -175,6 +175,7 @@ pub struct Radar {
     /// Extra repository data from the seed node, by RID, kept for the session.
     details: std::collections::HashMap<String, DetailState>,
     _input_events: Subscription,
+    _appearance: Subscription,
 }
 
 impl Radar {
@@ -186,6 +187,12 @@ impl Radar {
     ) -> Self {
         let input = cx.new(|cx| TextInput::new("Search Radicle", cx));
         let input_events = cx.subscribe(&input, Self::on_input_event);
+        // Light or dark, following the system, now and when it changes.
+        theme::follow(window.appearance());
+        let appearance = cx.observe_window_appearance(window, |_, window, _| {
+            theme::follow(window.appearance());
+            window.refresh();
+        });
         window.focus(&input.focus_handle(cx), cx);
         if !initial_query.trim().is_empty() {
             // The change event starts the search.
@@ -221,6 +228,7 @@ impl Radar {
             detail_key: None,
             details: std::collections::HashMap::new(),
             _input_events: input_events,
+            _appearance: appearance,
         }
     }
 
@@ -1742,7 +1750,7 @@ impl Render for Radar {
                                 .px_4()
                                 .py_2()
                                 .rounded_full()
-                                .bg(gpui::rgb(0x23233a))
+                                .bg(theme::toast())
                                 .border_1()
                                 .border_color(theme::border())
                                 .shadow_lg()
@@ -1850,7 +1858,7 @@ fn avatar(name: &str, size: f32) -> Div {
         .justify_center()
         .text_size(px(size * 0.36))
         .font_weight(FontWeight::BOLD)
-        .text_color(theme::bg())
+        .text_color(theme::avatar_text())
         .child(theme::initials(name))
 }
 
