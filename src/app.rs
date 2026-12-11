@@ -100,6 +100,7 @@ type SearchFn = dyn Fn(&str) -> Result<Vec<SearchResult>, api::SearchError> + Se
 type FallbackFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
 type DetailFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::RepoDetail> + Send + Sync;
 type ReleaseFn = dyn Fn() -> anyhow::Result<updates::Release> + Send + Sync;
+type LocalReposFn = dyn Fn() -> std::collections::HashSet<String> + Send + Sync;
 
 /// Where Radar gets its data. The tests swap in canned answers.
 #[derive(Clone)]
@@ -116,6 +117,8 @@ pub struct Backend {
     pub updates_path: Option<std::path::PathBuf>,
     /// A marker that the welcome has been shown. `None` never shows it.
     pub welcome_path: Option<std::path::PathBuf>,
+    /// Repository ids the local Radicle node already has.
+    pub local_repos: Arc<LocalReposFn>,
 }
 
 impl Backend {
@@ -129,6 +132,7 @@ impl Backend {
             latest_release: Arc::new(updates::latest_release),
             updates_path: updates::state_path(),
             welcome_path: dirs::config_dir().map(|dir| dir.join("radar").join("welcomed")),
+            local_repos: Arc::new(crate::local_node::local_repos),
         }
     }
 }
@@ -240,8 +244,11 @@ pub struct Radar {
     search_cancel: api::Cancel,
     /// Stops a detail load when the selection moves away before it ends.
     detail_cancels: std::collections::HashMap<String, api::Cancel>,
+    /// Repository ids the local Radicle node has, marked "On this computer".
+    local: std::collections::HashSet<String>,
     _input_events: Subscription,
     _appearance: Subscription,
+    _activation: gpui::Subscription,
 }
 
 impl Radar {
@@ -257,6 +264,12 @@ impl Radar {
         theme::follow(window.appearance());
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
             this.follow_appearance(window, cx)
+        });
+        // Coming back to the window may follow a clone in a terminal.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.refresh_local(cx);
+            }
         });
         window.focus(&input.focus_handle(cx), cx);
         if !initial_query.trim().is_empty() {
@@ -301,8 +314,10 @@ impl Radar {
             focus: cx.focus_handle(),
             search_cancel: api::Cancel::default(),
             detail_cancels: std::collections::HashMap::new(),
+            local: std::collections::HashSet::new(),
             _input_events: input_events,
             _appearance: appearance,
+            _activation: activation,
         };
         if let Some(warning) = index_warning {
             log::error(&warning);
@@ -310,7 +325,31 @@ impl Radar {
         }
         this.check_for_update(cx);
         this.first_run = Self::first_start(this.backend.welcome_path.as_deref());
+        this.refresh_local(cx);
         this
+    }
+
+    /// Reads which repositories the local Radicle node has, off the UI thread.
+    fn refresh_local(&mut self, cx: &mut Context<Self>) {
+        let local_repos = self.backend.local_repos.clone();
+        cx.spawn(async move |this, cx| {
+            let local = cx
+                .background_executor()
+                .spawn(async move { local_repos() })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.local != local {
+                    this.local = local;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn is_local(&self, result: &SearchResult) -> bool {
+        self.local.contains(result.rid())
     }
 
     /// True the first time Radar starts here; leaves a marker so it is only
@@ -1605,7 +1644,12 @@ impl Radar {
                             .text_xs()
                             .text_color(theme::text_dim())
                             .child(icon(theme::kind_icon(kind), 12., theme::kind_color(kind)))
-                            .child(div().truncate().child(subtitle)),
+                            .child(div().truncate().child(subtitle))
+                            .when(self.is_local(result), |el| {
+                                el.child(
+                                    local_badge().debug_selector(move || format!("local-{ix}")),
+                                )
+                            }),
                     )
                     .when(!preview.is_empty(), |el| {
                         el.child(
@@ -1793,6 +1837,7 @@ impl Radar {
 
         let kind = result.kind();
         let saved = self.saved.contains(&result);
+        let local = self.is_local(&result);
         let rid = result.rid().to_string();
         let url = result.url();
         let title = result.title().to_string();
@@ -2009,7 +2054,13 @@ impl Radar {
                                             13.,
                                             theme::kind_color(kind),
                                         ))
-                                        .child(kind_name),
+                                        .child(kind_name)
+                                        .when(local, |el| {
+                                            el.child(
+                                                local_badge()
+                                                    .debug_selector(|| "local-detail".to_string()),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -2370,6 +2421,19 @@ impl Control for Stateful<Div> {
                 style
             })
     }
+}
+
+/// "On this computer": the local Radicle node has this repository.
+fn local_badge() -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(6.))
+        .rounded_full()
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::accent())
+        .bg(theme::accent().opacity(0.12))
+        .child("On this computer")
 }
 
 fn button(id: &'static str, icon_path: &'static str, label: &'static str) -> Stateful<Div> {
@@ -2755,6 +2819,31 @@ mod ui_tests {
                 NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
             ))),
             welcome_path: None,
+            local_repos: Arc::new(std::collections::HashSet::new),
+        }
+    }
+
+    #[gpui::test]
+    fn repositories_on_this_computer_are_marked(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.local_repos =
+            Arc::new(|| std::collections::HashSet::from(["rad:zbeta".to_string()]));
+        let (view, cx) = open("alpha", backend, cx);
+        assert!(cx.debug_bounds("local-1").is_some());
+        assert!(cx.debug_bounds("local-0").is_none());
+        assert!(cx.debug_bounds("local-2").is_none());
+        // Row 0 (alpha) is selected and not local; row 1 (beta) is.
+        assert!(cx.debug_bounds("local-detail").is_none());
+        click("row-1", cx);
+        assert!(cx.debug_bounds("local-detail").is_some());
+        view.read_with(cx, |this, _| assert_eq!(this.local.len(), 1));
+    }
+
+    #[gpui::test]
+    fn without_radicle_nothing_is_marked(cx: &mut TestAppContext) {
+        let (_view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        for row in ["local-0", "local-1", "local-2", "local-detail"] {
+            assert!(cx.debug_bounds(row).is_none(), "{row}");
         }
     }
 
