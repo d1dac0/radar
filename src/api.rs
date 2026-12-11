@@ -5,6 +5,9 @@
 // Copyright (c) 2026 Quaylyn Rimer (KillerDevildog), MIT License.
 // See NOTICE for the full attribution.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -468,6 +471,47 @@ pub fn query(query: &str) -> Result<Vec<SearchResult>, SearchError> {
     parse_results(&body).map_err(SearchError::Failed)
 }
 
+// --- Cancelling ---
+
+/// Tells blocking work that its answer is no longer wanted. A request already
+/// on the wire runs to its end; the work stops before the next one.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(anyhow::Error::new(Cancelled));
+        }
+        Ok(())
+    }
+}
+
+/// The error returned by work that was told to stop.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Stopped: the answer is no longer needed")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// True when `error` comes from work that was told to stop.
+pub fn was_cancelled(error: &anyhow::Error) -> bool {
+    error.is::<Cancelled>()
+}
+
 // --- Seed node ---
 //
 // A seed node's HTTP API (radicle-httpd) does two jobs here. It is the
@@ -612,10 +656,12 @@ enum Attempt<T> {
 /// the address of the node that gave it.
 fn first_answer<T>(
     nodes: &[String],
+    cancel: &Cancel,
     mut attempt: impl FnMut(&str) -> Attempt<T>,
 ) -> Result<(T, String)> {
     let mut reasons = Vec::new();
     for node in nodes {
+        cancel.check()?;
         match attempt(node) {
             Attempt::Done(value) => return Ok((value, node.clone())),
             Attempt::Next(error) => reasons.push(format!("{error:#}")),
@@ -803,8 +849,8 @@ pub struct FallbackAnswer {
 /// Asks the seed nodes, in turn, for repositories matching the query's words.
 /// With no words (the Latest view) it returns the first page of a node's list.
 /// Blocking: call it off the UI thread.
-pub fn seed_search(query: &str) -> Result<FallbackAnswer> {
-    with_seeds(|nodes, fetch| seed_search_on(nodes, fetch, query))
+pub fn seed_search(query: &str, cancel: &Cancel) -> Result<FallbackAnswer> {
+    with_seeds(|nodes, fetch| seed_search_on(nodes, fetch, query, cancel))
 }
 
 /// The first page of a node's repository list.
@@ -842,9 +888,10 @@ fn seed_search_on(
     nodes: &[String],
     fetch: Fetcher,
     query: &str,
+    cancel: &Cancel,
 ) -> Result<(FallbackAnswer, String)> {
     let (words, _) = split_query(query);
-    let (results, node) = first_answer(nodes, |node| {
+    let (results, node) = first_answer(nodes, cancel, |node| {
         if words.is_empty() {
             return list_page(fetch, node);
         }
@@ -967,13 +1014,18 @@ fn readme_outcome(response: Result<Option<String>>) -> (Option<Readme>, Option<S
 /// Loads a repository's counts, delegate names and README from the first seed
 /// node that has it. Two requests to that node. A repository without a README
 /// is not an error. Blocking: call it off the UI thread.
-pub fn repo_detail(rid: &str) -> Result<RepoDetail> {
+pub fn repo_detail(rid: &str, cancel: &Cancel) -> Result<RepoDetail> {
     anyhow::ensure!(is_rid(rid), "Not a repository id: {rid}");
-    with_seeds(|nodes, fetch| repo_detail_on(nodes, fetch, rid))
+    with_seeds(|nodes, fetch| repo_detail_on(nodes, fetch, rid, cancel))
 }
 
-fn repo_detail_on(nodes: &[String], fetch: Fetcher, rid: &str) -> Result<(RepoDetail, String)> {
-    first_answer(nodes, |node| {
+fn repo_detail_on(
+    nodes: &[String],
+    fetch: Fetcher,
+    rid: &str,
+    cancel: &Cancel,
+) -> Result<(RepoDetail, String)> {
+    first_answer(nodes, cancel, |node| {
         let mut detail = match fetch(node, &format!("repos/{rid}")) {
             Fetch::Body(json) => match parse_repo_detail(&json) {
                 Ok(detail) => detail,
@@ -991,6 +1043,9 @@ fn repo_detail_on(nodes: &[String], fetch: Fetcher, rid: &str) -> Result<(RepoDe
             Fetch::Refused(error) => return Attempt::Stop(error),
         };
         // The README comes from the same node, so it matches the head.
+        if let Err(error) = cancel.check() {
+            return Attempt::Stop(error);
+        }
         if let Some(head) = &detail.head {
             let response = match fetch(node, &format!("repos/{rid}/readme/{head}")) {
                 Fetch::Body(json) => Ok(Some(json)),
@@ -1265,8 +1320,13 @@ mod tests {
             ("https://a.example", "repos/search", down),
             ("https://b.example", "repos/search", search_body),
         ]);
-        let (answer, node) =
-            seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "heartwood").unwrap();
+        let (answer, node) = seed_search_on(
+            &nodes(),
+            &|n, p| fake.fetch(n, p),
+            "heartwood",
+            &Cancel::default(),
+        )
+        .unwrap();
         assert_eq!(node, "https://b.example");
         assert_eq!(answer.node, "b.example");
         assert_eq!(answer.results[0].title(), "heartwood");
@@ -1276,8 +1336,13 @@ mod tests {
     #[test]
     fn a_node_without_search_filters_its_list_instead() {
         let fake = FakeSeeds::new(vec![("https://a.example", "repos?show=all", list_body)]);
-        let (answer, node) =
-            seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "CI broker").unwrap();
+        let (answer, node) = seed_search_on(
+            &nodes(),
+            &|n, p| fake.fetch(n, p),
+            "CI broker",
+            &Cancel::default(),
+        )
+        .unwrap();
         assert_eq!(node, "https://a.example");
         let titles: Vec<_> = answer
             .results
@@ -1301,7 +1366,7 @@ mod tests {
             ))
         }
         let fake = FakeSeeds::new(vec![("https://a.example", "repos/search", refused)]);
-        let error = seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "x")
+        let error = seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "x", &Cancel::default())
             .err()
             .unwrap();
         assert!(format!("{error:#}").contains("400"));
@@ -1314,7 +1379,7 @@ mod tests {
             ("https://a.example", "repos", down),
             ("https://b.example", "repos", down),
         ]);
-        let error = seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "")
+        let error = seed_search_on(&nodes(), &|n, p| fake.fetch(n, p), "", &Cancel::default())
             .err()
             .unwrap();
         let message = format!("{error:#}");
@@ -1338,8 +1403,13 @@ mod tests {
             ("https://b.example", "repos/rad:zwTx/readme/", readme_body),
             ("https://b.example", "repos/rad:zwTx", repo_body),
         ]);
-        let (detail, node) =
-            repo_detail_on(&nodes(), &|n, p| fake.fetch(n, p), "rad:zwTx").unwrap();
+        let (detail, node) = repo_detail_on(
+            &nodes(),
+            &|n, p| fake.fetch(n, p),
+            "rad:zwTx",
+            &Cancel::default(),
+        )
+        .unwrap();
         assert_eq!(node, "https://b.example");
         assert_eq!(detail.seeding, 5);
         assert_eq!(detail.readme.map(|r| r.content).as_deref(), Some("Hello"));
@@ -1351,6 +1421,54 @@ mod tests {
                 "https://b.example repos/rad:zwTx/readme/d7d3",
             ]
         );
+    }
+
+    #[test]
+    fn a_cancelled_search_asks_no_further_node() {
+        let cancel = Cancel::default();
+        let fake = FakeSeeds::new(vec![
+            ("https://a.example", "repos/search", down),
+            ("https://b.example", "repos/search", search_body),
+        ]);
+        let error = seed_search_on(
+            &nodes(),
+            &|n, p| {
+                // The first node's failure arrives after the search was replaced.
+                cancel.cancel();
+                fake.fetch(n, p)
+            },
+            "heartwood",
+            &cancel,
+        )
+        .err()
+        .unwrap();
+        assert!(was_cancelled(&error));
+        assert_eq!(fake.asked().len(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_detail_skips_the_readme() {
+        fn repo_body() -> Fetch {
+            Fetch::Body(
+                r#"{"payloads":{"xyz.radicle.project":{"data":{"name":"x"},"meta":{"head":"d7d3"}}},"delegates":[],"rid":"rad:zwTx","seeding":5}"#
+                    .to_string(),
+            )
+        }
+        let cancel = Cancel::default();
+        let fake = FakeSeeds::new(vec![("https://a.example", "repos/rad:zwTx", repo_body)]);
+        let error = repo_detail_on(
+            &nodes(),
+            &|n, p| {
+                cancel.cancel();
+                fake.fetch(n, p)
+            },
+            "rad:zwTx",
+            &cancel,
+        )
+        .err()
+        .unwrap();
+        assert!(was_cancelled(&error));
+        assert_eq!(fake.asked(), ["https://a.example repos/rad:zwTx"]);
     }
 
     #[test]
@@ -1376,7 +1494,8 @@ mod tests {
     #[ignore]
     fn live_seed_search_and_detail() {
         let started = std::time::Instant::now();
-        let answer = seed_search("heartwood").expect("the seed node should answer");
+        let answer =
+            seed_search("heartwood", &Cancel::default()).expect("the seed node should answer");
         println!(
             "{} matches in {:?}",
             answer.results.len(),
@@ -1384,12 +1503,14 @@ mod tests {
         );
         assert!(!answer.results.is_empty());
         println!("answered by {}", answer.node);
-        let latest = seed_search("type:repo").expect("a seed node should list repos");
+        let latest =
+            seed_search("type:repo", &Cancel::default()).expect("a seed node should list repos");
         println!("{} listed by {}", latest.results.len(), latest.node);
         assert!(!latest.results.is_empty());
         assert!(latest.results.len() <= SEED_PAGE_SIZE);
         let started = std::time::Instant::now();
-        let detail = repo_detail(answer.results[0].rid()).expect("the repo should load");
+        let detail =
+            repo_detail(answer.results[0].rid(), &Cancel::default()).expect("the repo should load");
         println!(
             "detail in {:?}: head {:?}, {} delegates, readme {:?}, readme error {:?}",
             started.elapsed(),
@@ -1536,7 +1657,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(detail.head, None);
-        assert!(repo_detail("rad:zGood/../../etc").is_err());
+        assert!(repo_detail("rad:zGood/../../etc", &Cancel::default()).is_err());
     }
 
     #[test]

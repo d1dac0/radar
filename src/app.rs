@@ -97,8 +97,8 @@ const DETAIL_CACHE: usize = 50;
 const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
 
 type SearchFn = dyn Fn(&str) -> Result<Vec<SearchResult>, api::SearchError> + Send + Sync;
-type FallbackFn = dyn Fn(&str) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
-type DetailFn = dyn Fn(&str) -> anyhow::Result<api::RepoDetail> + Send + Sync;
+type FallbackFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
+type DetailFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::RepoDetail> + Send + Sync;
 type ReleaseFn = dyn Fn() -> anyhow::Result<updates::Release> + Send + Sync;
 
 /// Where Radar gets its data. The tests swap in canned answers.
@@ -233,6 +233,13 @@ pub struct Radar {
     /// The first start on this computer: the reading pane says what Radar
     /// is, and an outage notice starts small.
     first_run: bool,
+    /// The window's own focus, so the shortcuts keep working when the
+    /// focused control goes away (a Retry button replaced by "Loading").
+    focus: gpui::FocusHandle,
+    /// Stops the running search's fallback when a newer search starts.
+    search_cancel: api::Cancel,
+    /// Stops a detail load when the selection moves away before it ends.
+    detail_cancels: std::collections::HashMap<String, api::Cancel>,
     _input_events: Subscription,
     _appearance: Subscription,
 }
@@ -291,6 +298,9 @@ impl Radar {
             detail_wait: 0,
             update: None,
             first_run: false,
+            focus: cx.focus_handle(),
+            search_cancel: api::Cancel::default(),
+            detail_cancels: std::collections::HashMap::new(),
             _input_events: input_events,
             _appearance: appearance,
         };
@@ -416,8 +426,17 @@ impl Radar {
         }
     }
 
-    fn clear_results(&mut self, cx: &mut Context<Self>) {
+    /// Starts a new search generation: answers to older ones are dropped, and
+    /// work still running for them is told to stop.
+    fn next_generation(&mut self) -> u64 {
+        self.search_cancel.cancel();
+        self.search_cancel = api::Cancel::default();
         self.generation += 1;
+        self.generation
+    }
+
+    fn clear_results(&mut self, cx: &mut Context<Self>) {
+        self.next_generation();
         self.results.clear();
         self.status = Status::Idle;
         self.selected = None;
@@ -433,8 +452,7 @@ impl Radar {
         if self.generation > 0 {
             self.select_first_on_load = false;
         }
-        self.generation += 1;
-        let generation = self.generation;
+        let generation = self.next_generation();
         self.status = Status::Loading;
         self.active_query = query.clone();
         self.selected = None;
@@ -576,8 +594,18 @@ impl Radar {
             );
             self.detail_key = key;
             self.detail_wait += 1;
-            if let Some(SearchResult::Repo(repo)) = self.selected_result() {
-                self.load_detail_at_rest(repo.rid.clone(), cx);
+            let selected_rid = match self.selected_result() {
+                Some(SearchResult::Repo(repo)) => Some(repo.rid.clone()),
+                _ => None,
+            };
+            // Loads for repositories no longer selected are told to stop.
+            for (rid, cancel) in &self.detail_cancels {
+                if Some(rid) != selected_rid.as_ref() {
+                    cancel.cancel();
+                }
+            }
+            if let Some(rid) = selected_rid {
+                self.load_detail_at_rest(rid, cx);
             }
         }
         self.sync_readme(window, cx);
@@ -661,21 +689,30 @@ impl Radar {
         }
         cx.notify();
         let detail = self.backend.detail.clone();
+        let cancel = api::Cancel::default();
+        self.detail_cancels.insert(rid.clone(), cancel.clone());
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn({
                     let rid = rid.clone();
-                    async move { detail(&rid) }
+                    async move { detail(&rid, &cancel) }
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.detail_cancels.remove(&rid);
                 if !matches!(this.details.get(&rid), Some(DetailState::Loading)) {
                     // Dropped from the cache while it loaded.
                     return;
                 }
                 let state = match outcome {
                     Ok(detail) => DetailState::Ready(Arc::new(detail)),
+                    // Stopped because the selection moved on: forget it, so
+                    // it loads afresh if it is selected again.
+                    Err(error) if api::was_cancelled(&error) => {
+                        this.details.remove(&rid);
+                        return;
+                    }
                     Err(error) => {
                         log::error(format!("Could not load {rid}: {error:#}"));
                         DetailState::Failed(format!("{error:#}"))
@@ -717,12 +754,13 @@ impl Radar {
             this.read_with(cx, |this, _| this.generation == generation)
                 .unwrap_or(false)
         };
-        let (skip_search, backend) = this
+        let (skip_search, backend, cancel) = this
             .read_with(cx, |this, _| {
                 (
                     this.search_down_at
                         .is_some_and(|at| at.elapsed() < SEARCH_RETRY_AFTER),
                     this.backend.clone(),
+                    this.search_cancel.clone(),
                 )
             })
             .ok()?;
@@ -773,11 +811,12 @@ impl Radar {
             .spawn({
                 let fallback = backend.fallback.clone();
                 let fallback_query = query.clone();
-                async move { fallback(&fallback_query) }
+                async move { fallback(&fallback_query, &cancel) }
             })
             .await
         {
             Ok(answer) => answer,
+            Err(_) if !current(this, cx) => return None,
             Err(error) => {
                 log::error(format!("The fallback did not answer: {error:#}"));
                 return Some(Err(format!(
@@ -824,7 +863,7 @@ impl Radar {
             }
             View::Saved => {
                 self.input.update(cx, |input, cx| input.set_content("", cx));
-                self.generation += 1;
+                self.next_generation();
                 self.results = self.saved.sorted();
                 self.status = Status::Ready;
                 self.elapsed = None;
@@ -2141,9 +2180,13 @@ impl Render for Radar {
         }
 
         self.sync_detail(window, cx);
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
 
         div()
             .key_context("Radar")
+            .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_selection(-1, cx)))
             .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
@@ -2669,14 +2712,14 @@ mod ui_tests {
                     )))
                 }
             }),
-            fallback: Arc::new(|_| {
+            fallback: Arc::new(|_, _| {
                 Ok(api::FallbackAnswer {
                     results: vec![repo("seeded")],
                     more: false,
                     node: "seed.example".to_string(),
                 })
             }),
-            detail: Arc::new(|_| {
+            detail: Arc::new(|_, _| {
                 Ok(api::RepoDetail {
                     head: Some("abc123".to_string()),
                     seeding: 4,
@@ -2992,7 +3035,7 @@ mod ui_tests {
         });
         backend.fallback = Arc::new({
             let calls = fallback_calls.clone();
-            move |_| {
+            move |_, _| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(api::FallbackAnswer {
                     results: vec![repo("seeded")],
@@ -3016,7 +3059,7 @@ mod ui_tests {
     fn the_fallback_notice_names_the_node_that_answered(cx: &mut TestAppContext) {
         let mut backend = backend(&Arc::new(AtomicBool::new(false)));
         // The first node failed inside the fallback; the second answered.
-        backend.fallback = Arc::new(|_| {
+        backend.fallback = Arc::new(|_, _| {
             Ok(api::FallbackAnswer {
                 results: vec![repo("seeded")],
                 more: false,
@@ -3038,7 +3081,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(false)));
         backend.fallback = Arc::new({
             let calls = fallback_calls.clone();
-            move |_| {
+            move |_, _| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 anyhow::bail!("Could not reach the seed node")
             }
@@ -3061,7 +3104,7 @@ mod ui_tests {
     fn a_failed_first_search_does_not_select_a_later_result(cx: &mut TestAppContext) {
         let search_up = Arc::new(AtomicBool::new(false));
         let mut backend = backend(&search_up);
-        backend.fallback = Arc::new(|_| anyhow::bail!("Could not reach the seed node"));
+        backend.fallback = Arc::new(|_, _| anyhow::bail!("Could not reach the seed node"));
         let (view, cx) = open("alpha", backend, cx);
         view.read_with(cx, |this, _| {
             assert!(matches!(this.status, Status::Failed(_)));
@@ -3169,10 +3212,13 @@ mod ui_tests {
         backend.detail = Arc::new({
             let loads = loads.clone();
             let detail_up = detail_up.clone();
-            move |rid| {
+            move |rid, cancel| {
                 loads.fetch_add(1, Ordering::SeqCst);
+                if cancel.is_cancelled() {
+                    return Err(anyhow::Error::new(api::Cancelled));
+                }
                 if detail_up.load(Ordering::SeqCst) {
-                    detail(rid)
+                    detail(rid, cancel)
                 } else {
                     anyhow::bail!("Could not reach the seed node")
                 }
@@ -3228,9 +3274,85 @@ mod ui_tests {
     }
 
     #[gpui::test]
+    fn the_arrow_keys_still_move_after_clicking_retry(cx: &mut TestAppContext) {
+        let detail_up = Arc::new(AtomicBool::new(false));
+        let (backend, _loads) = counting(3, &detail_up);
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(0)));
+        // The button goes away while the README loads again, and takes the
+        // focus with it.
+        click("retry-detail", cx);
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(0)));
+    }
+
+    #[gpui::test]
+    fn a_new_search_tells_the_previous_one_to_stop(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(false))), cx);
+        let first = view.update(cx, |this, cx| {
+            this.run_query("alpha".to_string(), false, cx);
+            this.search_cancel.clone()
+        });
+        let second = view.update(cx, |this, cx| {
+            this.run_query("beta".to_string(), false, cx);
+            this.search_cancel.clone()
+        });
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.active_query, "beta");
+            assert_eq!(this.results.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn moving_on_stops_a_detail_load_and_reselecting_loads_it_again(cx: &mut TestAppContext) {
+        let (backend, loads) = counting(3, &Arc::new(AtomicBool::new(true)));
+        let (view, cx) = open("alpha", backend, cx);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        // A load for row 2 is under way when the selection moves to row 1.
+        let token = cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.selected = Some(2);
+                this.sync_detail(window, cx);
+                this.load_detail("rad:zr2".to_string(), cx);
+                let token = this.detail_cancels["rad:zr2"].clone();
+                this.selected = Some(1);
+                this.sync_detail(window, cx);
+                token
+            })
+        });
+        assert!(token.is_cancelled());
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            // Forgotten, not marked as failed, and nothing left running.
+            assert!(!this.details.contains_key("rad:zr2"));
+            assert!(this.detail_cancels.is_empty());
+            assert!(matches!(
+                this.details.get("rad:zr1"),
+                Some(DetailState::Ready(_))
+            ));
+        });
+        let before = loads.load(Ordering::SeqCst);
+        click("row-2", cx);
+        assert_eq!(loads.load(Ordering::SeqCst), before + 1);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(
+                this.details.get("rad:zr2"),
+                Some(DetailState::Ready(_))
+            ))
+        });
+    }
+
+    #[gpui::test]
     fn a_failed_readme_is_not_shown_as_missing(cx: &mut TestAppContext) {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
-        backend.detail = Arc::new(|_| {
+        backend.detail = Arc::new(|_, _| {
             Ok(api::RepoDetail {
                 head: Some("abc123".to_string()),
                 seeding: 1,
@@ -3304,7 +3426,7 @@ mod ui_tests {
     #[gpui::test]
     fn a_long_readme_is_shown_whole_and_scrolls(cx: &mut TestAppContext) {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
-        backend.detail = Arc::new(|_| {
+        backend.detail = Arc::new(|_, _| {
             Ok(api::RepoDetail {
                 head: None,
                 seeding: 1,
@@ -3336,7 +3458,7 @@ mod ui_tests {
 
     fn with_readme(content: String) -> Backend {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
-        backend.detail = Arc::new(move |_| {
+        backend.detail = Arc::new(move |_, _| {
             Ok(api::RepoDetail {
                 head: None,
                 seeding: 1,
@@ -3400,7 +3522,7 @@ mod ui_tests {
         let online = Arc::new(AtomicBool::new(true));
         let mut backend = backend(&online);
         // Nothing answers while offline, not even the fallback.
-        backend.fallback = Arc::new(|_| anyhow::bail!("Could not reach the seed node"));
+        backend.fallback = Arc::new(|_, _| anyhow::bail!("Could not reach the seed node"));
         let (view, cx) = open("alpha", backend, cx);
         online.store(false, Ordering::SeqCst);
 
@@ -3428,7 +3550,7 @@ mod ui_tests {
     #[gpui::test]
     fn the_first_failed_search_shows_the_full_error(cx: &mut TestAppContext) {
         let mut backend = backend(&Arc::new(AtomicBool::new(false)));
-        backend.fallback = Arc::new(|_| anyhow::bail!("Could not reach the seed node"));
+        backend.fallback = Arc::new(|_, _| anyhow::bail!("Could not reach the seed node"));
         let (view, cx) = open("alpha", backend, cx);
         view.read_with(cx, |this, _| {
             assert!(matches!(this.status, Status::Failed(_)));
