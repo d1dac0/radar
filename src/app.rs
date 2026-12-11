@@ -68,10 +68,35 @@ const DEBOUNCE: Duration = Duration::from_millis(320);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
 /// After a failed search, go straight to the fallback for this long.
 const SEARCH_RETRY_AFTER: Duration = Duration::from_secs(120);
-/// The list is not virtualised, so the fallback shows its best matches only.
-const FALLBACK_LIMIT: usize = 200;
 /// How long the full fallback notice stays before it shrinks to one line.
 const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
+
+type SearchFn = dyn Fn(&str) -> anyhow::Result<Vec<SearchResult>> + Send + Sync;
+type FallbackFn = dyn Fn(&str) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
+type DetailFn = dyn Fn(&str) -> anyhow::Result<api::RepoDetail> + Send + Sync;
+
+/// Where Radar gets its data. The tests swap in canned answers.
+#[derive(Clone)]
+pub struct Backend {
+    pub search: Arc<SearchFn>,
+    /// Repository search on the seed node, used when `search` fails.
+    pub fallback: Arc<FallbackFn>,
+    /// Counts, delegate names and README for one repository.
+    pub detail: Arc<DetailFn>,
+    pub index_path: std::path::PathBuf,
+}
+
+impl Backend {
+    /// The real search service, seed node and index file.
+    pub fn live() -> Self {
+        Self {
+            search: Arc::new(api::query),
+            fallback: Arc::new(api::seed_search),
+            detail: Arc::new(api::repo_detail),
+            index_path: LocalIndex::path(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
@@ -91,6 +116,13 @@ enum NoticeMode {
     Hidden,
 }
 
+/// What is known about a repository beyond its search result.
+enum DetailState {
+    Loading,
+    Ready(Arc<api::RepoDetail>),
+    Failed,
+}
+
 enum Status {
     Idle,
     Loading,
@@ -99,6 +131,7 @@ enum Status {
 }
 
 pub struct Radar {
+    backend: Backend,
     input: Entity<TextInput>,
     view: View,
     filter: Option<Kind>,
@@ -113,15 +146,10 @@ pub struct Radar {
     elapsed: Option<Duration>,
     toast: Option<SharedString>,
     toast_generation: u64,
-    /// The seed node's repository list, once the fallback has needed it.
-    catalogue: Option<Arc<api::Catalogue>>,
-    catalogue_loading: bool,
     /// When the search service last failed.
     search_down_at: Option<Instant>,
     /// Shown above the results when they come from the fallback.
     notice: Option<SharedString>,
-    /// Shown while loading, when the wait has a reason worth telling.
-    loading_note: Option<SharedString>,
     scroll: ScrollHandle,
     /// Set when the app starts with a query: the first answer opens its top hit.
     select_first_on_load: bool,
@@ -135,11 +163,18 @@ pub struct Radar {
     detail_body: Entity<SelectableText>,
     /// Which result those two currently hold.
     detail_key: Option<String>,
+    /// Extra repository data from the seed node, by RID, kept for the session.
+    details: std::collections::HashMap<String, DetailState>,
     _input_events: Subscription,
 }
 
 impl Radar {
-    pub fn new(initial_query: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_query: &str,
+        backend: Backend,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| TextInput::new("Search Radicle", cx));
         let input_events = cx.subscribe(&input, Self::on_input_event);
         window.focus(&input.focus_handle(cx), cx);
@@ -154,25 +189,24 @@ impl Radar {
             results: Vec::new(),
             status: Status::Idle,
             selected: None,
-            saved: LocalIndex::load().unwrap_or_default(),
+            saved: LocalIndex::load_from(&backend.index_path).unwrap_or_default(),
+            backend,
             generation: 0,
             active_query: String::new(),
             elapsed: None,
             toast: None,
             toast_generation: 0,
-            catalogue: None,
-            catalogue_loading: false,
             search_down_at: None,
             notice: None,
-            loading_note: None,
             scroll: ScrollHandle::new(),
             select_first_on_load: !initial_query.trim().is_empty(),
             notice_mode: NoticeMode::Full,
             outage_announced: false,
             notice_generation: 0,
-            detail_title: cx.new(|cx| SelectableText::new(window, cx)),
-            detail_body: cx.new(|cx| SelectableText::new(window, cx)),
+            detail_title: cx.new(|cx| SelectableText::new("detail-title", window, cx)),
+            detail_body: cx.new(|cx| SelectableText::new("detail-body", window, cx)),
             detail_key: None,
+            details: std::collections::HashMap::new(),
             _input_events: input_events,
         }
     }
@@ -206,7 +240,6 @@ impl Radar {
         self.selected = None;
         self.elapsed = None;
         self.notice = None;
-        self.loading_note = None;
         self.active_query.clear();
         cx.notify();
     }
@@ -236,10 +269,13 @@ impl Radar {
                 if this.generation != generation {
                     return;
                 }
-                this.loading_note = None;
                 match outcome {
                     Ok((results, notice)) => {
                         this.results = results;
+                        if notice.is_some() {
+                            // Only repositories come back from the fallback.
+                            this.filter = None;
+                        }
                         this.announce_outage(notice.is_some(), cx);
                         this.notice = notice;
                         this.status = Status::Ready;
@@ -251,6 +287,18 @@ impl Radar {
                         this.elapsed = Some(started.elapsed());
                     }
                     Err(message) => {
+                        // Issues and patches can't be listed during an
+                        // outage: move to the view that still works.
+                        if this.search_down_at.is_some()
+                            && matches!(this.view, View::Latest(Kind::Issue | Kind::Patch))
+                        {
+                            this.set_view(View::Latest(Kind::Repo), cx);
+                            this.show_toast(
+                                "Search is down. Showing repositories, which still work.",
+                                cx,
+                            );
+                            return;
+                        }
                         this.results.clear();
                         this.notice = None;
                         this.status = Status::Failed(message);
@@ -316,6 +364,37 @@ impl Radar {
         self.detail_body
             .update(cx, |text, cx| text.set_text(body, cx));
         self.detail_key = key;
+        if let Some(SearchResult::Repo(repo)) = self.selected_result() {
+            self.load_detail(repo.rid.clone(), cx);
+        }
+    }
+
+    /// Fetches a repository's counts, delegate names and README, once.
+    fn load_detail(&mut self, rid: String, cx: &mut Context<Self>) {
+        if self.details.contains_key(&rid) {
+            return;
+        }
+        self.details.insert(rid.clone(), DetailState::Loading);
+        let detail = self.backend.detail.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn({
+                    let rid = rid.clone();
+                    async move { detail(&rid) }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let state = match outcome {
+                    Ok(detail) => DetailState::Ready(Arc::new(detail)),
+                    Err(_) => DetailState::Failed,
+                };
+                this.details.insert(rid, state);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Asks the search service, and the seed node if that fails. Returns the
@@ -325,18 +404,24 @@ impl Radar {
         query: String,
         cx: &mut AsyncApp,
     ) -> Result<(Vec<SearchResult>, Option<SharedString>), String> {
-        let skip_search = this
+        let (skip_search, backend) = this
             .read_with(cx, |this, _| {
-                this.search_down_at
-                    .is_some_and(|at| at.elapsed() < SEARCH_RETRY_AFTER)
+                (
+                    this.search_down_at
+                        .is_some_and(|at| at.elapsed() < SEARCH_RETRY_AFTER),
+                    this.backend.clone(),
+                )
             })
-            .unwrap_or(false);
+            .map_err(|_| "The window closed".to_string())?;
         let mut search_error = "search.radicle.xyz is unreachable".to_string();
         if !skip_search {
             let search_query = query.clone();
             let outcome = cx
                 .background_executor()
-                .spawn(async move { api::query(&search_query) })
+                .spawn({
+                    let search = backend.search.clone();
+                    async move { search(&search_query) }
+                })
                 .await;
             match outcome {
                 Ok(results) => {
@@ -358,63 +443,28 @@ impl Radar {
             ));
         }
 
-        // Only one download at a time: a search that arrives while the list is
-        // loading waits for it.
-        let catalogue = loop {
-            let (ready, loading) = this
-                .read_with(cx, |this, _| {
-                    (this.catalogue.clone(), this.catalogue_loading)
-                })
-                .map_err(|_| "The window closed".to_string())?;
-            if let Some(catalogue) = ready {
-                break catalogue;
-            }
-            if loading {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                continue;
-            }
-            this.update(cx, |this, cx| {
-                this.catalogue_loading = true;
-                this.loading_note = Some(
-                    format!(
-                        "Search is down. Loading the repository list from {seed}. The first time takes up to a minute."
-                    )
-                    .into(),
-                );
-                cx.notify();
+        let answer = cx
+            .background_executor()
+            .spawn({
+                let fallback = backend.fallback.clone();
+                let fallback_query = query.clone();
+                async move { fallback(&fallback_query) }
             })
-            .ok();
-            let downloaded = cx
-                .background_executor()
-                .spawn(async move { api::seed_catalogue() })
-                .await;
-            let stored = downloaded.map(Arc::new);
-            this.update(cx, |this, _| {
-                this.catalogue_loading = false;
-                if let Ok(catalogue) = &stored {
-                    this.catalogue = Some(catalogue.clone());
-                }
-            })
-            .ok();
-            match stored {
-                Ok(catalogue) => break catalogue,
-                Err(error) => {
-                    return Err(format!(
-                        "{search_error}. The fallback did not answer either: {error:#}"
-                    ));
-                }
-            }
-        };
-        let (results, total) = api::search_catalogue(&catalogue.repos, &query, FALLBACK_LIMIT);
+            .await
+            .map_err(|error| {
+                format!("{search_error}. The fallback did not answer either: {error:#}")
+            })?;
+
         let mut notice = format!(
-            "search.radicle.xyz is unreachable. Showing repositories from {seed}: {} of {total} matches, name matches first. Issues and patches are not available.",
-            results.len()
+            "search.radicle.xyz is unreachable. Showing repositories from {seed}. Issues and patches are not available."
         );
-        if !catalogue.complete {
-            notice.push_str(" The list is partial: the seed node did not send every page.");
+        if answer.more {
+            notice.push_str(&format!(
+                " Only the first {} matches are shown.",
+                answer.results.len()
+            ));
         }
+        let results = answer.results;
         Ok((results, Some(notice.into())))
     }
 
@@ -442,11 +492,20 @@ impl Radar {
                 self.status = Status::Ready;
                 self.elapsed = None;
                 self.notice = None;
-                self.loading_note = None;
                 self.active_query.clear();
             }
         }
         cx.notify();
+    }
+
+    /// The kinds the Latest section can show right now. While the search
+    /// service is down, only repositories can be listed.
+    fn listable_kinds(&self) -> Vec<Kind> {
+        if self.search_down_at.is_some() {
+            vec![Kind::Repo]
+        } else {
+            Kind::ALL.to_vec()
+        }
     }
 
     fn retry(&mut self, cx: &mut Context<Self>) {
@@ -517,7 +576,7 @@ impl Radar {
             return;
         };
         let now_saved = self.saved.toggle(&result);
-        match self.saved.save() {
+        match self.saved.save_to(&self.backend.index_path) {
             Ok(()) if now_saved => self.show_toast("Saved to your local index", cx),
             Ok(()) => self.show_toast("Removed from your local index", cx),
             Err(error) => {
@@ -632,17 +691,17 @@ impl Radar {
                         cx,
                     ))
                     .child(section_label("Latest"))
-                    .children(Kind::ALL.map(|kind| {
-                        let (id, count) = match kind {
-                            Kind::Repo => ("nav-repos", 0),
-                            Kind::Issue => ("nav-issues", 0),
-                            Kind::Patch => ("nav-patches", 0),
+                    .children(self.listable_kinds().into_iter().map(|kind| {
+                        let id = match kind {
+                            Kind::Repo => "nav-repos",
+                            Kind::Issue => "nav-issues",
+                            Kind::Patch => "nav-patches",
                         };
                         self.nav_item(
                             id,
                             theme::kind_icon(kind),
                             kind.label(),
-                            count,
+                            0,
                             View::Latest(kind),
                             cx,
                         )
@@ -699,6 +758,7 @@ impl Radar {
         };
         div()
             .id(id)
+            .debug_selector(|| id.to_string())
             .flex()
             .items_center()
             .gap_2()
@@ -736,7 +796,6 @@ impl Radar {
                 format!("{} · {} ms", visible.len(), elapsed.as_millis())
             }
             (Status::Ready, None) => visible.len().to_string(),
-            (Status::Loading, _) if self.loading_note.is_some() => "Loading…".to_string(),
             (Status::Loading, _) => "Searching…".to_string(),
             _ => String::new(),
         };
@@ -779,16 +838,22 @@ impl Radar {
             .border_r_1()
             .border_color(theme::border())
             .child(
-                toolbar()
-                    .child(self.tab("tab-all", "All", None, cx))
-                    .children(Kind::ALL.map(|kind| {
-                        let id = match kind {
-                            Kind::Repo => "tab-repos",
-                            Kind::Issue => "tab-issues",
-                            Kind::Patch => "tab-patches",
-                        };
-                        self.tab(id, kind.label(), Some(kind), cx)
-                    })),
+                // Fallback results are repositories only, so the type tabs
+                // would have nothing to filter.
+                if self.notice.is_some() {
+                    toolbar().child(self.tab("tab-all", "Repos", None, cx))
+                } else {
+                    toolbar()
+                        .child(self.tab("tab-all", "All", None, cx))
+                        .children(Kind::ALL.map(|kind| {
+                            let id = match kind {
+                                Kind::Repo => "tab-repos",
+                                Kind::Issue => "tab-issues",
+                                Kind::Patch => "tab-patches",
+                            };
+                            self.tab(id, kind.label(), Some(kind), cx)
+                        }))
+                },
             )
             .child(
                 div()
@@ -811,6 +876,7 @@ impl Radar {
                             el.child(
                                 div()
                                     .id("notice-show")
+                                    .debug_selector(|| "notice-show".to_string())
                                     .flex_shrink_0()
                                     .cursor_pointer()
                                     .text_color(theme::kind_color(Kind::Issue))
@@ -849,6 +915,7 @@ impl Radar {
         let link = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
+                .debug_selector(|| id.to_string())
                 .text_color(theme::accent())
                 .cursor_pointer()
                 .hover(|style| style.text_color(theme::text()))
@@ -856,16 +923,6 @@ impl Radar {
         };
 
         match &self.status {
-            Status::Loading => {
-                let note = self.loading_note.clone()?;
-                Some(
-                    frame()
-                        .py_2()
-                        .child(div().pt(px(1.)).child(icon("icons/alert.svg", 14., color)))
-                        .child(div().flex_1().overflow_hidden().child(note))
-                        .into_any_element(),
-                )
-            }
             Status::Ready => {
                 let notice = self.notice.clone()?;
                 match self.notice_mode {
@@ -873,6 +930,7 @@ impl Radar {
                     NoticeMode::Compact => Some(
                         frame()
                             .id("notice-compact")
+                            .debug_selector(|| "notice-compact".to_string())
                             .py(px(5.))
                             .items_center()
                             .cursor_pointer()
@@ -944,6 +1002,7 @@ impl Radar {
         let count = self.count(kind, cx);
         div()
             .id(id)
+            .debug_selector(|| id.to_string())
             .flex()
             .items_center()
             .gap(px(6.))
@@ -995,6 +1054,7 @@ impl Radar {
 
         div()
             .id(("row", ix))
+            .debug_selector(|| format!("row-{ix}"))
             .mx_2()
             .px_2()
             .py(px(9.))
@@ -1032,13 +1092,15 @@ impl Radar {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(theme::text_faint())
-                                    .child(result.updated()),
-                            ),
+                            .when(result.timestamp().is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme::text_faint())
+                                        .child(result.updated()),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1250,24 +1312,36 @@ impl Radar {
         let mut extras = div().flex().flex_col().gap_3();
         match &result {
             SearchResult::Repo(repo) => {
+                let state = self.details.get(&repo.rid);
+                let detail = match state {
+                    Some(DetailState::Ready(detail)) => Some(detail.clone()),
+                    _ => None,
+                };
+                // A count the search answer lacks shows a dash until the
+                // seed node's answer fills it in.
+                let count = |from_detail: Option<u32>, from_result: Option<u32>| {
+                    from_detail
+                        .or(from_result)
+                        .map_or_else(|| "–".to_string(), |value| value.to_string())
+                };
                 cards = cards
                     .child(stat_card(
                         "icons/seed.svg",
                         theme::kind_color(Kind::Repo),
-                        repo.seeding.unwrap_or(0).to_string(),
+                        count(detail.as_ref().map(|d| d.seeding), repo.seeding),
                         "Seeds",
                     ))
                     .child(stat_card(
                         "icons/patch.svg",
                         theme::kind_color(Kind::Patch),
-                        repo.patches.unwrap_or(0).to_string(),
-                        "Patches",
+                        count(detail.as_ref().map(|d| d.open_patches), repo.patches),
+                        "Open patches",
                     ))
                     .child(stat_card(
                         "icons/issue.svg",
                         theme::kind_color(Kind::Issue),
-                        repo.issues.unwrap_or(0).to_string(),
-                        "Issues",
+                        count(detail.as_ref().map(|d| d.open_issues), repo.issues),
+                        "Open issues",
                     ));
                 let clone_command = format!("rad clone {rid}");
                 extras = extras.child(self.copy_line(
@@ -1278,23 +1352,40 @@ impl Radar {
                     "Clone command",
                     cx,
                 ));
-                if let Some(head) = &repo.head {
+                let head = detail
+                    .as_ref()
+                    .and_then(|d| d.head.clone())
+                    .or_else(|| repo.head.clone());
+                if let Some(head) = head {
                     extras = extras.child(self.copy_line(
                         "head",
                         "icons/clock.svg",
                         "Head",
-                        head.clone(),
+                        head,
                         "Commit",
                         cx,
                     ));
                 }
-                for (ix, delegate) in repo.delegates.iter().flatten().enumerate() {
+                // Delegates with their names when the seed node knows them.
+                let delegates: Vec<api::Delegate> = match &detail {
+                    Some(detail) => detail.delegates.clone(),
+                    None => repo
+                        .delegates
+                        .iter()
+                        .flatten()
+                        .map(|did| api::Delegate {
+                            did: did.clone(),
+                            alias: None,
+                        })
+                        .collect(),
+                };
+                for (ix, delegate) in delegates.into_iter().enumerate() {
                     extras = extras.child(self.copy_line(
                         ("delegate", ix),
                         "icons/user.svg",
-                        "Delegate",
-                        delegate.clone(),
-                        "Delegate",
+                        delegate.alias.unwrap_or_else(|| "Delegate".to_string()),
+                        delegate.did,
+                        "Delegate ID",
                         cx,
                     ));
                 }
@@ -1401,7 +1492,7 @@ impl Radar {
         &self,
         id: impl Into<gpui::ElementId>,
         icon_path: &'static str,
-        label: &'static str,
+        label: impl Into<SharedString>,
         value: String,
         what: &'static str,
         cx: &mut Context<Self>,
@@ -1426,7 +1517,8 @@ impl Radar {
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(theme::text_dim())
-                    .child(label),
+                    .truncate()
+                    .child(label.into()),
             )
             .child(
                 div()
@@ -1465,6 +1557,8 @@ impl Render for Radar {
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 window.focus(&this.input.focus_handle(cx), cx);
+                this.input
+                    .update(cx, |input, cx| input.select_everything(window, cx));
             }))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
             .on_action(cx.listener(|this, _: &ToggleSaved, _, cx| this.toggle_saved(cx)))
@@ -1528,6 +1622,7 @@ fn toolbar() -> Div {
 fn button(id: &'static str, icon_path: &'static str, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(|| id.to_string())
         .flex()
         .items_center()
         .gap(px(6.))
@@ -1544,6 +1639,7 @@ fn button(id: &'static str, icon_path: &'static str, label: &'static str) -> Sta
 fn icon_button(id: &'static str, icon_path: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .debug_selector(|| id.to_string())
         .size(px(28.))
         .flex()
         .items_center()
@@ -1779,5 +1875,253 @@ mod tests {
     fn one_line_collapses_whitespace_and_caps_length() {
         assert_eq!(one_line("a\n\n  b\tc", 10), "a b c");
         assert_eq!(one_line("abcdef", 3), "abc");
+    }
+}
+
+/// Drives the whole window with simulated clicks and keys, against canned
+/// answers in place of the network.
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static NEXT_INDEX_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    fn repo(name: &str) -> SearchResult {
+        SearchResult::Repo(api::RepoResult {
+            rid: format!("rad:z{name}"),
+            name: Some(name.to_string()),
+            description: Some(format!("About {name}")),
+            delegates: Some(vec!["did:key:z6Mk1".to_string()]),
+            head: None,
+            seeding: Some(1),
+            patches: None,
+            issues: None,
+            timestamp: None,
+        })
+    }
+
+    /// A backend whose search works while `search_up` is true.
+    fn backend(search_up: &Arc<AtomicBool>) -> Backend {
+        let search_up = search_up.clone();
+        Backend {
+            search: Arc::new(move |_| {
+                if search_up.load(Ordering::SeqCst) {
+                    Ok(vec![repo("alpha"), repo("beta"), repo("gamma")])
+                } else {
+                    anyhow::bail!("Could not reach the search service")
+                }
+            }),
+            fallback: Arc::new(|_| {
+                Ok(api::FallbackAnswer {
+                    results: vec![repo("seeded")],
+                    more: false,
+                })
+            }),
+            detail: Arc::new(|_| {
+                Ok(api::RepoDetail {
+                    head: Some("abc123".to_string()),
+                    seeding: 4,
+                    open_issues: 7,
+                    open_patches: 2,
+                    delegates: vec![api::Delegate {
+                        did: "did:key:z6Mk1".to_string(),
+                        alias: Some("cloudhead".to_string()),
+                    }],
+                    readme: None,
+                })
+            }),
+            index_path: std::env::temp_dir().join(format!(
+                "radar-test-{}-{}.json",
+                std::process::id(),
+                NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
+            )),
+        }
+    }
+
+    /// Lets the debounce, the background work and the redraw finish.
+    fn settle(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+    }
+
+    fn open<'a>(
+        query: &str,
+        backend: Backend,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Radar>, &'a mut VisualTestContext) {
+        cx.update(|cx| {
+            crate::text_input::bind_keys(cx);
+            crate::selectable_text::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| Radar::new(query, backend, window, cx));
+        settle(cx);
+        (view, cx)
+    }
+
+    fn click(name: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is not on screen"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        settle(cx);
+    }
+
+    fn command(key: &str) -> String {
+        format!(
+            "{}-{key}",
+            if cfg!(target_os = "macos") {
+                "cmd"
+            } else {
+                "ctrl"
+            }
+        )
+    }
+
+    #[gpui::test]
+    fn a_search_lists_results_and_the_keyboard_moves_and_saves(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(this.status, Status::Ready));
+            assert_eq!(this.results.len(), 3);
+            assert_eq!(this.selected, Some(0));
+            assert!(this.notice.is_none());
+        });
+
+        cx.simulate_keystrokes("down");
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
+        cx.simulate_keystrokes("up");
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(0)));
+
+        cx.simulate_keystrokes(&command("d"));
+        let saved = LocalIndex::load_from(&index_path).unwrap();
+        assert!(saved.contains(&repo("alpha")));
+        cx.simulate_keystrokes(&command("d"));
+        let saved = LocalIndex::load_from(&index_path).unwrap();
+        assert!(!saved.contains(&repo("alpha")));
+        std::fs::remove_file(index_path).ok();
+    }
+
+    #[gpui::test]
+    fn clicking_rows_tabs_and_copy_works(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        click("row-2", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(2)));
+
+        click("copy-rid", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("rad:zgamma".to_string())
+        );
+
+        click("next", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(2)));
+        click("previous", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
+
+        click("tab-issues", cx);
+        view.read_with(cx, |this, cx| {
+            assert!(this.filter == Some(Kind::Issue));
+            assert!(this.visible(cx).is_empty());
+        });
+        click("tab-all", cx);
+        view.read_with(cx, |this, cx| assert_eq!(this.visible(cx).len(), 3));
+    }
+
+    #[gpui::test]
+    fn the_selected_repository_gets_its_counts_and_delegate_names(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        view.read_with(cx, |this, _| match this.details.get("rad:zalpha") {
+            Some(DetailState::Ready(detail)) => {
+                assert_eq!(detail.open_issues, 7);
+                assert_eq!(detail.delegates[0].alias.as_deref(), Some("cloudhead"));
+            }
+            _ => panic!("the detail did not load"),
+        });
+        // The other rows are not fetched until they are opened.
+        view.read_with(cx, |this, _| assert_eq!(this.details.len(), 1));
+    }
+
+    #[gpui::test]
+    fn ctrl_k_selects_the_search_so_typing_replaces_it(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        click("row-1", cx);
+        cx.simulate_keystrokes(&command("k"));
+        cx.simulate_input("beta");
+        settle(cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.input_text(cx), "beta");
+            assert_eq!(this.active_query, "beta");
+        });
+    }
+
+    #[gpui::test]
+    fn an_outage_hides_what_cannot_work_and_the_notice_shrinks(cx: &mut TestAppContext) {
+        let search_up = Arc::new(AtomicBool::new(false));
+        let (view, cx) = open("alpha", backend(&search_up), cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.results.len(), 1);
+            assert!(this.notice.is_some());
+            assert!(this.notice_mode == NoticeMode::Full);
+            assert!(this.listable_kinds() == vec![Kind::Repo]);
+        });
+        assert!(cx.debug_bounds("tab-issues").is_none());
+        assert!(cx.debug_bounds("tab-patches").is_none());
+        assert!(cx.debug_bounds("nav-issues").is_none());
+        assert!(cx.debug_bounds("nav-patches").is_none());
+        assert!(cx.debug_bounds("nav-repos").is_some());
+
+        // The full notice shrinks by itself, and a click brings it back.
+        cx.executor()
+            .advance_clock(NOTICE_FULL_TIME + Duration::from_secs(1));
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(this.notice_mode == NoticeMode::Compact)
+        });
+        click("notice-compact", cx);
+        view.read_with(cx, |this, _| assert!(this.notice_mode == NoticeMode::Full));
+        click("notice-hide", cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.notice_mode == NoticeMode::Hidden)
+        });
+        click("notice-show", cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.notice_mode == NoticeMode::Compact)
+        });
+
+        // When search answers again, everything comes back.
+        search_up.store(true, Ordering::SeqCst);
+        click("notice-compact", cx);
+        click("retry-search", cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.notice.is_none());
+            assert_eq!(this.results.len(), 3);
+            assert_eq!(this.listable_kinds().len(), 3);
+        });
+        assert!(cx.debug_bounds("tab-issues").is_some());
+        assert!(cx.debug_bounds("nav-issues").is_some());
+    }
+
+    #[gpui::test]
+    fn latest_issues_moves_to_repositories_when_search_goes_down(cx: &mut TestAppContext) {
+        let search_up = Arc::new(AtomicBool::new(true));
+        let (view, cx) = open("", backend(&search_up), cx);
+        search_up.store(false, Ordering::SeqCst);
+        // The first failure is what tells Radar that search is down.
+        click("nav-repos", cx);
+        view.read_with(cx, |this, _| assert!(this.search_down_at.is_some()));
+        view.update(cx, |this, cx| this.set_view(View::Latest(Kind::Issue), cx));
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.view == View::Latest(Kind::Repo));
+            assert!(matches!(this.status, Status::Ready));
+            assert_eq!(this.results.len(), 1);
+            assert!(this.toast.is_some());
+        });
     }
 }

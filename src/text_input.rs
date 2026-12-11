@@ -141,6 +141,12 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Selects the whole text, so the next key press replaces it.
+    pub fn select_everything(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, window, cx);
+        self.select_to(self.content.len(), window, cx);
+    }
+
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Submitted);
     }
@@ -212,8 +218,15 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.is_selecting = true;
         window.request_virtual_keyboard();
+
+        // A double-click selects the whole text, ready to be typed over.
+        if event.click_count >= 2 {
+            self.is_selecting = false;
+            self.select_everything(window, cx);
+            return;
+        }
+        self.is_selecting = true;
 
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
@@ -726,6 +739,7 @@ impl Render for TextInput {
         div()
             .flex()
             .key_context("TextInput")
+            .debug_selector(|| "text-input".into())
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
@@ -761,5 +775,84 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+    fn open<'a>(
+        text: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<TextInput>, &'a mut VisualTestContext) {
+        cx.update(bind_keys);
+        let (input, cx) = cx.add_window_view(|window, cx| {
+            let input = TextInput::new("Search", cx);
+            window.focus(&input.focus_handle, cx);
+            input
+        });
+        input.update(cx, |input, cx| input.set_content(text, cx));
+        cx.run_until_parked();
+        (input, cx)
+    }
+
+    fn click(cx: &mut VisualTestContext, click_count: usize) {
+        let position = cx.debug_bounds("text-input").unwrap().center();
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::default(),
+            click_count,
+        });
+    }
+
+    #[gpui::test]
+    fn double_click_selects_everything_and_typing_replaces_it(cx: &mut TestAppContext) {
+        let (input, cx) = open("heartwood", cx);
+        click(cx, 2);
+        input.read_with(cx, |input, _| assert_eq!(input.selected_range, 0..9));
+        cx.simulate_input("nix");
+        input.read_with(cx, |input, _| assert_eq!(input.content(), "nix"));
+    }
+
+    #[gpui::test]
+    fn single_click_places_the_cursor_without_selecting(cx: &mut TestAppContext) {
+        let (input, cx) = open("heartwood", cx);
+        click(cx, 1);
+        input.read_with(cx, |input, _| assert!(input.selected_range.is_empty()));
+        cx.simulate_input("x");
+        input.read_with(cx, |input, _| assert_eq!(input.content().len(), 10));
+    }
+
+    #[gpui::test]
+    fn keys_edit_select_and_copy(cx: &mut TestAppContext) {
+        let (input, cx) = open("abc", cx);
+        cx.simulate_keystrokes("backspace");
+        input.read_with(cx, |input, _| assert_eq!(input.content(), "ab"));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        });
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("ab".to_string())
+        );
+        cx.simulate_input("z");
+        input.read_with(cx, |input, _| assert_eq!(input.content(), "z"));
     }
 }
