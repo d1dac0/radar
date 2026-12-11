@@ -1,12 +1,13 @@
 // The Radar window: sidebar, result list and reading pane.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity,
-    Focusable, FontWeight, Hsla, KeyBinding, ScrollHandle, SharedString, Stateful, Subscription,
-    Svg, Window, actions, div, linear_color_stop, linear_gradient, prelude::*, pulsating_between,
-    px, svg,
+    Animation, AnimationExt as _, AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context,
+    Div, Entity, Focusable, FontWeight, Hsla, KeyBinding, ScrollHandle, SharedString, Stateful,
+    Subscription, Svg, WeakEntity, Window, actions, div, linear_color_stop, linear_gradient,
+    prelude::*, pulsating_between, px, svg,
 };
 
 use crate::api::{self, Kind, LocalIndex, SearchResult};
@@ -64,6 +65,10 @@ pub fn bind_keys(cx: &mut App) {
 const SUGGESTIONS: [&str; 5] = ["heartwood", "radicle", "rust", "nix", "zig"];
 const DEBOUNCE: Duration = Duration::from_millis(320);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
+/// After a failed search, go straight to the fallback for this long.
+const SEARCH_RETRY_AFTER: Duration = Duration::from_secs(120);
+/// The list is not virtualised, so the fallback shows its best matches only.
+const FALLBACK_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
@@ -97,6 +102,15 @@ pub struct Radar {
     elapsed: Option<Duration>,
     toast: Option<SharedString>,
     toast_generation: u64,
+    /// The seed node's repository list, once the fallback has needed it.
+    catalogue: Option<Arc<api::Catalogue>>,
+    catalogue_loading: bool,
+    /// When the search service last failed.
+    search_down_at: Option<Instant>,
+    /// Shown above the results when they come from the fallback.
+    notice: Option<SharedString>,
+    /// Shown while loading, when the wait has a reason worth telling.
+    loading_note: Option<SharedString>,
     scroll: ScrollHandle,
     /// Set when the app starts with a query: the first answer opens its top hit.
     select_first_on_load: bool,
@@ -125,6 +139,11 @@ impl Radar {
             elapsed: None,
             toast: None,
             toast_generation: 0,
+            catalogue: None,
+            catalogue_loading: false,
+            search_down_at: None,
+            notice: None,
+            loading_note: None,
             scroll: ScrollHandle::new(),
             select_first_on_load: !initial_query.trim().is_empty(),
             _input_events: input_events,
@@ -159,6 +178,8 @@ impl Radar {
         self.status = Status::Idle;
         self.selected = None;
         self.elapsed = None;
+        self.notice = None;
+        self.loading_note = None;
         self.active_query.clear();
         cx.notify();
     }
@@ -183,17 +204,16 @@ impl Radar {
                 }
             }
             let started = Instant::now();
-            let outcome = cx
-                .background_executor()
-                .spawn(async move { api::query(&query) })
-                .await;
+            let outcome = Self::answer(&this, query, cx).await;
             this.update(cx, |this, cx| {
                 if this.generation != generation {
                     return;
                 }
+                this.loading_note = None;
                 match outcome {
-                    Ok(results) => {
+                    Ok((results, notice)) => {
                         this.results = results;
+                        this.notice = notice;
                         this.status = Status::Ready;
                         if std::mem::take(&mut this.select_first_on_load)
                             && !this.results.is_empty()
@@ -202,9 +222,10 @@ impl Radar {
                         }
                         this.elapsed = Some(started.elapsed());
                     }
-                    Err(error) => {
+                    Err(message) => {
                         this.results.clear();
-                        this.status = Status::Failed(format!("{error:#}"));
+                        this.notice = None;
+                        this.status = Status::Failed(message);
                     }
                 }
                 cx.notify();
@@ -212,6 +233,106 @@ impl Radar {
             .ok();
         })
         .detach();
+    }
+
+    /// Asks the search service, and the seed node if that fails. Returns the
+    /// results with a notice when they came from the fallback.
+    async fn answer(
+        this: &WeakEntity<Self>,
+        query: String,
+        cx: &mut AsyncApp,
+    ) -> Result<(Vec<SearchResult>, Option<SharedString>), String> {
+        let skip_search = this
+            .read_with(cx, |this, _| {
+                this.search_down_at
+                    .is_some_and(|at| at.elapsed() < SEARCH_RETRY_AFTER)
+            })
+            .unwrap_or(false);
+        let mut search_error = "search.radicle.xyz is unreachable".to_string();
+        if !skip_search {
+            let search_query = query.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { api::query(&search_query) })
+                .await;
+            match outcome {
+                Ok(results) => {
+                    this.update(cx, |this, _| this.search_down_at = None).ok();
+                    return Ok((results, None));
+                }
+                Err(error) => {
+                    search_error = format!("{error:#}");
+                    this.update(cx, |this, _| this.search_down_at = Some(Instant::now()))
+                        .ok();
+                }
+            }
+        }
+
+        let seed = api::seed_host();
+        if !api::fallback_can_answer(&query) {
+            return Err(format!(
+                "{search_error}. The fallback, {seed}, lists repositories only, not issues or patches."
+            ));
+        }
+
+        // Only one download at a time: a search that arrives while the list is
+        // loading waits for it.
+        let catalogue = loop {
+            let (ready, loading) = this
+                .read_with(cx, |this, _| {
+                    (this.catalogue.clone(), this.catalogue_loading)
+                })
+                .map_err(|_| "The window closed".to_string())?;
+            if let Some(catalogue) = ready {
+                break catalogue;
+            }
+            if loading {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                continue;
+            }
+            this.update(cx, |this, cx| {
+                this.catalogue_loading = true;
+                this.loading_note = Some(
+                    format!(
+                        "Search is down. Loading the repository list from {seed}. The first time takes up to a minute."
+                    )
+                    .into(),
+                );
+                cx.notify();
+            })
+            .ok();
+            let downloaded = cx
+                .background_executor()
+                .spawn(async move { api::seed_catalogue() })
+                .await;
+            let stored = downloaded.map(Arc::new);
+            this.update(cx, |this, _| {
+                this.catalogue_loading = false;
+                if let Ok(catalogue) = &stored {
+                    this.catalogue = Some(catalogue.clone());
+                }
+            })
+            .ok();
+            match stored {
+                Ok(catalogue) => break catalogue,
+                Err(error) => {
+                    return Err(format!(
+                        "{search_error}. The fallback did not answer either: {error:#}"
+                    ));
+                }
+            }
+        };
+        let (results, total) = api::search_catalogue(&catalogue.repos, &query, FALLBACK_LIMIT);
+        let mut notice = format!(
+            "search.radicle.xyz is unreachable. Showing repositories from {seed}: {} of {total} matches, name matches first. Issues and patches are not available.",
+            results.len()
+        );
+        if !catalogue.complete {
+            notice.push_str(" The list is partial: the seed node did not send every page.");
+        }
+        Ok((results, Some(notice.into())))
     }
 
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
@@ -237,6 +358,8 @@ impl Radar {
                 self.results = self.saved.sorted();
                 self.status = Status::Ready;
                 self.elapsed = None;
+                self.notice = None;
+                self.loading_note = None;
                 self.active_query.clear();
             }
         }
@@ -530,6 +653,7 @@ impl Radar {
                 format!("{} · {} ms", visible.len(), elapsed.as_millis())
             }
             (Status::Ready, None) => visible.len().to_string(),
+            (Status::Loading, _) if self.loading_note.is_some() => "Loading…".to_string(),
             (Status::Loading, _) => "Searching…".to_string(),
             _ => String::new(),
         };
@@ -598,7 +722,58 @@ impl Radar {
                     .child(div().truncate().child(heading.to_uppercase()))
                     .child(div().flex_shrink_0().child(summary)),
             )
+            .when_some(self.banner(cx), |el, banner| el.child(banner))
             .child(body)
+    }
+
+    /// The fallback notice, or the reason a load is taking long.
+    fn banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (text, from_fallback) = match &self.status {
+            Status::Loading => (self.loading_note.clone()?, false),
+            Status::Ready => (self.notice.clone()?, true),
+            _ => return None,
+        };
+        let color = theme::kind_color(Kind::Issue);
+        Some(
+            div()
+                .mx_3()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .flex()
+                .gap_2()
+                .rounded_lg()
+                .bg(color.opacity(0.1))
+                .border_1()
+                .border_color(color.opacity(0.3))
+                .text_xs()
+                .line_height(px(17.))
+                .text_color(theme::text_dim())
+                .child(div().pt(px(1.)).child(icon("icons/alert.svg", 14., color)))
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(text)
+                        .when(from_fallback, |el| {
+                            el.child(
+                                div()
+                                    .id("retry-search")
+                                    .text_color(theme::accent())
+                                    .cursor_pointer()
+                                    .hover(|style| style.text_color(theme::text()))
+                                    .child("Try the search service again")
+                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.search_down_at = None;
+                                        this.retry(cx);
+                                    })),
+                            )
+                        }),
+                ),
+        )
     }
 
     fn tab(
