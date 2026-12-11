@@ -36,6 +36,22 @@ Get the latest build from the [releases page](https://github.com/d1dac0/radar/re
 | macOS (Apple silicon) | `radar-macos-arm64.zip` | Unzip and open `Radar.app`. It is not signed, so the first time right-click it and choose **Open**. |
 | Linux | `radar-linux-x64.tar.gz` | Unpack and run `./radar`. `radar.desktop` and `radar.png` are there for a menu entry. |
 
+The builds are not signed, so Windows and macOS warn the first time you open them:
+
+- **Windows:** SmartScreen says it protected your PC. Click **More info**, then **Run anyway**.
+- **macOS:** right-click `Radar.app` and choose **Open**, then **Open** again. Or, after the first warning, allow it in System Settings, Privacy & Security.
+
+To check that a download is the file the release built, compare its SHA-256 with the line for it in `SHA256SUMS` on the same release page:
+
+```powershell
+Get-FileHash radar-windows-x64.zip -Algorithm SHA256
+```
+
+```sh
+shasum -a 256 -c SHA256SUMS --ignore-missing   # macOS
+sha256sum -c SHA256SUMS --ignore-missing       # Linux
+```
+
 ## Build and run
 
 You need a recent stable [Rust toolchain](https://rustup.rs). GPUI tracks the latest stable release, so run `rustup update stable` first if the build complains.
@@ -138,14 +154,16 @@ On Windows, `dev\screenshot.ps1` starts the app against that server and saves a 
 
 Every push and pull request is formatted, linted and tested on Windows, macOS and Linux by `.github/workflows/ci.yml`.
 
-To release, push a version tag:
+To release, set the version in `Cargo.toml`, merge that, and push the matching tag:
 
 ```sh
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-`.github/workflows/release.yml` then builds the three packages and attaches them to a GitHub release with generated notes.
+`.github/workflows/release.yml` then checks that the tag is `v` plus the version in `Cargo.toml`, runs the tests, builds the three packages and attaches them, with a `SHA256SUMS` file, to a GitHub release with generated notes. If a run fails partway, re-run it: it updates the release that is there instead of failing. A Windows release build fails if the app icon can't be embedded.
+
+The actions in the workflows are pinned to commit hashes, with their version in a comment, and `cargo-bundle` to a fixed version. Dependabot proposes updates to the actions.
 
 ## How the work is planned
 
