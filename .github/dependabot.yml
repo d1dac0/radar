@@ -1,0 +1,23 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      rust:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # GPUI sets the Rust toolchain; it is upgraded by hand. See docs/dependencies.md.
+      - dependency-name: gpui
+      - dependency-name: gpui_platform
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

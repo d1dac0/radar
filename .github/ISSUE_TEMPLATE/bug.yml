@@ -1,0 +1,44 @@
+name: Bug
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      value: "1. "
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: For example Windows 11, macOS 15 or Ubuntu 24.04.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Radar version
+      description: The release you downloaded, or the commit you built.
+  - type: dropdown
+    id: source
+    attributes:
+      label: Where results came from
+      description: Radar shows a notice when it falls back to a seed node.
+      options:
+        - The search service
+        - The seed-node fallback
+        - Not sure

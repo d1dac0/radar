@@ -156,3 +156,7 @@ The backlog lives in [GitHub issues](https://github.com/d1dac0/radar/issues). Ep
 Radar is MIT licensed. See [LICENSE](LICENSE).
 
 It includes code from rad-meta (MIT, Quaylyn Rimer) and from GPUI's examples (Apache-2.0, Zed Industries). See [NOTICE](NOTICE) for details. Radar is not affiliated with Radicle, Zed Industries or the rad-meta author.
+
+## Contributing
+
+Changes reach `main` only through a pull request whose checks pass on Windows, macOS and Linux. The working rules are in [AGENTS.md](AGENTS.md), and how dependencies are kept current is in [docs/dependencies.md](docs/dependencies.md).
