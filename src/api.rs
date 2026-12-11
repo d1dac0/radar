@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const DEFAULT_BASE_URL: &str = "https://search.radicle.xyz";
@@ -221,6 +221,7 @@ impl LocalIndex {
             .join(INDEX_FILE)
     }
 
+    #[cfg(test)]
     pub fn load_from(path: &std::path::Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -231,10 +232,73 @@ impl LocalIndex {
             .with_context(|| format!("Failed to parse index file: {}", path.display()))
     }
 
-    pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
+    /// Loads the index for the window. A file that can't be parsed is never
+    /// lost: it is copied next to itself as `.bad` and the index starts
+    /// empty. The second value is a message for the user when something
+    /// went wrong.
+    pub fn open(path: &Path) -> (Self, Option<String>) {
+        match Self::read_or_recover(path) {
+            Ok(loaded) => loaded,
+            Err(error) => (Self::default(), Some(format!("{error:#}"))),
+        }
+    }
+
+    /// Reads the file as it is now. A damaged file is backed up and read as
+    /// empty, with a message. Fails only when the file can't be read at all.
+    fn read_or_recover(path: &Path) -> Result<(Self, Option<String>)> {
+        let contents = match fs::read(path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), None));
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "Could not read your saved index {}",
+                    path.display()
+                )));
+            }
+        };
+        match serde_json::from_slice(&contents) {
+            Ok(index) => Ok((index, None)),
+            Err(_) => {
+                let backup = back_up_damaged(path, &contents)?;
+                Ok((
+                    Self::default(),
+                    Some(format!(
+                        "Your saved index could not be read. A copy is kept at {}",
+                        backup.display()
+                    )),
+                ))
+            }
+        }
+    }
+
+    /// Saves or unsaves one result in the file: reads the file again first,
+    /// so entries another program added since are kept, applies only this
+    /// change and writes atomically. Returns the index as written, whether
+    /// the result is saved now, and a message when the file was damaged.
+    pub fn toggle_in_file(
+        path: &Path,
+        result: &SearchResult,
+    ) -> Result<(Self, bool, Option<String>)> {
+        let (mut index, warning) = Self::read_or_recover(path)?;
+        let saved = index.toggle(result);
+        index.save_to(path)?;
+        Ok((index, saved, warning))
+    }
+
+    /// Writes to a temporary file beside the index, then renames it over the
+    /// index, so a crash never leaves a half-written file.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
         let contents = serde_json::to_string_pretty(self)?;
-        fs::write(path, contents)
-            .with_context(|| format!("Failed to write index file: {}", path.display()))
+        let temp = sibling(path, ".tmp");
+        let written = fs::write(&temp, contents)
+            .and_then(|()| fs::rename(&temp, path))
+            .with_context(|| format!("Failed to write index file: {}", path.display()));
+        if written.is_err() && temp.is_file() {
+            fs::remove_file(&temp).ok();
+        }
+        written
     }
 
     pub fn contains(&self, result: &SearchResult) -> bool {
@@ -269,6 +333,46 @@ impl LocalIndex {
         });
         entries
     }
+}
+
+/// `path` with `suffix` added to its file name.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Copies a damaged index to `<name>.bad` (or `.bad.1`, `.bad.2`, ... when
+/// that is taken by a different file). An identical copy is reused.
+fn back_up_damaged(path: &Path, contents: &[u8]) -> Result<PathBuf> {
+    for n in 0..1000 {
+        let backup = sibling(
+            path,
+            &if n == 0 {
+                ".bad".to_string()
+            } else {
+                format!(".bad.{n}")
+            },
+        );
+        match fs::read(&backup) {
+            Ok(existing) if existing == contents => return Ok(backup),
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::write(&backup, contents).with_context(|| {
+                    format!(
+                        "Could not keep a copy of the damaged index at {}",
+                        backup.display()
+                    )
+                })?;
+                return Ok(backup);
+            }
+            Err(_) => continue,
+        }
+    }
+    anyhow::bail!(
+        "Could not keep a copy of the damaged index {}",
+        path.display()
+    )
 }
 
 // --- HTTP ---
@@ -807,6 +911,76 @@ mod tests {
     fn live_query_returns_results() {
         let results = query("heartwood").expect("the search API should answer");
         assert!(!results.is_empty());
+    }
+
+    /// A fresh folder under the system temp folder, never the real index.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("radar-api-{name}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_damaged_index_is_backed_up_before_anything_is_written() {
+        let dir = temp_dir("damaged");
+        let path = dir.join(INDEX_FILE);
+        fs::write(&path, "{ not json").unwrap();
+        let (index, warning) = LocalIndex::open(&path);
+        assert!(index.entries.is_empty());
+        assert!(warning.unwrap().contains(".bad"));
+        let backup = sibling(&path, ".bad");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{ not json");
+
+        let (written, saved, warning) = LocalIndex::toggle_in_file(&path, &sample()[0]).unwrap();
+        assert!(saved && warning.is_some());
+        assert_eq!(written.entries.len(), 1);
+        // The same damage is not copied twice, and the copy is untouched.
+        assert!(!sibling(&path, ".bad.1").exists());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{ not json");
+        assert_eq!(LocalIndex::load_from(&path).unwrap().entries.len(), 1);
+
+        // A different damaged file gets its own copy.
+        fs::write(&path, "[1,").unwrap();
+        LocalIndex::open(&path);
+        assert_eq!(fs::read_to_string(sibling(&path, ".bad.1")).unwrap(), "[1,");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_save_keeps_entries_another_program_wrote() {
+        let dir = temp_dir("merge");
+        let path = dir.join(INDEX_FILE);
+        let results = sample();
+        let (mut mine, _) = LocalIndex::open(&path);
+        // rad-meta saves the issue while Radar is open.
+        let mut theirs = LocalIndex::default();
+        theirs.toggle(&results[1]);
+        theirs.save_to(&path).unwrap();
+        mine.toggle(&results[2]);
+        let (written, saved, _) = LocalIndex::toggle_in_file(&path, &results[0]).unwrap();
+        assert!(saved);
+        let on_disk = LocalIndex::load_from(&path).unwrap();
+        assert!(on_disk.contains(&results[0]) && on_disk.contains(&results[1]));
+        // Only the one toggle is applied, not the stale in-memory copy.
+        assert!(!on_disk.contains(&results[2]));
+        assert_eq!(written.entries.len(), 2);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_index_is_written_through_a_temporary_file() {
+        let dir = temp_dir("atomic");
+        let path = dir.join(INDEX_FILE);
+        let (_, saved, _) = LocalIndex::toggle_in_file(&path, &sample()[0]).unwrap();
+        assert!(saved);
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(!sibling(&path, ".tmp").exists());
+        // When the temporary file can't be written, the index is left whole.
+        fs::create_dir(sibling(&path, ".tmp")).unwrap();
+        assert!(LocalIndex::toggle_in_file(&path, &sample()[1]).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

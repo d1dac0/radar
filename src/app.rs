@@ -71,6 +71,8 @@ pub fn bind_keys(cx: &mut App) {
 const SUGGESTIONS: [&str; 5] = ["heartwood", "radicle", "rust", "nix", "zig"];
 const DEBOUNCE: Duration = Duration::from_millis(320);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
+/// A problem with the saved index stays on screen long enough to read.
+const INDEX_WARNING_TIME: Duration = Duration::from_secs(8);
 /// After a failed search, go straight to the fallback for this long.
 /// Whether Radar draws the title bar itself, in place of the system's.
 pub const CUSTOM_TITLEBAR: bool = cfg!(any(target_os = "windows", target_os = "macos"));
@@ -207,14 +209,15 @@ impl Radar {
             // The change event starts the search.
             input.update(cx, |input, cx| input.set_content(initial_query.trim(), cx));
         }
-        Self {
+        let (saved, index_warning) = LocalIndex::open(&backend.index_path);
+        let mut this = Self {
             input,
             view: View::Search,
             filter: None,
             results: Vec::new(),
             status: Status::Idle,
             selected: None,
-            saved: LocalIndex::load_from(&backend.index_path).unwrap_or_default(),
+            saved,
             backend,
             generation: 0,
             active_query: String::new(),
@@ -238,7 +241,11 @@ impl Radar {
             details: std::collections::HashMap::new(),
             _input_events: input_events,
             _appearance: appearance,
+        };
+        if let Some(warning) = index_warning {
+            this.show_toast_for(warning, INDEX_WARNING_TIME, cx);
         }
+        this
     }
 
     // --- State changes ---
@@ -654,15 +661,18 @@ impl Radar {
         let Some(result) = self.selected_result().cloned() else {
             return;
         };
-        let now_saved = self.saved.toggle(&result);
-        match self.saved.save_to(&self.backend.index_path) {
-            Ok(()) if now_saved => self.show_toast("Saved to your local index", cx),
-            Ok(()) => self.show_toast("Removed from your local index", cx),
-            Err(error) => {
-                // Put the in-memory state back so it matches the file.
-                self.saved.toggle(&result);
-                self.show_toast(format!("Could not save: {error:#}"), cx);
+        // The file is read again and only this change is applied, so what
+        // rad-meta saved meanwhile is kept.
+        match LocalIndex::toggle_in_file(&self.backend.index_path, &result) {
+            Ok((index, now_saved, warning)) => {
+                self.saved = index;
+                match warning {
+                    Some(warning) => self.show_toast_for(warning, INDEX_WARNING_TIME, cx),
+                    None if now_saved => self.show_toast("Saved to your local index", cx),
+                    None => self.show_toast("Removed from your local index", cx),
+                }
             }
+            Err(error) => self.show_toast(format!("Could not save: {error:#}"), cx),
         }
     }
 
@@ -678,12 +688,21 @@ impl Radar {
     }
 
     fn show_toast(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.show_toast_for(message, TOAST_TIME, cx);
+    }
+
+    fn show_toast_for(
+        &mut self,
+        message: impl Into<SharedString>,
+        time: Duration,
+        cx: &mut Context<Self>,
+    ) {
         self.toast_generation += 1;
         let generation = self.toast_generation;
         self.toast = Some(message.into());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TOAST_TIME).await;
+            cx.background_executor().timer(time).await;
             this.update(cx, |this, cx| {
                 if this.toast_generation == generation {
                     this.toast = None;
@@ -2352,6 +2371,56 @@ mod ui_tests {
         cx.simulate_keystrokes(&command("d"));
         let saved = LocalIndex::load_from(&index_path).unwrap();
         assert!(!saved.contains(&repo("alpha")));
+        std::fs::remove_file(index_path).ok();
+    }
+
+    #[gpui::test]
+    fn a_damaged_index_is_kept_and_the_user_is_told(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        let backup = index_path.with_file_name(format!(
+            "{}.bad",
+            index_path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&index_path, "{\"entries\": {\"rad:z").unwrap();
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.toast.as_ref().unwrap().contains(".bad"));
+        });
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "{\"entries\": {\"rad:z"
+        );
+
+        cx.simulate_keystrokes(&command("d"));
+        assert!(
+            LocalIndex::load_from(&index_path)
+                .unwrap()
+                .contains(&repo("alpha"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "{\"entries\": {\"rad:z"
+        );
+        std::fs::remove_file(index_path).ok();
+        std::fs::remove_file(backup).ok();
+    }
+
+    #[gpui::test]
+    fn a_save_keeps_what_another_program_saved_meanwhile(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        let (view, cx) = open("alpha", backend, cx);
+        // rad-meta saves a repository while Radar is open.
+        let mut outside = LocalIndex::default();
+        outside.toggle(&repo("outside"));
+        outside.save_to(&index_path).unwrap();
+
+        cx.simulate_keystrokes(&command("d"));
+        let on_disk = LocalIndex::load_from(&index_path).unwrap();
+        assert!(on_disk.contains(&repo("alpha")));
+        assert!(on_disk.contains(&repo("outside")));
+        view.read_with(cx, |this, _| assert!(this.saved.contains(&repo("outside"))));
         std::fs::remove_file(index_path).ok();
     }
 
