@@ -11,6 +11,7 @@ use gpui::{
 };
 
 use crate::api::{self, Kind, LocalIndex, SearchResult};
+use crate::i18n::{self, t, tn};
 use crate::log;
 use crate::markdown;
 use crate::selectable_text::SelectableText;
@@ -67,12 +68,12 @@ fn command_label(key: &str) -> String {
 }
 
 /// The keys the empty reading pane lists.
-fn pane_shortcuts() -> [(String, &'static str); 4] {
+fn pane_shortcuts() -> [(String, String); 4] {
     [
-        ("↑ ↓".to_string(), "move"),
-        (command_label("o"), "open"),
-        (command_label("d"), "save"),
-        ("Esc".to_string(), "close"),
+        ("↑ ↓".to_string(), t!("hint.move")),
+        (command_label("o"), t!("hint.open")),
+        (command_label("d"), t!("hint.save")),
+        ("Esc".to_string(), t!("hint.close")),
     ]
 }
 
@@ -118,6 +119,8 @@ pub struct Backend {
     pub updates_path: Option<std::path::PathBuf>,
     /// A marker that the welcome has been shown. `None` never shows it.
     pub welcome_path: Option<std::path::PathBuf>,
+    /// Where the picked language is kept. `None` keeps it for this run only.
+    pub language_path: Option<std::path::PathBuf>,
     /// Repository ids the local Radicle node already has.
     pub local_repos: Arc<LocalReposFn>,
     /// Clones a repository into a folder with `rad`; `None` without `rad`.
@@ -135,6 +138,7 @@ impl Backend {
             latest_release: Arc::new(updates::latest_release),
             updates_path: updates::state_path(),
             welcome_path: dirs::config_dir().map(|dir| dir.join("radar").join("welcomed")),
+            language_path: i18n::setting_path(),
             local_repos: Arc::new(crate::local_node::local_repos),
             clone: crate::local_node::find_rad().map(|rad| {
                 Arc::new(move |rid: &str, dir: &std::path::Path| {
@@ -245,6 +249,8 @@ pub struct Radar {
     /// The first start on this computer: the reading pane says what Radar
     /// is, and an outage notice starts small.
     first_run: bool,
+    /// The language list under the sidebar's language button is open.
+    language_menu: bool,
     /// The window's own focus, so the shortcuts keep working when the
     /// focused control goes away (a Retry button replaced by "Loading").
     focus: gpui::FocusHandle,
@@ -268,7 +274,7 @@ impl Radar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| TextInput::new("Search Radicle", cx));
+        let input = cx.new(|cx| TextInput::new(t!("search.placeholder"), cx));
         let input_events = cx.subscribe(&input, Self::on_input_event);
         // Light or dark, following the system, now and when it changes.
         theme::follow(window.appearance());
@@ -325,6 +331,7 @@ impl Radar {
             detail_wait: 0,
             update: None,
             first_run: false,
+            language_menu: false,
             focus: cx.focus_handle(),
             search_cancel: api::Cancel::default(),
             detail_cancels: std::collections::HashMap::new(),
@@ -372,7 +379,7 @@ impl Radar {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Clone here".into()),
+            prompt: Some(t!("clone.picker_prompt").into()),
         });
         cx.spawn(async move |this, cx| {
             let dir = match picked.await {
@@ -434,15 +441,15 @@ impl Radar {
         let state = self.clones.get(rid);
         let status = match state {
             Some(CloneState::Running) => {
-                Some(("Cloning…".to_string(), theme::text_dim(), Role::Status))
+                Some((t!("clone.running"), theme::text_dim(), Role::Status))
             }
             Some(CloneState::Done(path)) => Some((
-                format!("Cloned into {}", path.display()),
+                t!("clone.done", path = path.display()),
                 theme::text_dim(),
                 Role::Status,
             )),
             Some(CloneState::Failed(why)) => {
-                Some((format!("Clone failed: {why}"), theme::danger(), Role::Alert))
+                Some((t!("clone.failed", why = why), theme::danger(), Role::Alert))
             }
             None => None,
         };
@@ -455,7 +462,7 @@ impl Radar {
                 .gap_3()
                 .when(!running, |el| {
                     el.child(
-                        button("clone-rad", "icons/download.svg", "Clone with rad…").on_click(
+                        button("clone-rad", "icons/download.svg", t!("clone.button")).on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.pick_and_clone(rid.clone(), cx)
                             }),
@@ -484,6 +491,102 @@ impl Radar {
 
     /// True the first time Radar starts here; leaves a marker so it is only
     /// true once.
+    /// Shows Radar in `lang` from now on, and remembers it.
+    fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
+        i18n::set(lang);
+        self.language_menu = false;
+        if let Some(path) = &self.backend.language_path
+            && let Err(error) = i18n::save_setting(path, lang)
+        {
+            log::error(format!(
+                "Could not save the language to {}: {error}",
+                path.display()
+            ));
+        }
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(t!("search.placeholder"), cx)
+        });
+        cx.notify();
+    }
+
+    /// The button in the sidebar's foot that opens the language list.
+    fn render_language_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let current = i18n::current();
+        div()
+            .id("language")
+            .debug_selector(|| "language".to_string())
+            .control(Role::Button, t!("language.name", language = current.name()))
+            .aria_expanded(self.language_menu)
+            .flex()
+            .items_center()
+            .gap_1()
+            .px(px(6.))
+            .h(px(24.))
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(theme::text_dim())
+            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+            .child(icon("icons/globe.svg", 13., theme::text_dim()))
+            .child(current.name())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.language_menu = !this.language_menu;
+                cx.notify();
+            }))
+    }
+
+    /// The five languages, above the sidebar's foot while the list is open.
+    fn render_language_menu(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.language_menu {
+            return None;
+        }
+        let current = i18n::current();
+        Some(
+            div()
+                .id("language-menu")
+                .role(Role::Menu)
+                .aria_label(t!("language.menu"))
+                .mx_3()
+                .mb_2()
+                .p_1()
+                .flex()
+                .flex_col()
+                .rounded_lg()
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border())
+                .children(i18n::Lang::ALL.into_iter().map(|lang| {
+                    let chosen = lang == current;
+                    div()
+                        .id(("language-item", lang as usize))
+                        .debug_selector(move || format!("language-{}", lang.code()))
+                        .control(Role::MenuItemRadio, lang.name())
+                        .aria_toggled(if chosen {
+                            gpui::Toggled::True
+                        } else {
+                            gpui::Toggled::False
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .h(px(28.))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .when(chosen, |el| el.bg(theme::selected()))
+                        .when(!chosen, |el| el.hover(|style| style.bg(theme::hover())))
+                        .child(div().w(px(14.)).when(chosen, |el| {
+                            el.child(icon("icons/check.svg", 13., theme::accent()))
+                        }))
+                        .child(lang.name())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_language(lang, cx)
+                        }))
+                })),
+        )
+    }
+
     fn first_start(marker: Option<&std::path::Path>) -> bool {
         let Some(marker) = marker else {
             return false;
@@ -558,7 +661,7 @@ impl Radar {
             }
         }
         self.update = None;
-        self.show_toast("Radar won't check for new versions", cx);
+        self.show_toast(t!("update.turned_off"), cx);
         cx.notify();
     }
 
@@ -674,10 +777,7 @@ impl Radar {
                             && matches!(this.view, View::Latest(Kind::Issue | Kind::Patch))
                         {
                             this.set_view(View::Latest(Kind::Repo), cx);
-                            this.show_toast(
-                                "Search is down. Showing repositories, which still work.",
-                                cx,
-                            );
+                            this.show_toast(t!("fallback.toast"), cx);
                             return;
                         }
                         if this.results.is_empty() {
@@ -933,7 +1033,7 @@ impl Radar {
                 )
             })
             .ok()?;
-        let mut search_error = "search.radicle.xyz is unreachable".to_string();
+        let mut search_error = t!("fallback.unreachable");
         if !skip_search {
             let search_query = query.clone();
             let outcome = cx
@@ -970,8 +1070,10 @@ impl Radar {
 
         let seed = api::seed_host();
         if !api::fallback_can_answer(&query) {
-            return Some(Err(format!(
-                "{search_error}. The fallback, {seed}, lists repositories only, not issues or patches."
+            return Some(Err(t!(
+                "fallback.repos_only",
+                error = search_error,
+                seed = seed
             )));
         }
 
@@ -988,24 +1090,25 @@ impl Radar {
             Err(_) if !current(this, cx) => return None,
             Err(error) => {
                 log::error(format!("The fallback did not answer: {error:#}"));
-                return Some(Err(format!(
-                    "{search_error}. The fallback did not answer either: {error:#}"
+                return Some(Err(t!(
+                    "fallback.no_answer",
+                    error = search_error,
+                    detail = format!("{error:#}")
                 )));
             }
         };
 
         this.update(cx, |this, _| this.fallback_node = Some(answer.node.clone()))
             .ok();
-        let mut notice = format!(
-            "search.radicle.xyz is unreachable. Showing repositories from {}. Issues and patches are not available.",
-            answer.node
-        );
-        if answer.more {
-            notice.push_str(&format!(
-                " Only the first {} matches are shown.",
-                answer.results.len()
-            ));
-        }
+        let notice = if answer.more {
+            t!(
+                "fallback.notice_capped",
+                node = answer.node,
+                n = answer.results.len()
+            )
+        } else {
+            t!("fallback.notice", node = answer.node)
+        };
         let results = answer.results;
         Some(Ok((results, Some(notice.into()))))
     }
@@ -1133,11 +1236,11 @@ impl Radar {
                         log::error(&warning);
                         self.show_toast_for(warning, INDEX_WARNING_TIME, cx)
                     }
-                    None if now_saved => self.show_toast("Saved to your local index", cx),
-                    None => self.show_toast("Removed from your local index", cx),
+                    None if now_saved => self.show_toast(t!("save.saved"), cx),
+                    None => self.show_toast(t!("save.removed"), cx),
                 }
             }
-            Err(error) => self.show_toast(format!("Could not save: {error:#}"), cx),
+            Err(error) => self.show_toast(t!("save.failed", error = format!("{error:#}")), cx),
         }
     }
 
@@ -1149,7 +1252,7 @@ impl Radar {
 
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.show_toast(format!("{what} copied"), cx);
+        self.show_toast(t!("copy.done", what = what), cx);
     }
 
     fn show_toast(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -1240,16 +1343,16 @@ impl Radar {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(section_label("Discover"))
+                    .child(section_label(t!("nav.discover")))
                     .child(self.nav_item(
                         "nav-search",
                         "icons/search.svg",
-                        "Search",
+                        t!("nav.search"),
                         search_count,
                         View::Search,
                         cx,
                     ))
-                    .child(section_label("Latest"))
+                    .child(section_label(t!("nav.latest")))
                     .children(self.listable_kinds().into_iter().map(|kind| {
                         let id = match kind {
                             Kind::Repo => "nav-repos",
@@ -1265,17 +1368,18 @@ impl Radar {
                             cx,
                         )
                     }))
-                    .child(section_label("Library"))
+                    .child(section_label(t!("nav.library")))
                     .child(self.nav_item(
                         "nav-saved",
                         "icons/bookmark.svg",
-                        "Saved",
+                        t!("nav.saved"),
                         self.saved.entries.len(),
                         View::Saved,
                         cx,
                     )),
             )
             .children(self.render_update(cx))
+            .children(self.render_language_menu(cx))
             .child(
                 div()
                     .flex()
@@ -1288,6 +1392,7 @@ impl Radar {
                     .child(icon("icons/seed.svg", 16., theme::accent()))
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .flex_col()
                             .child(div().text_xs().child("search.radicle.xyz"))
@@ -1296,9 +1401,10 @@ impl Radar {
                                     .debug_selector(|| "version".to_string())
                                     .text_size(px(10.))
                                     .text_color(theme::text_faint())
-                                    .child(format!("Radar {}", updates::CURRENT)),
+                                    .child(t!("version", version = updates::CURRENT)),
                             ),
-                    ),
+                    )
+                    .child(self.render_language_button(cx)),
             )
     }
 
@@ -1332,14 +1438,17 @@ impl Radar {
                 .child(
                     link(
                         "update-available",
-                        format!("Radar {} is out", release.tag.trim_start_matches('v')),
+                        t!(
+                            "update.available",
+                            version = release.tag.trim_start_matches('v')
+                        ),
                     )
                     .text_color(theme::accent())
                     .hover(|style| style.text_color(theme::text()))
                     .on_click(move |_, _, cx| cx.open_url(&url)),
                 )
                 .child(
-                    link("update-off", "Don't check for new versions".to_string())
+                    link("update-off", t!("update.off"))
                         .text_size(px(10.))
                         .text_color(theme::text_faint())
                         .hover(|style| style.text_color(theme::text()))
@@ -1354,7 +1463,7 @@ impl Radar {
         &self,
         id: &'static str,
         icon_path: &'static str,
-        label: &'static str,
+        label: String,
         count: usize,
         view: View,
         cx: &mut Context<Self>,
@@ -1367,12 +1476,12 @@ impl Radar {
         };
         // The Latest views are named in full, so they differ from the tabs.
         let name = match view {
-            View::Latest(_) => format!("Latest {}", label.to_lowercase()),
+            View::Latest(kind) => latest_name(kind),
             _ => label.to_string(),
         };
         let name = match count {
             0 => name,
-            count => format!("{name}, {count}"),
+            count => t!("count_named", name = name, count = count),
         };
         div()
             .id(id)
@@ -1406,20 +1515,20 @@ impl Radar {
 
     fn render_list(&self, visible: &[usize], cx: &mut Context<Self>) -> Div {
         let heading = match self.view {
-            View::Search if self.active_query.is_empty() => "Search".to_string(),
+            View::Search if self.active_query.is_empty() => t!("nav.search"),
             View::Search if self.stale.is_some() => {
-                format!("Results for \"{}\"", self.results_query)
+                t!("list.results_for", query = self.results_query)
             }
-            View::Search => format!("Results for \"{}\"", self.active_query),
-            View::Latest(kind) => format!("Latest {}", kind.label().to_lowercase()),
-            View::Saved => "Saved".to_string(),
+            View::Search => t!("list.results_for", query = self.active_query),
+            View::Latest(kind) => latest_name(kind),
+            View::Saved => t!("nav.saved"),
         };
         let summary = match (&self.status, self.elapsed) {
             (Status::Ready, Some(elapsed)) => {
                 format!("{} · {} ms", visible.len(), elapsed.as_millis())
             }
             (Status::Ready, None) => visible.len().to_string(),
-            (Status::Loading, _) => "Searching…".to_string(),
+            (Status::Loading, _) => t!("list.searching"),
             _ => String::new(),
         };
 
@@ -1429,18 +1538,16 @@ impl Radar {
             Status::Failed(message) => self.render_error(message.clone(), cx).into_any_element(),
             Status::Ready if visible.is_empty() => {
                 let hint = match self.view {
-                    View::Saved if self.saved.entries.is_empty() => {
-                        "Nothing saved yet. Open a result and press Save."
-                    }
-                    View::Search => "No results. Try a different search.",
-                    _ => "Nothing matches that filter.",
+                    View::Saved if self.saved.entries.is_empty() => t!("empty.saved"),
+                    View::Search => t!("empty.search"),
+                    _ => t!("empty.filter"),
                 };
-                empty_state("icons/search.svg", "Nothing here", hint).into_any_element()
+                empty_state("icons/search.svg", t!("empty.title"), hint).into_any_element()
             }
             Status::Ready => div()
                 .id("results")
                 .debug_selector(|| "results".to_string())
-                .control(Role::List, "Results")
+                .control(Role::List, t!("list.name"))
                 // Enter on the list opens the first result; Up and Down move.
                 .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                     if matches!(event, ClickEvent::Keyboard(_)) && this.selected.is_none() {
@@ -1470,10 +1577,10 @@ impl Radar {
                 // Fallback results are repositories only, so the type tabs
                 // would have nothing to filter.
                 if self.notice.is_some() {
-                    toolbar().child(self.tab("tab-all", "Repos", None, cx))
+                    toolbar().child(self.tab("tab-all", t!("kind.repos"), None, cx))
                 } else {
                     toolbar()
-                        .child(self.tab("tab-all", "All", None, cx))
+                        .child(self.tab("tab-all", t!("tab.all"), None, cx))
                         .children(Kind::ALL.map(|kind| {
                             let id = match kind {
                                 Kind::Repo => "tab-repos",
@@ -1489,9 +1596,8 @@ impl Radar {
                     .id("list-status")
                     .role(Role::Status)
                     .aria_label(match (&self.status, visible.len()) {
-                        (Status::Ready, 1) => format!("{heading}: 1 result"),
-                        (Status::Ready, count) => format!("{heading}: {count} results"),
-                        (Status::Loading, _) => "Searching…".to_string(),
+                        (Status::Ready, count) => tn!("list.status", count, heading = heading),
+                        (Status::Loading, _) => t!("list.searching"),
                         _ => heading.clone(),
                     })
                     .flex()
@@ -1514,7 +1620,7 @@ impl Radar {
                                 div()
                                     .id("notice-show")
                                     .debug_selector(|| "notice-show".to_string())
-                                    .control(Role::Button, "Show the fallback notice")
+                                    .control(Role::Button, t!("notice.show"))
                                     .flex_shrink_0()
                                     .cursor_pointer()
                                     .text_color(theme::kind_color(Kind::Issue))
@@ -1550,11 +1656,11 @@ impl Radar {
                 .line_height(px(17.))
                 .text_color(theme::text_dim())
         };
-        let link = |id: &'static str, label: &'static str| {
+        let link = |id: &'static str, label: String| {
             div()
                 .id(id)
                 .debug_selector(|| id.to_string())
-                .control(Role::Link, label)
+                .control(Role::Link, label.clone())
                 .rounded_sm()
                 .text_color(theme::accent())
                 .cursor_pointer()
@@ -1565,12 +1671,9 @@ impl Radar {
         if let (Status::Ready, Some(error)) = (&self.status, &self.stale) {
             let danger = theme::danger();
             let what = if self.view == View::Search {
-                format!(
-                    "The search for \"{}\" failed. These are the earlier results.",
-                    self.active_query
-                )
+                t!("stale.search_failed", query = self.active_query)
             } else {
-                "Reloading failed. These are the earlier results.".to_string()
+                t!("stale.reload_failed")
             };
             return Some(
                 frame()
@@ -1588,13 +1691,11 @@ impl Radar {
                             .gap_1()
                             .child(what)
                             .child(div().text_color(theme::text_faint()).child(error.clone()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .child(link("retry-stale", "Try again").on_click(
-                                        cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)),
-                                    )),
-                            ),
+                            .child(div().flex().child(
+                                link("retry-stale", t!("action.try_again")).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)),
+                                ),
+                            )),
                     )
                     .into_any_element(),
             );
@@ -1609,15 +1710,15 @@ impl Radar {
                         frame()
                             .id("notice-compact")
                             .debug_selector(|| "notice-compact".to_string())
-                            .control(Role::Button, "Show the whole notice")
+                            .control(Role::Button, t!("notice.expand"))
                             .py(px(5.))
                             .items_center()
                             .cursor_pointer()
                             .hover(|style| style.bg(color.opacity(0.16)))
                             .child(icon("icons/alert.svg", 13., color))
-                            .child(div().flex_1().truncate().child(format!(
-                                "Search is down. Repositories from {}.",
-                                self.fallback_node.clone().unwrap_or_else(api::seed_host)
+                            .child(div().flex_1().truncate().child(t!(
+                                "notice.compact",
+                                node = self.fallback_node.clone().unwrap_or_else(api::seed_host)
                             )))
                             .child(icon("icons/down.svg", 13., theme::text_faint()))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1646,23 +1747,31 @@ impl Radar {
                                             .flex_wrap()
                                             .gap_3()
                                             .child(
-                                                link("retry-search", "Try search again").on_click(
+                                                link("retry-search", t!("notice.retry")).on_click(
                                                     cx.listener(|this, _: &ClickEvent, _, cx| {
                                                         this.search_down_at = None;
                                                         this.retry(cx);
                                                     }),
                                                 ),
                                             )
-                                            .child(link("notice-minimize", "Minimize").on_click(
-                                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                    this.set_notice_mode(NoticeMode::Compact, cx)
-                                                }),
-                                            ))
-                                            .child(link("notice-hide", "Hide").on_click(
-                                                cx.listener(|this, _: &ClickEvent, _, cx| {
-                                                    this.set_notice_mode(NoticeMode::Hidden, cx)
-                                                }),
-                                            )),
+                                            .child(
+                                                link("notice-minimize", t!("notice.minimize"))
+                                                    .on_click(cx.listener(
+                                                        |this, _: &ClickEvent, _, cx| {
+                                                            this.set_notice_mode(
+                                                                NoticeMode::Compact,
+                                                                cx,
+                                                            )
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                link("notice-hide", t!("notice.hide")).on_click(
+                                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                        this.set_notice_mode(NoticeMode::Hidden, cx)
+                                                    }),
+                                                ),
+                                            ),
                                     ),
                             )
                             .into_any_element(),
@@ -1676,7 +1785,7 @@ impl Radar {
     fn tab(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: String,
         kind: Option<Kind>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1684,7 +1793,7 @@ impl Radar {
         let count = self.count(kind, cx);
         let name = match count {
             0 => label.to_string(),
-            count => format!("{label}, {count}"),
+            count => t!("count_named", name = label, count = count),
         };
         div()
             .id(id)
@@ -1736,22 +1845,21 @@ impl Radar {
         let title = result.title().to_string();
         let subtitle = match kind {
             Kind::Repo => short(result.rid(), 14, 6),
-            Kind::Issue => format!("Issue · {}", short(result.rid(), 10, 4)),
-            Kind::Patch => format!("Patch · {}", short(result.rid(), 10, 4)),
+            Kind::Issue => t!("row.issue", id = short(result.rid(), 10, 4)),
+            Kind::Patch => t!("row.patch", id = short(result.rid(), 10, 4)),
         };
         let preview = one_line(result.description(), 160);
         let spoken = [
             Some(title.clone()),
             Some(subtitle_spoken(kind)),
-            saved.then(|| "saved".to_string()),
-            self.is_local(result)
-                .then(|| "on this computer".to_string()),
-            (!result.updated().is_empty()).then(|| format!("updated {}", result.updated())),
+            saved.then(|| t!("spoken.saved")),
+            self.is_local(result).then(|| t!("spoken.local")),
+            (!result.updated().is_empty()).then(|| t!("spoken.updated", when = result.updated())),
         ]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(&t!("spoken.join"));
 
         div()
             .id(("row", ix))
@@ -1858,30 +1966,26 @@ impl Radar {
                     .id("idle-heading")
                     .role(Role::Heading)
                     .aria_level(2)
-                    .aria_label("Search the Radicle network")
+                    .aria_label(t!("idle.heading"))
                     .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Search the Radicle network"),
+                    .child(t!("idle.heading")),
             )
             .child(
                 div()
                     .id("idle-text")
-                    .says("Repositories, issues and patches, without cloning anything.")
+                    .says(t!("idle.text"))
                     .text_xs()
                     .text_color(theme::text_dim())
-                    .child("Repositories, issues and patches, without cloning anything."),
+                    .child(t!("idle.text")),
             )
             .child(
-                button(
-                    "browse-latest",
-                    "icons/repo.svg",
-                    "Browse the latest repositories",
-                )
-                .border_1()
-                .border_color(theme::border())
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.set_view(View::Latest(Kind::Repo), cx)
-                })),
+                button("browse-latest", "icons/repo.svg", t!("idle.browse"))
+                    .border_1()
+                    .border_color(theme::border())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.set_view(View::Latest(Kind::Repo), cx)
+                    })),
             )
             .child(
                 div()
@@ -1933,20 +2037,20 @@ impl Radar {
                     .id("welcome-heading")
                     .role(Role::Heading)
                     .aria_level(2)
-                    .aria_label(WELCOME_TITLE)
+                    .aria_label(t!("welcome.title"))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(WELCOME_TITLE),
+                    .child(t!("welcome.title")),
             )
             .child(
                 div()
                     .id("welcome-text")
-                    .says(WELCOME_TEXT)
+                    .says(t!("welcome.text"))
                     .text_sm()
                     .text_color(theme::text_dim())
-                    .child(WELCOME_TEXT),
+                    .child(t!("welcome.text")),
             )
             .child(
-                button("welcome-dismiss", "icons/check.svg", "Got it")
+                button("welcome-dismiss", "icons/check.svg", t!("welcome.dismiss"))
                     .border_1()
                     .border_color(theme::border())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1960,7 +2064,7 @@ impl Radar {
         div()
             .id("search-error")
             .role(Role::Alert)
-            .aria_label(format!("The search did not go through. {message}"))
+            .aria_label(t!("error.spoken", message = message))
             .flex_1()
             .flex()
             .flex_col()
@@ -1972,11 +2076,11 @@ impl Radar {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("The search did not go through"),
+                    .child(t!("error.title")),
             )
             .child(div().text_xs().text_color(theme::text_dim()).child(message))
             .child(
-                button("retry", "icons/refresh.svg", "Try again")
+                button("retry", "icons/refresh.svg", t!("action.try_again"))
                     .border_1()
                     .border_color(theme::border())
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx))),
@@ -2008,9 +2112,9 @@ impl Radar {
                     .child(
                         div()
                             .id("pane-hint")
-                            .says("Pick a result to read it here")
+                            .says(t!("pane.hint"))
                             .text_color(theme::text_dim())
-                            .child("Pick a result to read it here"),
+                            .child(t!("pane.hint")),
                     )
                     .child(
                         div()
@@ -2035,25 +2139,29 @@ impl Radar {
         let url = result.url();
         let title = result.title().to_string();
         let kind_name = match kind {
-            Kind::Repo => "Repository",
-            Kind::Issue => "Issue",
-            Kind::Patch => "Patch",
+            Kind::Repo => t!("kind.repository"),
+            Kind::Issue => t!("kind.issue"),
+            Kind::Patch => t!("kind.patch"),
         };
 
         let actions = toolbar()
             .child(
-                button("open", "icons/external.svg", "Open")
+                button("open", "icons/external.svg", t!("action.open"))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_selected(cx))),
             )
-            .child(button("copy-rid", "icons/copy.svg", "Copy RID").on_click({
-                let rid = rid.clone();
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.copy(rid.clone(), "RID", cx))
-            }))
             .child(
-                button("copy-link", "icons/link.svg", "Copy link").on_click({
+                button("copy-rid", "icons/copy.svg", t!("action.copy_rid")).on_click({
+                    let rid = rid.clone();
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.copy(rid.clone(), &t!("what.rid"), cx)
+                    })
+                }),
+            )
+            .child(
+                button("copy-link", "icons/link.svg", t!("action.copy_link")).on_click({
                     let url = url.clone();
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.copy(url.clone(), "Link", cx)
+                        this.copy(url.clone(), &t!("what.link"), cx)
                     })
                 }),
             )
@@ -2065,10 +2173,14 @@ impl Radar {
                     } else {
                         "icons/bookmark.svg"
                     },
-                    if saved { "Saved" } else { "Save" },
+                    if saved {
+                        t!("action.saved")
+                    } else {
+                        t!("action.save")
+                    },
                 )
                 // One name, with its state: "Save, pressed" once saved.
-                .aria_label("Save")
+                .aria_label(t!("action.save"))
                 .aria_toggled(if saved {
                     gpui::Toggled::True
                 } else {
@@ -2079,12 +2191,12 @@ impl Radar {
             )
             .child(div().flex_1())
             .child(
-                icon_button("previous", "icons/up.svg", "Previous result").on_click(
+                icon_button("previous", "icons/up.svg", t!("action.previous")).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.move_selection(-1, cx)),
                 ),
             )
             .child(
-                icon_button("next", "icons/down.svg", "Next result").on_click(
+                icon_button("next", "icons/down.svg", t!("action.next")).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.move_selection(1, cx)),
                 ),
             );
@@ -2092,7 +2204,7 @@ impl Radar {
         let body = if result.description().trim().is_empty() {
             div()
                 .text_color(theme::text_faint())
-                .child("No description.")
+                .child(t!("pane.no_description"))
         } else {
             markdown::render(&self.detail_body)
         };
@@ -2124,27 +2236,30 @@ impl Radar {
                         "icons/seed.svg",
                         theme::kind_color(Kind::Repo),
                         count(detail.as_ref().map(|d| d.seeding), repo.seeding),
-                        "Seeds",
+                        "stat-seeds",
+                        t!("stat.seeds"),
                     ))
                     .child(stat_card(
                         "icons/patch.svg",
                         theme::kind_color(Kind::Patch),
                         count(detail.as_ref().map(|d| d.open_patches), repo.patches),
-                        "Open patches",
+                        "stat-patches",
+                        t!("stat.open_patches"),
                     ))
                     .child(stat_card(
                         "icons/issue.svg",
                         theme::kind_color(Kind::Issue),
                         count(detail.as_ref().map(|d| d.open_issues), repo.issues),
-                        "Open issues",
+                        "stat-issues",
+                        t!("stat.open_issues"),
                     ));
                 let clone_command = format!("rad clone {rid}");
                 extras = extras.child(self.copy_line(
                     "clone",
                     "icons/terminal.svg",
-                    "Clone",
+                    t!("line.clone"),
                     clone_command,
-                    "Clone command",
+                    t!("what.clone_command"),
                     cx,
                 ));
                 extras = extras.children(self.render_clone(&rid, cx));
@@ -2156,9 +2271,9 @@ impl Radar {
                     extras = extras.child(self.copy_line(
                         "head",
                         "icons/clock.svg",
-                        "Head",
+                        t!("line.head"),
                         head,
-                        "Commit",
+                        t!("what.commit"),
                         cx,
                     ));
                 }
@@ -2178,13 +2293,13 @@ impl Radar {
                 for (ix, delegate) in delegates.into_iter().enumerate() {
                     // Named, so two delegates don't sound the same.
                     let what = match &delegate.alias {
-                        Some(alias) => format!("Delegate ID of {alias}"),
-                        None => format!("Delegate ID {}", short(&delegate.did, 12, 4)),
+                        Some(alias) => t!("what.delegate_of", alias = alias),
+                        None => t!("what.delegate_short", id = short(&delegate.did, 12, 4)),
                     };
                     extras = extras.child(self.copy_line(
                         ("delegate", ix),
                         "icons/user.svg",
-                        delegate.alias.unwrap_or_else(|| "Delegate".to_string()),
+                        delegate.alias.unwrap_or_else(|| t!("line.delegate")),
                         delegate.did,
                         what,
                         cx,
@@ -2197,9 +2312,9 @@ impl Radar {
                         "item-id",
                         theme::kind_icon(kind),
                         if kind == Kind::Issue {
-                            "Issue ID"
+                            t!("what.issue_id")
                         } else {
-                            "Patch ID"
+                            t!("what.patch_id")
                         },
                         id.to_string(),
                         "ID",
@@ -2211,9 +2326,9 @@ impl Radar {
         extras = extras.child(self.copy_line(
             "rid",
             "icons/repo.svg",
-            "Repository",
+            t!("line.repository"),
             rid.clone(),
-            "RID",
+            t!("what.rid"),
             cx,
         ));
 
@@ -2249,7 +2364,7 @@ impl Radar {
                                 .says(
                                     [
                                         Some(kind_name.to_string()),
-                                        local.then(|| "on this computer".to_string()),
+                                        local.then(|| t!("spoken.local")),
                                         Some(rid.clone()),
                                         (!result.updated().is_empty())
                                             .then(|| format!("updated {}", result.updated())),
@@ -2257,7 +2372,7 @@ impl Radar {
                                     .into_iter()
                                     .flatten()
                                     .collect::<Vec<_>>()
-                                    .join(", "),
+                                    .join(&t!("spoken.join")),
                                 )
                                 .flex_1()
                                 .overflow_hidden()
@@ -2298,7 +2413,7 @@ impl Radar {
                                 .text_color(theme::text_faint())
                                 .child(match result.updated() {
                                     updated if updated.is_empty() => String::new(),
-                                    updated => format!("Updated {updated}"),
+                                    updated => t!("pane.updated", when = updated),
                                 }),
                         ),
                 )
@@ -2326,7 +2441,7 @@ impl Radar {
             Some(DetailState::Ready(detail)) => match &detail.readme {
                 // Still being parsed.
                 Some(readme) if self.readme.is_empty() => {
-                    (readme.name.clone(), note("Loading the README…".to_string()))
+                    (readme.name.clone(), note(t!("readme.loading")))
                 }
                 Some(readme) => (
                     readme.name.clone(),
@@ -2334,19 +2449,13 @@ impl Radar {
                 ),
                 None => match &detail.readme_error {
                     Some(reason) => ("README".to_string(), self.detail_failure(rid, reason, cx)),
-                    None => (
-                        "README".to_string(),
-                        note("This repository has no README.".to_string()),
-                    ),
+                    None => ("README".to_string(), note(t!("readme.none"))),
                 },
             },
             Some(DetailState::Failed(reason)) => {
                 ("README".to_string(), self.detail_failure(rid, reason, cx))
             }
-            _ => (
-                "README".to_string(),
-                note("Loading the README…".to_string()),
-            ),
+            _ => ("README".to_string(), note(t!("readme.loading"))),
         };
         div()
             .debug_selector(|| "readme".to_string())
@@ -2394,14 +2503,16 @@ impl Radar {
                 div()
                     .id("readme-failure")
                     .role(Role::Alert)
-                    .aria_label(format!("Could not load the README. {reason}"))
-                    .child("Could not load the README.")
+                    .aria_label(t!("readme.failed_spoken", reason = reason))
+                    .child(t!("readme.failed"))
                     .child(div().text_xs().child(reason.to_string())),
             )
             .child(
-                button("retry-detail", "icons/refresh.svg", "Retry").on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| this.load_detail(rid.clone(), cx),
-                )),
+                button("retry-detail", "icons/refresh.svg", t!("action.retry")).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.load_detail(rid.clone(), cx)
+                    }),
+                ),
             )
     }
 
@@ -2419,8 +2530,8 @@ impl Radar {
         let what = what.into();
         div()
             .id(id)
-            .control(Role::Button, format!("Copy {}", lower_first(&what)))
-            .aria_description(format!("{label}: {value}"))
+            .control(Role::Button, t!("copy.name", what = lower_first(&what)))
+            .aria_description(t!("copy.describe", label = label, value = value))
             .flex()
             .items_center()
             .gap_3()
@@ -2678,19 +2789,22 @@ impl Control for Stateful<Div> {
     }
 }
 
-const WELCOME_TITLE: &str = "Welcome to Radar";
-const WELCOME_TEXT: &str = "Radicle is a peer-to-peer network for code: repositories, issues and \
-     patches live on the computers that seed them, not on one website. Radar searches that \
-     network so you can read and save what you find, without installing anything else.";
+/// "Latest repos" and so on: the sidebar's views and the list's heading.
+fn latest_name(kind: Kind) -> String {
+    match kind {
+        Kind::Repo => t!("nav.latest_repos"),
+        Kind::Issue => t!("nav.latest_issues"),
+        Kind::Patch => t!("nav.latest_patches"),
+    }
+}
 
 /// The kind of a result as a screen reader says it.
 fn subtitle_spoken(kind: Kind) -> String {
     match kind {
-        Kind::Repo => "repository",
-        Kind::Issue => "issue",
-        Kind::Patch => "patch",
+        Kind::Repo => t!("spoken.repository"),
+        Kind::Issue => t!("spoken.issue"),
+        Kind::Patch => t!("spoken.patch"),
     }
-    .to_string()
 }
 
 /// "Clone command" becomes "clone command"; "RID" stays as it is.
@@ -2723,14 +2837,19 @@ fn local_badge() -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::accent())
         .bg(theme::accent().opacity(0.12))
-        .child("On this computer")
+        .child(t!("badge.local"))
 }
 
-fn button(id: &'static str, icon_path: &'static str, label: &'static str) -> Stateful<Div> {
+fn button(
+    id: &'static str,
+    icon_path: &'static str,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
         .debug_selector(|| id.to_string())
-        .control(Role::Button, label)
+        .control(Role::Button, label.clone())
         .flex()
         .items_center()
         .gap(px(6.))
@@ -2744,7 +2863,11 @@ fn button(id: &'static str, icon_path: &'static str, label: &'static str) -> Sta
         .child(label)
 }
 
-fn icon_button(id: &'static str, icon_path: &'static str, name: &'static str) -> Stateful<Div> {
+fn icon_button(
+    id: &'static str,
+    icon_path: &'static str,
+    name: impl Into<SharedString>,
+) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(|| id.to_string())
@@ -2759,7 +2882,7 @@ fn icon_button(id: &'static str, icon_path: &'static str, name: &'static str) ->
         .child(icon(icon_path, 15., theme::text_dim()))
 }
 
-fn section_label(label: &'static str) -> Div {
+fn section_label(label: String) -> Div {
     div()
         .px_2()
         .pt_4()
@@ -2782,7 +2905,7 @@ fn key_hint(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
-fn shortcut(keys: impl Into<SharedString>, label: &'static str) -> Div {
+fn shortcut(keys: impl Into<SharedString>, label: String) -> Div {
     div()
         .flex()
         .items_center()
@@ -2838,15 +2961,20 @@ fn stat_card(
     icon_path: &'static str,
     color: Hsla,
     value: String,
-    label: &'static str,
+    id: &'static str,
+    label: String,
 ) -> Stateful<Div> {
     div()
-        .id(label)
-        .says(format!("{value} {}", label.to_lowercase()))
+        .id(id)
+        .says(t!(
+            "stat.spoken",
+            value = value,
+            label = lower_first(&label)
+        ))
         .flex()
         .items_center()
         .gap_3()
-        .w(px(150.))
+        .min_w(px(150.))
         .px_3()
         .py(px(10.))
         .rounded_lg()
@@ -2873,11 +3001,15 @@ fn stat_card(
         )
 }
 
-fn empty_state(icon_path: &'static str, title: &'static str, hint: &'static str) -> Stateful<Div> {
+fn empty_state(icon_path: &'static str, title: String, hint: String) -> Stateful<Div> {
     div()
         .id("empty-state")
         .role(Role::Status)
-        .aria_label(format!("{title}. {hint}"))
+        .aria_label(t!(
+            "empty.spoken",
+            title = title.as_str(),
+            hint = hint.as_str()
+        ))
         .flex_1()
         .flex()
         .flex_col()
@@ -2953,7 +3085,7 @@ fn readme_blocks(readme: &api::Readme) -> Vec<markdown::Block> {
     };
     if cut {
         blocks.extend(markdown::parse(
-            "*This README is very long. Open the repository to read the rest.*",
+            &t!("readme.too_long"),
             markdown::RawHtml::Strip,
         ));
     }
@@ -3119,6 +3251,7 @@ mod ui_tests {
                 NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
             ))),
             welcome_path: None,
+            language_path: None,
             local_repos: Arc::new(std::collections::HashSet::new),
             clone: None,
         }
@@ -3216,7 +3349,7 @@ mod ui_tests {
             spoken(&tree, r#"Name("detail-kind")"#)["label"],
             "Repository, rad:zalpha"
         );
-        let seeds = spoken(&tree, r#"Name("Seeds")"#);
+        let seeds = spoken(&tree, r#"Name("stat-seeds")"#);
         assert_eq!(
             (seeds["label"].clone(), seeds["value"].clone()),
             ("4 seeds".into(), "4 seeds".into())
@@ -3266,6 +3399,71 @@ mod ui_tests {
             focus_of(&tree, "active_descendant_focus"),
             r#"NamedInteger("row", 1)"#
         );
+    }
+
+    #[gpui::test]
+    fn the_language_picker_switches_the_language_and_keeps_it(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("radar-lang-ui-{}", std::process::id()));
+        let path = dir.join("language");
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.language_path = Some(path.clone());
+        let (view, cx) = open("alpha", backend, cx);
+        assert!(cx.debug_bounds("language-es").is_none());
+        click("language", cx);
+        assert!(cx.debug_bounds("language-es").is_some());
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("language")"#)["label"],
+            "Language: English"
+        );
+        click("language-es", cx);
+        // The list closes and everything Radar says is in Spanish.
+        assert!(cx.debug_bounds("language-es").is_none());
+        assert_eq!(i18n::current(), i18n::Lang::Es);
+        assert_eq!(i18n::read_setting(&path).as_deref(), Some("es"));
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("language")"#)["label"],
+            "Idioma: Español"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("nav-repos")"#)["label"],
+            "Repos recientes"
+        );
+        assert_eq!(spoken(&tree, r#"Name("save")"#)["label"], "Guardar");
+        assert_eq!(
+            spoken(&tree, r#"Name("text-input")"#)["label"],
+            "Buscar en Radicle"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            r#"Resultados de "alpha": 3 resultados"#
+        );
+        view.read_with(cx, |this, _| assert!(!this.language_menu));
+        // The chosen language is marked in the list.
+        click("language", cx);
+        let tree = a11y(cx);
+        let spanish = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|node| {
+                node["aria"]["label"] == "Español" && node["aria"]["role"] == "MenuItemRadio"
+            })
+            .unwrap();
+        assert_eq!(spanish["aria"]["toggled"], "True");
+        i18n::set(i18n::Lang::En);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui::test]
+    fn chinese_texts_reach_the_window(cx: &mut TestAppContext) {
+        i18n::set(i18n::Lang::Zh);
+        let (_view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        let tree = a11y(cx);
+        assert_eq!(spoken(&tree, r#"Name("tab-all")"#)["label"], "全部，3");
+        assert_eq!(spoken(&tree, r#"Name("copy-rid")"#)["label"], "复制 RID");
+        i18n::set(i18n::Lang::En);
     }
 
     #[gpui::test]
@@ -4222,8 +4420,9 @@ mod ui_tests {
         cx.simulate_keystrokes("escape");
         view.read_with(cx, |this, _| assert_eq!(this.selected, None));
 
-        // From the search box: five sidebar entries, then All and Repos.
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab");
+        // From the search box: five sidebar entries, the language button,
+        // then All and Repos.
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab");
         press_enter(cx);
         view.read_with(cx, |this, _| assert!(this.filter == Some(Kind::Repo)));
         // Past Issues and Patches to the list.
@@ -4233,8 +4432,8 @@ mod ui_tests {
         cx.simulate_keystrokes("down");
         view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
 
-        // Back to the sidebar, to Saved.
-        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab shift-tab");
+        // Back past the language button to the sidebar, to Saved.
+        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab");
         press_enter(cx);
         view.read_with(cx, |this, _| assert!(this.view == View::Saved));
     }

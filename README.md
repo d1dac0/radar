@@ -105,6 +105,16 @@ Platform notes:
 
 Radar follows the system's light or dark setting and switches when you change it.
 
+## Languages
+
+Radar speaks English, Chinese (简体中文), Spanish, French and Brazilian Portuguese. It starts in your system's language when it is one of these, and in English otherwise.
+
+To change it, click the language name at the bottom of the sidebar and pick another. Radar switches at once and remembers the choice. `RADAR_LANG` (below) overrides both.
+
+Only Radar's own words are translated. Titles, descriptions and READMEs from the network, ids, addresses and raw error details stay as they are. The log stays in English so bug reports read the same everywhere.
+
+The texts are in `locales/`, one JSON file per language. A test fails when a language lacks a text or a `{placeholder}` that English has.
+
 ## Configuration
 
 Radar needs no configuration. These environment variables change its defaults:
@@ -114,6 +124,7 @@ Radar needs no configuration. These environment variables change its defaults:
 | `RADICLE_SEARCH_BASE_URL` | The search server. rad-meta reads the same variable. | `https://search.radicle.xyz` |
 | `RADICLE_SEED_BASE_URL` | The seed nodes used for READMEs, delegate names and the fallback search, tried in order. One address, or several separated by commas. Overrides `seeds.txt`. | `https://iris.radicle.xyz`, then `https://rosa.radicle.xyz`, then `https://seed.radicle.xyz` |
 | `RADAR_THEME` | `light` or `dark`, in place of the system setting. | Follows the system |
+| `RADAR_LANG` | `en`, `zh`, `es`, `fr` or `pt`, in place of the language picked in Radar or the system's. | The picked language, then the system's |
 | `RAD_HOME` | Where Radicle keeps its files; Radar reads `storage` in it to mark what you already have. `rad` reads the same variable. | `~/.radicle` |
 | `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version. | On |
 
@@ -126,6 +137,7 @@ Radar keeps these files. "Config" and "local data" are your system's folders: on
 | `radar/seeds.txt` in config | Optional: other seed nodes, one address per line; `#` starts a comment. The variable above overrides it. |
 | `radar/updates.json` in config | When Radar last checked for a new version, and what it found. |
 | `radar/welcomed` in config | Marks that the first-start welcome was shown. |
+| `radar/language` in config | The language picked in Radar, such as `es`. |
 | `radar/radar.log` in local data | Warnings and errors. It starts again past 1 MB, keeping one older copy (`radar.log.1`). Attach its last lines to a bug report. |
 
 Once a day Radar asks GitHub for the latest release: one request to `api.github.com`, with nothing else sent. When a newer version is out, a line in the sidebar says so; **Don't check for new versions** under that line turns the check off for good. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
@@ -152,6 +164,7 @@ The screenshot at the top of this page shows the fallback at work. Saved results
 | `src/app.rs` | The window: title bar, sidebar, result list and reading pane. |
 | `src/api.rs` | API types, the query call and the local index, ported from rad-meta. Also the seed node calls: fallback search and repository detail, trying each node in turn. |
 | `src/local_node.rs` | A local Radicle install: which repositories it has, and cloning with `rad`. |
+| `src/i18n.rs` | The languages: picking one at start, and looking up each text in `locales/`. |
 | `src/updates.rs` | The daily check for a newer release. |
 | `src/log.rs` | The log file of warnings and errors. |
 | `src/old_files.rs` | Removes files that earlier versions left behind. |
