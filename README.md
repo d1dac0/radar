@@ -24,6 +24,7 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - **Use it with the keyboard alone.** Every control is reachable with Tab and has a name for screen readers.
 - **Light or dark**, following your system setting.
 - **Remembers** the window's size and position.
+- **See what you already have.** If you use Radicle, results whose repository is already on this computer say **On this computer**. Radar only lists the names in Radicle's storage folder (`$RAD_HOME/storage`, or `~/.radicle/storage`); it runs nothing and changes nothing.
 - **Save** results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
 
 ## Download
@@ -105,6 +106,7 @@ Radar needs no configuration. These environment variables change its defaults:
 | `RADICLE_SEARCH_BASE_URL` | The search server. rad-meta reads the same variable. | `https://search.radicle.xyz` |
 | `RADICLE_SEED_BASE_URL` | The seed nodes used for READMEs, delegate names and the fallback search, tried in order. One address, or several separated by commas. Overrides `seeds.txt`. | `https://iris.radicle.xyz`, then `https://rosa.radicle.xyz`, then `https://seed.radicle.xyz` |
 | `RADAR_THEME` | `light` or `dark`, in place of the system setting. | Follows the system |
+| `RAD_HOME` | Where Radicle keeps its files; Radar reads `storage` in it to mark what you already have. `rad` reads the same variable. | `~/.radicle` |
 | `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version. | On |
 
 Radar keeps two files: saved results in `~/.rad-meta-index.json`, and the window's size and position in `radar/window.json` inside your system's config folder. Warnings and errors go to `radar/radar.log` in your system's local data folder (on Windows `%LOCALAPPDATA%\radar\radar.log`). It is started again past 1 MB, keeping one older copy; attach its last lines to a bug report. Once a day Radar asks GitHub for the latest release (one request to `api.github.com`, nothing else sent) and shows a line in the sidebar when a newer version is out; the answer is kept in `radar/updates.json`, and **Don't check for new versions** under that line turns it off for good. To use other seed nodes without the variable, list them in `radar/seeds.txt` in the same folder, one address per line; `#` starts a comment. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.

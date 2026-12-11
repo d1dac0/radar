@@ -4,6 +4,7 @@
 
 mod api;
 mod app;
+mod local_node;
 mod log;
 mod markdown;
 mod old_files;
