@@ -1,5 +1,7 @@
 # Radar
 
+[![CI](https://github.com/d1dac0/radar/actions/workflows/ci.yml/badge.svg)](https://github.com/d1dac0/radar/actions/workflows/ci.yml)
+
 A desktop app for searching [Radicle](https://radicle.xyz) repositories, issues and patches. You don't need to clone or seed anything first.
 
 Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the search logic from [rad-meta](https://github.com/killerdevildog/rad-meta), a command-line tool for the [search.radicle.xyz](https://search.radicle.xyz) API.
@@ -20,6 +22,16 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - **Light or dark**, following your system setting.
 - **Remembers** the window's size and position.
 - **Save** results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
+
+## Download
+
+Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest).
+
+| System | File | Then |
+| --- | --- | --- |
+| Windows | `radar-windows-x64.zip` | Unzip and run `radar.exe`. |
+| macOS (Apple silicon) | `radar-macos-arm64.zip` | Unzip and open `Radar.app`. It is not signed, so the first time right-click it and choose **Open**. |
+| Linux | `radar-linux-x64.tar.gz` | Unpack and run `./radar`. `radar.desktop` and `radar.png` are there for a menu entry. |
 
 ## Build and run
 
@@ -107,6 +119,19 @@ RADICLE_SEARCH_BASE_URL=http://127.0.0.1:47821 cargo run -- sample
 ```
 
 On Windows, `dev\screenshot.ps1` starts the app against that server and saves a picture of its window.
+
+## Checks and releases
+
+Every push and pull request is formatted, linted and tested on Windows, macOS and Linux by `.github/workflows/ci.yml`.
+
+To release, push a version tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` then builds the three packages and attaches them to a GitHub release with generated notes.
 
 ## How the work is planned
 
