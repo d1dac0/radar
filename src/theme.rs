@@ -248,6 +248,7 @@ icons!(
     "down",
     "refresh",
     "alert",
+    "check",
     "win-minimize",
     "win-maximize",
     "win-restore",
