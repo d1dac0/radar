@@ -7,7 +7,7 @@ use gpui::{
     App, ClipboardItem, Context, CursorStyle, FocusHandle, Focusable, HighlightStyle, Hsla,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     PromptLevel, SharedString, StyledText, Subscription, TextLayout, UnderlineStyle, Window,
-    actions, anchored, deferred, div, point, prelude::*, px,
+    actions, anchored, canvas, deferred, div, point, prelude::*, px,
 };
 
 use crate::theme;
@@ -54,6 +54,8 @@ pub struct SelectableText {
     links: Vec<Link>,
     /// Styled runs, such as bold or inline code.
     styles: Vec<(Range<usize>, HighlightStyle)>,
+    /// Where styles and links start and stop, worked out once per text.
+    runs: Vec<Run>,
     /// Where the drag started and where it is now, as byte offsets.
     anchor: usize,
     head: usize,
@@ -82,6 +84,7 @@ impl SelectableText {
             text: "".into(),
             links: Vec::new(),
             styles: Vec::new(),
+            runs: Vec::new(),
             anchor: 0,
             head: 0,
             dragging: false,
@@ -99,6 +102,7 @@ impl SelectableText {
         }
         self.links = find_links(&text);
         self.styles.clear();
+        self.runs = runs(&self.styles, &self.links);
         self.text = text;
         self.anchor = 0;
         self.head = 0;
@@ -116,7 +120,12 @@ impl SelectableText {
         links: Vec<Link>,
         cx: &mut Context<Self>,
     ) {
+        let mut links = links;
+        links.sort_by_key(|link| link.range.start);
+        let mut styles = styles;
+        styles.sort_by_key(|(range, _)| range.start);
         self.text = text.into();
+        self.runs = runs(&styles, &links);
         self.styles = styles;
         self.links = links;
         self.anchor = 0;
@@ -218,13 +227,17 @@ impl SelectableText {
         cx.notify();
     }
 
+    /// Follows the pointer while selecting, also outside the block.
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let index = self.index_at(position);
+        if index != self.head {
+            self.head = index;
+            cx.notify();
+        }
+    }
+
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.dragging {
-            let index = self.index_at(event.position);
-            if index != self.head {
-                self.head = index;
-                cx.notify();
-            }
             return;
         }
         let hovered = self.link_at(event.position).map(|ix| (ix, event.position));
@@ -242,16 +255,21 @@ impl SelectableText {
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let was_dragging = std::mem::take(&mut self.dragging);
-        // A plain click on a link, with nothing selected, opens it.
-        if was_dragging && !self.multi_click && self.anchor == self.head {
-            let index = self.index_at(event.position);
-            if let Some(ix) = self
-                .links
-                .iter()
-                .position(|link| link.range.contains(&index))
-            {
-                self.open_link(ix, window, cx);
-            }
+        // A plain click on a link, with nothing selected, opens it. Only a
+        // release on the link's own text counts, not one beside it.
+        if was_dragging
+            && !self.multi_click
+            && self.anchor == self.head
+            && let Some(ix) = self.link_at(event.position)
+        {
+            self.open_link(ix, window, cx);
+        }
+    }
+
+    /// The button went up outside the block: the drag ends, nothing opens.
+    fn on_mouse_up_out(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.dragging) {
+            cx.notify();
         }
     }
 
@@ -267,25 +285,17 @@ impl SelectableText {
         cx.notify();
     }
 
-    /// Non-overlapping styled ranges for the styles, links and selection.
+    /// Non-overlapping styled ranges for the styles, links and selection,
+    /// in one pass over the runs worked out when the text was set.
     fn highlights(&self) -> Vec<(Range<usize>, HighlightStyle)> {
-        let styled: Vec<Range<usize>> =
-            self.styles.iter().map(|(range, _)| range.clone()).collect();
-        highlight_ranges(&self.links, self.selection(), &styled)
+        let accent: Hsla = theme::accent();
+        with_selection(&self.runs, self.selection())
             .into_iter()
-            .map(|(range, is_link, is_selected)| {
-                let accent: Hsla = theme::accent();
-                let mut style = HighlightStyle::default();
-                for (styled, extra) in &self.styles {
-                    if styled.start <= range.start && range.end <= styled.end {
-                        style.color = extra.color.or(style.color);
-                        style.font_weight = extra.font_weight.or(style.font_weight);
-                        style.font_style = extra.font_style.or(style.font_style);
-                        style.background_color = extra.background_color.or(style.background_color);
-                        style.strikethrough = extra.strikethrough.or(style.strikethrough);
-                    }
-                }
-                if is_link {
+            .map(|run| {
+                let mut style = run
+                    .style
+                    .map_or_else(HighlightStyle::default, |ix| self.styles[ix].1);
+                if run.link {
                     style.color = Some(accent);
                     style.underline = Some(UnderlineStyle {
                         thickness: px(1.),
@@ -293,10 +303,10 @@ impl SelectableText {
                         wavy: false,
                     });
                 }
-                if is_selected {
+                if run.selected {
                     style.background_color = Some(theme::selection());
                 }
-                (range, style)
+                (run.range, style)
             })
             .collect()
     }
@@ -339,6 +349,26 @@ impl Render for SelectableText {
                     ),
             ))
         });
+        // While selecting, follow the pointer anywhere in the window, so the
+        // selection doesn't stop at the block's edge.
+        let follow = self.dragging.then(|| {
+            let this = cx.entity().downgrade();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, _, _, cx| {
+                        this.update(cx, |this, cx| {
+                            if this.dragging {
+                                this.drag_to(event.position, cx);
+                            }
+                        })
+                        .ok();
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
         div()
             .id(name)
             .key_context("SelectableText")
@@ -350,45 +380,105 @@ impl Render for SelectableText {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .on_hover(cx.listener(Self::on_hover))
             .child(styled)
+            .children(follow)
             .children(target)
     }
 }
 
-/// Splits the text into ranges that are a link, selected, styled, or a mix.
-/// Returns `(range, is_link, is_selected)`, in order, without plain ranges.
-fn highlight_ranges(
-    links: &[Link],
-    selection: Range<usize>,
-    styled: &[Range<usize>],
-) -> Vec<(Range<usize>, bool, bool)> {
-    let mut edges: Vec<usize> = links
+/// A stretch of text with one look: which styled run it is in, if any,
+/// whether it is a link, and whether it is selected.
+#[derive(Clone, Debug, PartialEq)]
+struct Run {
+    range: Range<usize>,
+    style: Option<usize>,
+    link: bool,
+    selected: bool,
+}
+
+/// Splits the text where styles and links start and stop. Both lists are
+/// sorted and don't overlap within themselves, so one pass over each will
+/// do. Plain stretches are left out.
+fn runs(styles: &[(Range<usize>, HighlightStyle)], links: &[Link]) -> Vec<Run> {
+    let mut edges: Vec<usize> = styles
         .iter()
-        .map(|link| &link.range)
-        .chain(styled)
+        .map(|(range, _)| range)
+        .chain(links.iter().map(|link| &link.range))
         .flat_map(|range| [range.start, range.end])
         .collect();
-    if !selection.is_empty() {
-        edges.extend([selection.start, selection.end]);
-    }
     edges.sort_unstable();
     edges.dedup();
-    edges
-        .windows(2)
-        .filter_map(|pair| {
-            let range = pair[0]..pair[1];
-            let is_link = links
-                .iter()
-                .any(|link| link.range.start <= range.start && range.end <= link.range.end);
-            let is_selected = selection.start <= range.start && range.end <= selection.end;
-            let is_styled = styled
-                .iter()
-                .any(|styled| styled.start <= range.start && range.end <= styled.end);
-            (is_link || is_selected || is_styled).then_some((range, is_link, is_selected))
-        })
-        .collect()
+    let (mut style, mut link) = (0, 0);
+    let mut out = Vec::new();
+    for pair in edges.windows(2) {
+        let range = pair[0]..pair[1];
+        while style < styles.len() && styles[style].0.end <= range.start {
+            style += 1;
+        }
+        while link < links.len() && links[link].range.end <= range.start {
+            link += 1;
+        }
+        let in_style = styles
+            .get(style)
+            .is_some_and(|(styled, _)| styled.start <= range.start);
+        let in_link = links
+            .get(link)
+            .is_some_and(|link| link.range.start <= range.start);
+        if in_style || in_link {
+            out.push(Run {
+                range,
+                style: in_style.then_some(style),
+                link: in_link,
+                selected: false,
+            });
+        }
+    }
+    out
+}
+
+/// The runs with the selection laid over them: runs split at its edges, and
+/// the plain text inside it added as runs of its own.
+fn with_selection(runs: &[Run], selection: Range<usize>) -> Vec<Run> {
+    if selection.is_empty() {
+        return runs.to_vec();
+    }
+    let plain = |range: Range<usize>| Run {
+        range,
+        style: None,
+        link: false,
+        selected: true,
+    };
+    let mut out = Vec::with_capacity(runs.len() + 3);
+    // Where the selected text not yet covered starts.
+    let mut cursor = selection.start;
+    for run in runs {
+        let gap = cursor..run.range.start.min(selection.end);
+        if !gap.is_empty() {
+            out.push(plain(gap));
+        }
+        let cuts = [
+            run.range.start,
+            selection.start.clamp(run.range.start, run.range.end),
+            selection.end.clamp(run.range.start, run.range.end),
+            run.range.end,
+        ];
+        for pair in cuts.windows(2) {
+            if pair[0] < pair[1] {
+                out.push(Run {
+                    range: pair[0]..pair[1],
+                    selected: selection.start <= pair[0] && pair[1] <= selection.end,
+                    ..run.clone()
+                });
+            }
+        }
+        cursor = cursor.max(run.range.end);
+    }
+    if cursor < selection.end {
+        out.push(plain(cursor..selection.end));
+    }
+    out
 }
 
 /// The site an address points at: lower case, without `www.`, a port or a
@@ -455,8 +545,7 @@ pub fn find_links(text: &str) -> Vec<Link> {
     for piece in text.split_inclusive(char::is_whitespace) {
         let token = piece.trim_end();
         let start_trim = token.len() - token.trim_start_matches(['(', '<', '[', '"', '\'']).len();
-        let core = token[start_trim..]
-            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>', ']', '"', '\'']);
+        let core = trim_end(&token[start_trim..]);
         if let Some(url) = as_url(core) {
             let start = offset + start_trim;
             links.push(Link {
@@ -468,6 +557,34 @@ pub fn find_links(text: &str) -> Vec<Link> {
     }
     links
 }
+
+/// Drops punctuation after an address. A closing bracket stays when the
+/// address opened it, as in `wiki/Rust_(programming_language)`.
+fn trim_end(token: &str) -> &str {
+    let mut core = token;
+    while let Some(last) = core.chars().last() {
+        let unbalanced = |open: char| core.matches(open).count() < core.matches(last).count();
+        let drop = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' | '>' | '"' | '\'' => true,
+            ')' => unbalanced('('),
+            ']' => unbalanced('['),
+            _ => false,
+        };
+        if !drop {
+            break;
+        }
+        core = &core[..core.len() - last.len_utf8()];
+    }
+    core
+}
+
+/// Endings that make a bare `name.ending/path` an address. Others, such as
+/// `.toml`, `.rs` or `.md`, are far more often file names.
+const KNOWN_TLDS: &[&str] = &[
+    "com", "org", "net", "io", "dev", "app", "xyz", "edu", "gov", "info", "co", "me", "ai", "eu",
+    "uk", "de", "fr", "nl", "ch", "se", "fi", "jp", "ca", "au", "us", "tech", "page", "site",
+    "network", "social", "zone",
+];
 
 fn as_url(token: &str) -> Option<String> {
     let lower = token.to_ascii_lowercase();
@@ -488,9 +605,14 @@ fn as_url(token: &str) -> Option<String> {
         && labels
             .last()
             .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()));
-    // A bare word with a dot ("v1.2", "main.rs") is not a link: require a
-    // path or a www prefix.
-    (valid_host && (has_path || lower.starts_with("www."))).then(|| format!("https://{token}"))
+    // A bare word with a dot ("v1.2", "main.rs") is not a link, nor is a
+    // path of file names ("Cargo.toml/Cargo.lock"): require a www prefix, or
+    // a path after a well-known ending.
+    let known_tld = labels
+        .last()
+        .is_some_and(|tld| KNOWN_TLDS.contains(&tld.to_ascii_lowercase().as_str()));
+    (valid_host && (lower.starts_with("www.") || (has_path && known_tld)))
+        .then(|| format!("https://{token}"))
 }
 
 #[cfg(test)]
@@ -564,31 +686,143 @@ mod tests {
         assert_eq!(word_at("", 0), 0..0);
     }
 
-    #[test]
-    fn highlight_ranges_split_where_link_and_selection_overlap() {
-        let links = vec![Link {
-            range: 4..10,
+    fn link(range: Range<usize>) -> Link {
+        Link {
+            range,
             url: String::new(),
-        }];
+        }
+    }
+
+    fn style(range: Range<usize>) -> (Range<usize>, HighlightStyle) {
+        (range, HighlightStyle::default())
+    }
+
+    /// `(range, is_link, is_selected, is_styled)` for each run.
+    fn flags(runs: &[Run]) -> Vec<(Range<usize>, bool, bool, bool)> {
+        runs.iter()
+            .map(|run| {
+                (
+                    run.range.clone(),
+                    run.link,
+                    run.selected,
+                    run.style.is_some(),
+                )
+            })
+            .collect()
+    }
+
+    /// The old way: every edge pair against every range.
+    fn reference(
+        styles: &[Range<usize>],
+        links: &[Range<usize>],
+        selection: Range<usize>,
+    ) -> Vec<(Range<usize>, bool, bool, bool)> {
+        let mut edges: Vec<usize> = styles
+            .iter()
+            .chain(links)
+            .flat_map(|range| [range.start, range.end])
+            .collect();
+        if !selection.is_empty() {
+            edges.extend([selection.start, selection.end]);
+        }
+        edges.sort_unstable();
+        edges.dedup();
+        let inside = |outer: &Range<usize>, inner: &Range<usize>| {
+            outer.start <= inner.start && inner.end <= outer.end
+        };
+        edges
+            .windows(2)
+            .map(|pair| pair[0]..pair[1])
+            .map(|range| {
+                (
+                    range.clone(),
+                    links.iter().any(|link| inside(link, &range)),
+                    !selection.is_empty() && inside(&selection, &range),
+                    styles.iter().any(|styled| inside(styled, &range)),
+                )
+            })
+            .filter(|(_, link, selected, styled)| *link || *selected || *styled)
+            .collect()
+    }
+
+    #[test]
+    fn runs_split_where_styles_links_and_selection_meet() {
+        let links = vec![link(4..10)];
+        let base = runs(&[], &links);
         assert_eq!(
-            highlight_ranges(&links, 0..6, &[]),
+            flags(&with_selection(&base, 0..6)),
             vec![
-                (0..4, false, true),
-                (4..6, true, true),
-                (6..10, true, false)
+                (0..4, false, true, false),
+                (4..6, true, true, false),
+                (6..10, true, false, false)
             ]
         );
         assert_eq!(
-            highlight_ranges(&links, 3..3, &[]),
-            vec![(4..10, true, false)]
+            flags(&with_selection(&base, 3..3)),
+            vec![(4..10, true, false, false)]
         );
         // A styled run splits the link and adds its own range.
+        let styled = runs(&[style(0..6)], &links);
         assert_eq!(
-            highlight_ranges(&links, 3..3, std::slice::from_ref(&(0..6))),
+            flags(&styled),
             vec![
-                (0..4, false, false),
-                (4..6, true, false),
-                (6..10, true, false)
+                (0..4, false, false, true),
+                (4..6, true, false, true),
+                (6..10, true, false, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn runs_match_the_old_quadratic_split() {
+        let styles = [0..3, 5..9, 12..20, 20..22, 30..31];
+        let links = [2..6, 9..14, 21..25, 40..48];
+        let styled: Vec<_> = styles.iter().cloned().map(style).collect();
+        let linked: Vec<_> = links.iter().cloned().map(link).collect();
+        let base = runs(&styled, &linked);
+        for start in 0..50 {
+            for end in start..50 {
+                assert_eq!(
+                    flags(&with_selection(&base, start..end)),
+                    reference(&styles, &links, start..end),
+                    "selection {start}..{end}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn many_styled_runs_are_split_quickly() {
+        // A long README paragraph full of inline code and links. The old
+        // split took about 4·S² steps: many seconds here.
+        let styles: Vec<_> = (0..20_000).map(|i| style(i * 10..i * 10 + 4)).collect();
+        let links: Vec<_> = (0..20_000).map(|i| link(i * 10 + 2..i * 10 + 6)).collect();
+        let start = std::time::Instant::now();
+        let base = runs(&styles, &links);
+        let selected = with_selection(&base, 1_000..150_000);
+        let elapsed = start.elapsed();
+        assert_eq!(base.len(), 60_000);
+        assert!(selected.len() > base.len());
+        assert!(elapsed.as_millis() < 500, "{elapsed:?}");
+    }
+
+    #[test]
+    fn file_paths_are_not_addresses_and_brackets_are_kept_when_balanced() {
+        assert!(urls("see Cargo.toml/Cargo.lock and main.rs/lib.rs or docs.md/x").is_empty());
+        assert_eq!(
+            urls("https://en.wikipedia.org/wiki/Rust_(programming_language)"),
+            vec!["https://en.wikipedia.org/wiki/Rust_(programming_language)"]
+        );
+        assert_eq!(
+            urls("(see https://en.wikipedia.org/wiki/Rust_(lang)), then"),
+            vec!["https://en.wikipedia.org/wiki/Rust_(lang)"]
+        );
+        assert_eq!(urls("[https://a.example/x]"), vec!["https://a.example/x"]);
+        assert_eq!(
+            urls("radicle.xyz/guides and app.radicle.network/nodes"),
+            vec![
+                "https://radicle.xyz/guides",
+                "https://app.radicle.network/nodes"
             ]
         );
     }
@@ -710,6 +944,58 @@ mod ui_tests {
         cx.run_until_parked();
         view.read_with(cx, |view, _| assert_eq!(view.hovered_url(), None));
         assert!(cx.debug_bounds("link-target").is_none());
+    }
+
+    /// The block with space around it, so the pointer can leave it.
+    struct Padded(Entity<SelectableText>);
+
+    impl Render for Padded {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().p(px(100.)).child(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn releasing_outside_the_block_opens_nothing(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            Padded(cx.new(|cx| {
+                let mut view = SelectableText::new("block", window, cx);
+                view.set_text("https://example.org/a/long/enough/path/to/hit", cx);
+                view
+            }))
+        });
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("block").unwrap();
+        let on_link = gpui::point(bounds.left() + px(40.), bounds.top() + px(5.));
+        // Above the text, where the nearest character is the link's first.
+        let above = gpui::point(bounds.left() + px(40.), bounds.top() - px(50.));
+        cx.simulate_mouse_down(on_link, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(above, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(above, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
+    }
+
+    #[gpui::test]
+    fn a_drag_selection_follows_the_pointer_past_the_edge(cx: &mut TestAppContext) {
+        let (view, cx) = open("plain words here", cx);
+        let bounds = cx.debug_bounds("block").unwrap();
+        let y = bounds.top() + px(5.);
+        cx.simulate_mouse_down(
+            gpui::point(bounds.left(), y),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        // Out of the block, below and to the right of its text.
+        let outside = gpui::point(bounds.right() + px(10.), bounds.bottom() + px(60.));
+        cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::default());
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_text(), "plain words here")
+        });
+        cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::default());
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selected_text(), "plain words here")
+        });
     }
 
     #[gpui::test]
