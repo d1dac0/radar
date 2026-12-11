@@ -45,6 +45,9 @@ impl Kind {
     }
 }
 
+/// A whole search answer, read strictly. The app reads answers with
+/// `parse_results`, which skips what it can't read; tests use this.
+#[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ApiResponse {
     pub results: Vec<SearchResult>,
@@ -381,24 +384,74 @@ fn base_url() -> String {
     std::env::var("RADICLE_SEARCH_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
 }
 
+/// Why a search failed. Only `Down` means the service is out.
+#[derive(Debug)]
+pub enum SearchError {
+    /// Unreachable, timed out, cut off, or a server error (5xx).
+    Down(anyhow::Error),
+    /// The service answered, but refused this query (4xx) or sent an answer
+    /// that could not be read.
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SearchError::Down(error) | SearchError::Failed(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+fn search_error(error: ureq::Error) -> SearchError {
+    match error {
+        ureq::Error::Status(code, _) if code >= 500 => {
+            SearchError::Down(anyhow::anyhow!("The search API returned status {code}"))
+        }
+        ureq::Error::Status(code, _) => {
+            SearchError::Failed(anyhow::anyhow!("The search API returned status {code}"))
+        }
+        error => SearchError::Down(
+            anyhow::Error::new(error).context("Could not reach search.radicle.xyz"),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct RawResponse {
+    results: Vec<serde_json::Value>,
+}
+
+/// Reads a search answer one result at a time: a result of a type Radar
+/// doesn't know, or one it can't read, is skipped instead of failing the rest.
+fn parse_results(json: &str) -> Result<Vec<SearchResult>> {
+    let raw: RawResponse =
+        serde_json::from_str(json).context("Could not read the search API response")?;
+    Ok(valid(
+        raw.results
+            .into_iter()
+            .filter_map(|value| serde_json::from_value(value).ok())
+            .collect(),
+    ))
+}
+
 /// Runs one query against the search API. Blocking: call it off the UI thread.
-pub fn query(query: &str) -> Result<Vec<SearchResult>> {
+pub fn query(query: &str) -> Result<Vec<SearchResult>, SearchError> {
     let agent = ureq::AgentBuilder::new()
         .user_agent(concat!("radar/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(20))
         .build();
     let url = format!("{}/api/query?q={}", base_url(), urlencoding::encode(query));
-    let response = match agent.get(&url).call() {
-        Ok(response) => response,
-        Err(ureq::Error::Status(code, _)) => anyhow::bail!("The search API returned status {code}"),
-        Err(error) => {
-            return Err(anyhow::Error::new(error).context("Could not reach search.radicle.xyz"));
-        }
-    };
-    let parsed: ApiResponse = response
-        .into_json()
-        .context("Could not read the search API response")?;
-    Ok(valid(parsed.results))
+    let body = agent
+        .get(&url)
+        .call()
+        .map_err(search_error)?
+        .into_string()
+        .map_err(|error| {
+            SearchError::Down(
+                anyhow::Error::new(error).context("The search API answer was cut off"),
+            )
+        })?;
+    parse_results(&body).map_err(SearchError::Failed)
 }
 
 // --- Seed node ---
@@ -1072,6 +1125,31 @@ mod tests {
         assert!(!index.contains(&results[1]));
         assert!(index.toggle(&results[1]));
         assert!(index.contains(&results[0]));
+    }
+
+    #[test]
+    fn an_unknown_result_type_is_skipped_not_fatal() {
+        let results = parse_results(
+            r#"{"results":[
+                {"type":"repo","rid":"rad:z3gq","name":"kept"},
+                {"type":"discussion","rid":"rad:z3gq","title":"new kind"},
+                {"type":"issue","rid":"rad:z3gq","id":"abc","title":7},
+                {"type":"patch","rid":"rad:z3gq","id":"def","title":"also kept"}
+            ]}"#,
+        )
+        .unwrap();
+        let titles: Vec<&str> = results.iter().map(SearchResult::title).collect();
+        assert_eq!(titles, vec!["kept", "also kept"]);
+        assert!(parse_results("<html>").is_err());
+    }
+
+    #[test]
+    fn only_server_errors_and_transport_failures_mean_down() {
+        let status = |code| ureq::Error::Status(code, ureq::Response::new(code, "x", "").unwrap());
+        assert!(matches!(search_error(status(503)), SearchError::Down(_)));
+        assert!(matches!(search_error(status(500)), SearchError::Down(_)));
+        assert!(matches!(search_error(status(400)), SearchError::Failed(_)));
+        assert!(matches!(search_error(status(429)), SearchError::Failed(_)));
     }
 
     #[test]
