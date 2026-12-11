@@ -17,6 +17,8 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - **Read the README** of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, and links open in the browser.
 - **Copy** the RID, the web link or the `rad clone` command with one click.
 - **Open** any result on app.radicle.xyz.
+- **Light or dark**, following your system setting.
+- **Remembers** the window's size and position.
 - **Save** results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
 
 ## Build and run
@@ -57,6 +59,10 @@ Platform notes:
 
 ## Configuration
 
+![Radar in the light theme, showing a repository and its README](docs/light.png)
+
+Radar follows the system's light or dark setting. Set `RADAR_THEME` to `light` or `dark` to choose one yourself.
+
 Set `RADICLE_SEARCH_BASE_URL` to point Radar at a different search server. The default is `https://search.radicle.xyz`. rad-meta reads the same variable.
 
 ### When the search service is down
@@ -82,7 +88,8 @@ The seed node is `https://iris.radicle.xyz`. Set `RADICLE_SEED_BASE_URL` to use 
 | `src/text_input.rs` | The search box. Adapted from GPUI's `input` example. |
 | `src/markdown.rs` | Markdown for READMEs and descriptions: parsing and layout. |
 | `src/selectable_text.rs` | Text in the reading pane that can be selected, copied and clicked. |
-| `src/theme.rs` | Colours and the icons compiled into the binary. |
+| `src/theme.rs` | The dark and light palettes, and the icons compiled into the binary. |
+| `src/window_state.rs` | Saves and restores the window's size and position. |
 
 Run the tests with `cargo test`. They include tests that drive the whole window with simulated clicks and keys, against canned answers. Two tests talk to the real services and are skipped by default; run them with `cargo test -- --ignored`.
 

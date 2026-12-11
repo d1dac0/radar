@@ -8,6 +8,7 @@ mod markdown;
 mod selectable_text;
 mod text_input;
 mod theme;
+mod window_state;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
@@ -33,11 +34,26 @@ fn main() {
             // The screenshot script sets this, so its window opens without
             // keyboard focus and can't catch what the user is typing elsewhere.
             let background = std::env::var_os("RADAR_BACKGROUND").is_some();
-            let bounds = Bounds::centered(None, size(px(1320.), px(820.)), cx);
+            // Reopen where the window was, unless that screen is gone.
+            let screens: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+            let state_path = window_state::path();
+            let saved = state_path
+                .as_deref()
+                .and_then(window_state::SavedWindow::load)
+                .filter(|saved| !background && saved.is_visible_on(&screens));
+            let window_bounds = match saved {
+                Some(saved) => saved.window_bounds(),
+                None => {
+                    WindowBounds::Windowed(Bounds::centered(None, size(px(1320.), px(820.)), cx))
+                }
+            };
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(960.), px(560.))),
+                    window_bounds: Some(window_bounds),
+                    window_min_size: Some(size(
+                        px(window_state::MIN_WIDTH),
+                        px(window_state::MIN_HEIGHT),
+                    )),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Radar".into()),
                         ..Default::default()
@@ -46,6 +62,15 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
+                    // Save the size and position when the window closes.
+                    if let Some(path) = state_path.filter(|_| !background) {
+                        window.on_window_should_close(cx, move |window, _| {
+                            window_state::SavedWindow::from_window(window.window_bounds())
+                                .save(&path)
+                                .ok();
+                            true
+                        });
+                    }
                     cx.new(|cx| app::Radar::new(&initial_query, app::Backend::live(), window, cx))
                 },
             )
