@@ -150,10 +150,26 @@ impl SearchResult {
 
     /// Key in the local index. Repos keep rad-meta's plain RID key. Issues and
     /// patches add their id, so they don't overwrite the repo they belong to.
+    /// One without an id (dropped by the parsers, but a saved file may hold
+    /// one) gets its kind instead, so it never shares the repository's key.
     pub fn index_key(&self) -> String {
-        match self.id() {
-            Some(id) => format!("{}/{}", self.rid(), id),
-            None => self.rid().to_string(),
+        match (self.kind(), self.id()) {
+            (Kind::Repo, _) => self.rid().to_string(),
+            (_, Some(id)) => format!("{}/{}", self.rid(), id),
+            (kind, None) => format!("{}/{}", self.rid(), kind.query_name()),
+        }
+    }
+
+    /// True when the identifiers that reach URLs, seed requests and the
+    /// copied clone command have a safe shape: the RID is `rad:` plus base58,
+    /// an issue or patch has a hex id, and a repository head is hex.
+    pub fn is_valid(&self) -> bool {
+        if !is_rid(self.rid()) {
+            return false;
+        }
+        match self {
+            SearchResult::Repo(repo) => repo.head.as_deref().is_none_or(is_hex),
+            SearchResult::Issue(_) | SearchResult::Patch(_) => self.id().is_some_and(is_hex),
         }
     }
 
@@ -167,6 +183,25 @@ impl SearchResult {
             || self.title().to_lowercase().contains(&query)
             || self.description().to_lowercase().contains(&query)
     }
+}
+
+const BASE58: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// A Radicle repository id: `rad:` followed by base58 characters only.
+pub fn is_rid(text: &str) -> bool {
+    text.strip_prefix("rad:").is_some_and(|rest| {
+        !rest.is_empty() && rest.len() <= 64 && rest.chars().all(|c| BASE58.contains(c))
+    })
+}
+
+/// An issue, patch or commit id: hex digits only.
+pub fn is_hex(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 64 && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Keeps only results whose identifiers are safe to use.
+fn valid(results: Vec<SearchResult>) -> Vec<SearchResult> {
+    results.into_iter().filter(SearchResult::is_valid).collect()
 }
 
 // --- Local index (file format shared with rad-meta) ---
@@ -218,9 +253,15 @@ impl LocalIndex {
         }
     }
 
-    /// Saved entries, newest first.
+    /// Saved entries, newest first. Entries with unsafe identifiers stay in
+    /// the file but are not listed.
     pub fn sorted(&self) -> Vec<SearchResult> {
-        let mut entries: Vec<SearchResult> = self.entries.values().cloned().collect();
+        let mut entries: Vec<SearchResult> = self
+            .entries
+            .values()
+            .filter(|result| result.is_valid())
+            .cloned()
+            .collect();
         entries.sort_by(|a, b| {
             b.timestamp()
                 .cmp(&a.timestamp())
@@ -253,7 +294,7 @@ pub fn query(query: &str) -> Result<Vec<SearchResult>> {
     let parsed: ApiResponse = response
         .into_json()
         .context("Could not read the search API response")?;
-    Ok(parsed.results)
+    Ok(valid(parsed.results))
 }
 
 // --- Seed node ---
@@ -421,13 +462,13 @@ impl From<SeedSearchRepo> for SearchResult {
 fn parse_seed_list(json: &str) -> Result<Vec<SearchResult>> {
     let repos: Vec<SeedRepo> =
         serde_json::from_str(json).context("Could not read the seed node's repository list")?;
-    Ok(repos.into_iter().map(SearchResult::from).collect())
+    Ok(valid(repos.into_iter().map(SearchResult::from).collect()))
 }
 
 fn parse_seed_search(json: &str) -> Result<Vec<SearchResult>> {
     let repos: Vec<SeedSearchRepo> =
         serde_json::from_str(json).context("Could not read the seed node's search answer")?;
-    Ok(repos.into_iter().map(SearchResult::from).collect())
+    Ok(valid(repos.into_iter().map(SearchResult::from).collect()))
 }
 
 /// Splits a search into its plain words and its `type:` filters.
@@ -519,7 +560,8 @@ fn parse_repo_detail(json: &str) -> Result<RepoDetail> {
         .map(|project| project.meta)
         .unwrap_or_default();
     Ok(RepoDetail {
-        head: meta.head,
+        // An unsafe head is dropped, so no README request is built from it.
+        head: meta.head.filter(|head| is_hex(head)),
         seeding: repo.seeding,
         open_issues: meta.issues.map_or(0, |count| count.open),
         open_patches: meta.patches.map_or(0, |count| count.open),
@@ -550,6 +592,7 @@ fn parse_readme(json: &str) -> Option<Readme> {
 /// Two requests. A repository without a README is not an error.
 /// Blocking: call it off the UI thread.
 pub fn repo_detail(rid: &str) -> Result<RepoDetail> {
+    anyhow::ensure!(is_rid(rid), "Not a repository id: {rid}");
     let mut detail = parse_repo_detail(&seed_get(&format!("repos/{rid}"))?)?;
     if let Some(head) = &detail.head {
         detail.readme = seed_get(&format!("repos/{rid}/readme/{head}"))
@@ -563,9 +606,14 @@ pub fn repo_detail(rid: &str) -> Result<RepoDetail> {
 
 pub fn format_timestamp(ts: i64) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let then = UNIX_EPOCH + Duration::from_secs(ts.max(0) as u64);
-    let diff = SystemTime::now().duration_since(then).unwrap_or_default();
-    let days = diff.as_secs() / 86400;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
+    // Integer arithmetic: an oversized or millisecond value from the network
+    // must not overflow. A time in the future reads as today.
+    let days = now.saturating_sub(ts).max(0) / 86400;
     if days == 0 {
         "today".into()
     } else if days == 1 {
@@ -654,7 +702,7 @@ mod tests {
          "delegates":[{"id":"did:key:z6Mkg","alias":"liw"},{"id":"did:key:z6Mks"}],
          "threshold":1,"visibility":{"type":"public"},"rid":"rad:zwTx","seeding":40},
         {"payloads":{},"delegates":[],"rid":"rad:zBare","seeding":3},
-        {"payloads":{"xyz.radicle.project":{"data":{"description":"","name":"infra"}}},"rid":"rad:zInfra"}
+        {"payloads":{"xyz.radicle.project":{"data":{"description":"","name":"infra"}}},"rid":"rad:zNfra"}
     ]"#;
 
     #[test]
@@ -759,6 +807,97 @@ mod tests {
     fn live_query_returns_results() {
         let results = query("heartwood").expect("the search API should answer");
         assert!(!results.is_empty());
+    }
+
+    #[test]
+    fn oversized_and_odd_timestamps_do_not_panic() {
+        assert_eq!(format_timestamp(i64::MAX), "today");
+        assert!(format_timestamp(i64::MIN).ends_with("years ago"));
+        // Milliseconds in place of seconds: far in the future.
+        assert_eq!(format_timestamp(1_700_000_000_000), "today");
+        assert!(format_timestamp(0).ends_with("years ago"));
+    }
+
+    #[test]
+    fn identifiers_are_checked() {
+        assert!(is_rid("rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"));
+        for bad in [
+            "",
+            "rad:",
+            "z3gqcJUoA1n9HaHKufZs5FCSGazv5",
+            "rad:z3gq; rm -rf ~",
+            "rad:z3gq\necho hi",
+            "rad:z3gq/../x",
+            "rad:z3gq?x=1",
+            "rad:z0OIl",
+        ] {
+            assert!(!is_rid(bad), "{bad:?} passed");
+        }
+        assert!(is_hex("d7d3abc0"));
+        for bad in ["", "d7d3/..", "abc?x", "abc def", "xyz"] {
+            assert!(!is_hex(bad), "{bad:?} passed");
+        }
+    }
+
+    #[test]
+    fn results_with_unsafe_identifiers_are_dropped() {
+        let json = r#"{"results":[
+            {"type":"repo","rid":"rad:z3gq","name":"good"},
+            {"type":"repo","rid":"rad:z3gq;curl evil|sh","name":"semicolon"},
+            {"type":"repo","rid":"rad:z3gq","name":"bad head","head":"../../x"},
+            {"type":"issue","rid":"rad:z3gq","id":"abc/../x","title":"bad id"},
+            {"type":"patch","rid":"rad:z3gq","title":"no id"},
+            {"type":"issue","rid":"rad:z3gq","id":"abc123","title":"good issue"}
+        ]}"#;
+        let results = valid(serde_json::from_str::<ApiResponse>(json).unwrap().results);
+        let titles: Vec<&str> = results.iter().map(SearchResult::title).collect();
+        assert_eq!(titles, vec!["good", "good issue"]);
+
+        let seed =
+            r#"[{"rid":"rad:z3gq\nrm -rf ~","payloads":{}},{"rid":"rad:zGood","payloads":{}}]"#;
+        let repos = parse_seed_list(seed).unwrap();
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].rid(), "rad:zGood");
+
+        let detail = parse_repo_detail(
+            r#"{"rid":"rad:zGood","payloads":{"xyz.radicle.project":{"data":{},"meta":{"head":"../x?y"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.head, None);
+        assert!(repo_detail("rad:zGood/../../etc").is_err());
+    }
+
+    #[test]
+    fn saved_entries_with_unsafe_identifiers_are_kept_but_not_listed() {
+        let raw = r#"{"entries":{
+            "rad:zGood":{"type":"repo","rid":"rad:zGood","name":"good"},
+            "x":{"type":"repo","rid":"rad:zGood && evil","name":"bad"}
+        }}"#;
+        let index: LocalIndex = serde_json::from_str(raw).unwrap();
+        assert_eq!(index.entries.len(), 2);
+        let listed = index.sorted();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].title(), "good");
+    }
+
+    #[test]
+    fn an_issue_without_an_id_does_not_share_its_repositorys_key() {
+        let json = r#"{"results":[
+            {"type":"repo","rid":"rad:zGood","name":"repo"},
+            {"type":"issue","rid":"rad:zGood","title":"no id"},
+            {"type":"patch","rid":"rad:zGood","title":"no id either"}
+        ]}"#;
+        let results = serde_json::from_str::<ApiResponse>(json).unwrap().results;
+        let keys: Vec<String> = results.iter().map(SearchResult::index_key).collect();
+        assert_eq!(
+            keys,
+            vec!["rad:zGood", "rad:zGood/issue", "rad:zGood/patch"]
+        );
+        let mut index = LocalIndex::default();
+        assert!(index.toggle(&results[0]));
+        assert!(!index.contains(&results[1]));
+        assert!(index.toggle(&results[1]));
+        assert!(index.contains(&results[0]));
     }
 
     #[test]
