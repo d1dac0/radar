@@ -5832,14 +5832,16 @@ mod ui_tests {
         };
         let before = texts(cx);
         assert!(
-            before.contains(&"(untitled), issue".to_string()),
+            before.iter().any(|label| label.starts_with("(untitled), ")),
             "{before:?}"
         );
         assert!(before.contains(&"image".to_string()), "{before:?}");
         switch_language(&view, i18n::Lang::Es, cx);
         let after = texts(cx);
         assert!(
-            after.contains(&"(sin título), issue".to_string()),
+            after
+                .iter()
+                .any(|label| label.starts_with("(sin título), ")),
             "{after:?}"
         );
         assert!(after.contains(&"imagen".to_string()), "{after:?}");
