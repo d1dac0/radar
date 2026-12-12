@@ -1,0 +1,21 @@
+# `cargo deny check licenses` runs in CI and fails on a crate whose licence
+# is not in this list. Add a licence here only after reading it: it must let
+# Radar be shared under MIT with the notices in THIRD-PARTY-LICENSES.
+
+[graph]
+all-features = false
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "CC0-1.0",
+]

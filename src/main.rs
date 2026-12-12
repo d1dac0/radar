@@ -4,6 +4,7 @@
 
 mod api;
 mod app;
+mod cli;
 mod crash;
 mod i18n;
 mod local_node;
@@ -21,6 +22,14 @@ use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*
 use gpui_platform::application;
 
 fn main() {
+    // `radar --version` and `radar --help` answer and exit before anything
+    // else: no log, no window.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(text) = cli::answer(&args) {
+        cli::print(&text);
+        return;
+    }
+
     // First, so a panic anywhere after this is written to the log.
     let log_path = log::path();
     if let Some(path) = &log_path {
@@ -45,7 +54,7 @@ fn main() {
             .detach();
 
             // `radar heartwood` opens with that search already running.
-            let initial_query = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+            let initial_query = args.join(" ");
 
             // The screenshot script sets this, so its window opens without
             // keyboard focus and can't catch what the user is typing elsewhere.

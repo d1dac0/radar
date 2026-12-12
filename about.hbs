@@ -1,0 +1,23 @@
+Third-party licences in Radar
+
+Radar is built from the open source crates listed below. Each licence
+appears once, followed by its text; under it are the crates that use it.
+Radar itself is under the MIT licence in LICENSE; NOTICE credits the code
+it was ported from.
+
+{{#each overview}}
+- {{{name}}}: used by {{count}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
