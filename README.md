@@ -15,6 +15,8 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - Search the Radicle network as you type.
 - Filter results by type: repos, issues or patches.
 - Browse the latest repos, issues and patches.
+- Pick up where you left off: the start screen offers your last 10 searches again, and **Clear** forgets them.
+- Each issue and patch says which repository it belongs to, in its row and in the reading pane, where **Show repository** opens it in Radar.
 - See the **Most seeded** repositories: a seed node's repositories, ordered by how many nodes seed them, each row with its seed count. Only code projects are listed. If the node doesn't answer in that order, Radar sorts its first page itself and says that it is that node's first page, not the network's top.
 - See what a seed node's operator **Featured** (pinned), with the node named in the heading.
 - Sort any list with the sort button above it: by seeders, open issues, open patches or name, or back to the list's own order. Only the counts the list has are offered. Sorting asks for nothing new, keeps the open result open, and each view keeps its own sort until Radar closes. In Most seeded, **Recently updated** orders the 30 most seeded by their last commit; the heading says it covers those 30.
@@ -23,9 +25,12 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - Copy the RID, the web link or the `rad clone` command with one click.
 - Open any result on app.radicle.xyz, through the seed node that answered for its repository (the first one set, until one has).
 - Select and copy any text in the reading pane. Web addresses in it open in the browser.
+- Make the reading pane's text bigger or smaller with `Ctrl +` and `Ctrl -`; Radar remembers the size.
+- Scrolls smoothly: a wheel notch or a scroll key glides the reading pane and the result list to the new place. Radar keeps motion to a minimum when Windows' **Animation effects** setting is off.
 - Keeps working when search is down by asking a seed node instead. See [below](#when-the-search-service-is-down).
 - Use it with the keyboard alone. Every control is reachable with Tab. Screen readers get names, states and the text of each result and of the reading pane; see [accessibility](docs/accessibility.md).
 - Light or dark, following your system setting, or the one you pick in **Settings**.
+- In English, Chinese, Spanish, French or Brazilian Portuguese. See [languages](#languages).
 - A **Settings** panel (the sliders button at the bottom of the sidebar) for the theme, the language and the update check, with a button that opens the log folder and a list of every keyboard shortcut. Icon buttons and text cut short show their full text when the pointer rests on them.
 - Remembers the window's size and position.
 - Save results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved. Opening **Saved** reads the file again, so what rad-meta saved shows up, and a saved repository's name, description and date are brought up to date when you open it. **Undo** under "Removed" puts a removed result back. Messages about a problem stay until you close them.
@@ -39,7 +44,7 @@ If you use Radicle:
 
 ## Download
 
-Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest). The latest release is 0.1.0. Everything merged since then comes with the next release: the version line and update notice, the welcome, the seed node list, the log file, **On this computer**, **Clone with rad**, the screen reader support, and the Intel Mac and Arm Linux builds. To use them now, [build Radar yourself](#build-and-run).
+Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest). The latest release is 0.2.0.
 
 | System | File | Then |
 | --- | --- | --- |
@@ -65,7 +70,7 @@ shasum -a 256 -c SHA256SUMS --ignore-missing   # macOS
 sha256sum -c SHA256SUMS --ignore-missing       # Linux
 ```
 
-To check that a download was built from this repository by its release workflow, and not only that it is intact, use the [GitHub CLI](https://cli.github.com) (from the release after 0.1.0 on):
+To check that a download was built from this repository by its release workflow, and not only that it is intact, use the [GitHub CLI](https://cli.github.com) (from 0.2.0 on):
 
 ```sh
 gh attestation verify radar-windows-x64.zip -R d1dac0/radar
@@ -131,7 +136,7 @@ To change it, click the language name at the bottom of the sidebar, or open **Se
 
 Only Radar's own words are translated. Titles, descriptions and READMEs from the network, ids, addresses and raw error details stay as they are. The log stays in English so bug reports read the same everywhere.
 
-The texts are in `locales/`, one JSON file per language. A test fails when a language lacks a text or a `{placeholder}` that English has.
+The texts are in `locales/`, one JSON file per language. The word used for each technical term in each language, and where developers were seen using it, is in [docs/glossary](docs/glossary/README.md). A test fails when a language lacks a text or a `{placeholder}` that English has.
 
 ## Configuration
 
@@ -194,7 +199,7 @@ Everything that leaves your computer, and where it goes:
 - **Most seeded** sends one request to a seed node, `/api/v1/repos/search?q=&perPage=100`: an empty search, which the node answers with its repositories, most seeded first. **Featured** sends one, `/api/v1/repos?show=pinned`. Both go to the same seed nodes as the fallback search, in the same order, whether or not search.radicle.xyz is up.
 - **Recently updated**, chosen in Most seeded's sort list, sends the id of each of the 30 most seeded repositories to a seed node, one request at a time (`/api/v1/repos/<id>/commits?perPage=1`), for the date of its last commit. The dates are kept in memory for a day. Leaving the view or choosing another sort stops the requests.
 - **One request a day to `api.github.com`**, asking for Radar's latest release. You can turn it off (see above).
-- **The user agent `radar/<version>`**, such as `radar/0.1.0`, with each of these requests. Nothing else identifies you or your computer.
+- **The user agent `radar/<version>`**, such as `radar/0.2.0`, with each of these requests. Nothing else identifies you or your computer.
 
 Your recent searches stay on this computer, in `radar/recent.json`; they are never sent anywhere. There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. A link whose text names one site but opens another, such as `github.com` leading elsewhere, asks first. Characters that hide or reorder text, such as a right-to-left override, are removed from names, titles, descriptions and READMEs before they are shown. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
 
@@ -215,6 +220,8 @@ Your recent searches stay on this computer, in `radar/recent.json`; they are nev
 | `src/crash.rs` | Writes a crash to the log and tells the next start about it. |
 | `src/old_files.rs` | Removes files that earlier versions left behind. |
 | `src/markdown.rs` | Markdown for READMEs and descriptions: parsing and layout. |
+| `src/smooth_scroll.rs` | The glide of the reading pane and the result list on a wheel notch or a scroll key. |
+| `src/motion.rs` | Whether the system asks for less motion. |
 | `src/selectable_text.rs` | Text in the reading pane that can be selected, copied and clicked. |
 | `src/text_input.rs` | The search box. Adapted from GPUI's `input` example. |
 | `src/theme.rs` | The dark and light palettes, and the icons compiled into the binary. |
@@ -222,11 +229,12 @@ Your recent searches stay on this computer, in `radar/recent.json`; they are nev
 | `build.rs` | Puts the app icon into the Windows executable. |
 | `assets/` | The interface icons, the app icon (`dev/make_icon.py` draws it) and the Linux desktop entry. |
 | `dev/` | The sample search server, the screenshot script and the screen reader tree script. |
-| `docs/` | Screenshots, the accessibility report, decisions (signing, `rad`), the dependency policy and past audits. |
+| `docs/` | Screenshots, the accessibility report, the translation glossaries, decisions (signing, `rad`), the dependency policy and past audits. |
+| `tests/` | A test that runs the built program for `--version`. |
 | `.github/workflows/` | The checks and the release build. |
 | `deny.toml`, `about.toml`, `about.hbs` | The licences Radar accepts from its crates, and the template for `THIRD-PARTY-LICENSES`. |
 
-Run the tests with `cargo test`. They include tests that drive the whole window with simulated clicks and keys, against canned answers. Other tests read the accessibility tree the way a screen reader does. Four tests talk to the real services (search, seed nodes, GitHub releases) and are skipped by default; run them with `cargo test -- --ignored`.
+Run the tests with `cargo test`. They include tests that drive the whole window with simulated clicks and keys, against canned answers. Other tests read the accessibility tree the way a screen reader does. Four tests talk to the real services (search, seed nodes, GitHub releases) and two time a very large README; they are skipped by default. Run them with `cargo test -- --ignored`.
 
 ## Working offline
 
@@ -246,11 +254,11 @@ Every push and pull request is formatted, linted and tested on Windows, macOS an
 To release, set the version in `Cargo.toml`, merge that, and push the matching tag:
 
 ```sh
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0
+git push origin v0.3.0
 ```
 
-`.github/workflows/release.yml` then checks that the tag is `v` plus the version in `Cargo.toml`, runs the tests, builds the five packages (Windows x64, macOS Apple silicon and Intel, Linux x64 and Arm) and attaches them, with a `SHA256SUMS` file, to a GitHub release with generated notes. If a run fails partway, re-run it: it updates the release that is there instead of failing. A Windows release build fails if the app icon can't be embedded.
+`.github/workflows/release.yml` then checks that the tag is on `main` and is `v` plus the version in `Cargo.toml`, runs the tests, builds the five packages (Windows x64, macOS Apple silicon and Intel, Linux x64 and Arm), starts each built program once, and attaches them to a GitHub release with generated notes, a `SHA256SUMS` file and a build provenance attestation. Each package carries `THIRD-PARTY-LICENSES`. If a run fails partway, re-run it: it updates the release that is there instead of failing. A Windows release build fails if the app icon can't be embedded.
 
 The actions in the workflows are pinned to commit hashes, with their version in a comment, and `cargo-bundle` to a fixed version. Dependabot proposes updates to the actions.
 
