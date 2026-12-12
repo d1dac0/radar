@@ -27,6 +27,8 @@
   "save.saved": "Enregistré dans votre index local",
   "save.removed": "Retiré de votre index local",
   "save.failed": "Impossible d'enregistrer : {error}",
+  "toast.undo": "Annuler",
+  "toast.close": "Fermer",
   "index.damaged": "Votre index enregistré n'a pas pu être lu. Une copie est conservée dans {backup}",
   "index.not_overwritten": "Votre index enregistré {path} n'a pas pu être lu, Radar ne l'écrasera donc pas. Une copie est conservée dans {backup}. Réparez le fichier ou supprimez-le, puis enregistrez à nouveau.",
   "index.busy": "Votre index enregistré a changé plusieurs fois pendant que Radar l'enregistrait. Réessayez.",
@@ -95,6 +97,9 @@
   "idle.text": "Trouvez des dépôts, tickets et correctifs sans rien cloner.",
   "idle.browse": "Parcourir les dépôts récents",
   "idle.suggestion": "Rechercher {query}",
+  "recent.heading": "Recherches récentes",
+  "recent.clear": "Effacer",
+  "recent.clear_name": "Effacer les recherches récentes",
   "welcome.title": "Bienvenue dans Radar",
   "welcome.text": "Radicle est un réseau pair-à-pair pour le code. Les dépôts, tickets et correctifs sont stockés sur les ordinateurs qui les partagent, sans site web central. Radar explore ce réseau pour que vous puissiez lire et enregistrer ce que vous trouvez sans rien installer d'autre.",
   "welcome.dismiss": "Compris",
@@ -178,5 +183,6 @@
   "keys.save": "Enregistrer ou retirer",
   "keys.escape": "Vider le champ, ou fermer",
   "keys.tab": "Passer d'un contrôle à l'autre",
-  "keys.press": "Activer le contrôle qui a le focus"
+  "keys.press": "Activer le contrôle qui a le focus",
+  "keys.undo": "Annuler un retrait"
 }

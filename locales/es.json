@@ -27,6 +27,8 @@
   "save.saved": "Guardado en tu índice local",
   "save.removed": "Quitado de tu índice local",
   "save.failed": "No se pudo guardar: {error}",
+  "toast.undo": "Deshacer",
+  "toast.close": "Cerrar",
   "index.damaged": "No se pudo leer tu índice guardado. Hay una copia en {backup}",
   "index.not_overwritten": "No se pudo leer tu índice guardado {path}, así que Radar no lo sobrescribirá. Hay una copia en {backup}. Arregla el archivo o bórralo y vuelve a guardar.",
   "index.busy": "Tu índice guardado cambió varias veces mientras Radar lo guardaba. Inténtalo de nuevo.",
@@ -95,6 +97,9 @@
   "idle.text": "Encuentra repositorios, issues y parches sin clonar nada.",
   "idle.browse": "Ver los repositorios más recientes",
   "idle.suggestion": "Buscar {query}",
+  "recent.heading": "Búsquedas recientes",
+  "recent.clear": "Borrar",
+  "recent.clear_name": "Borrar las búsquedas recientes",
   "welcome.title": "Te damos la bienvenida a Radar",
   "welcome.text": "Radicle es una red de código entre pares. Los repositorios, issues y parches se guardan en los equipos que los siembran, sin un sitio web central. Radar busca en esa red para que leas y guardes lo que encuentres sin instalar nada más.",
   "welcome.dismiss": "Entendido",
@@ -178,5 +183,6 @@
   "keys.save": "Guardar o quitar",
   "keys.escape": "Vaciar el cuadro, o cerrar",
   "keys.tab": "Moverse entre controles",
-  "keys.press": "Pulsar el control con el foco"
+  "keys.press": "Pulsar el control con el foco",
+  "keys.undo": "Deshacer una eliminación"
 }

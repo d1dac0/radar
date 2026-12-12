@@ -27,6 +27,8 @@
   "save.saved": "已保存到本地索引",
   "save.removed": "已从本地索引中移除",
   "save.failed": "无法保存：{error}",
+  "toast.undo": "撤销",
+  "toast.close": "关闭",
   "index.damaged": "无法读取你保存的索引。副本保存在 {backup}",
   "index.not_overwritten": "无法读取你保存的索引 {path}，因此 Radar 不会覆盖它。副本保存在 {backup}。请修复或删除该文件，然后再保存。",
   "index.busy": "Radar 保存时，你保存的索引一直在变化。请重试。",
@@ -95,6 +97,9 @@
   "idle.text": "查找仓库、议题和补丁，无需克隆任何内容。",
   "idle.browse": "浏览最新仓库",
   "idle.suggestion": "搜索 {query}",
+  "recent.heading": "最近的搜索",
+  "recent.clear": "清除",
+  "recent.clear_name": "清除最近的搜索",
   "welcome.title": "欢迎使用 Radar",
   "welcome.text": "Radicle 是一个点对点的代码网络。仓库、议题和补丁存放在为它们做种的电脑上，没有中心网站。Radar 搜索这个网络，让你无需安装其他软件就能阅读和保存找到的内容。",
   "welcome.dismiss": "知道了",
@@ -178,5 +183,6 @@
   "keys.save": "保存或移除",
   "keys.escape": "清空搜索框或关闭",
   "keys.tab": "在控件之间移动",
-  "keys.press": "按下当前控件"
+  "keys.press": "按下当前控件",
+  "keys.undo": "撤销移除"
 }

@@ -18,14 +18,14 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - Read a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
 - Read the README of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, one block at a time, and links open in the browser. A very long code block, list or table, or a README that isn't Markdown, is drawn in parts of 100 lines, or 50 items or rows, so a selection there reaches one part at a time. A README is cut at 400,000 characters and a description at 20,000, with a note.
 - Copy the RID, the web link or the `rad clone` command with one click.
-- Open any result on app.radicle.xyz.
+- Open any result on app.radicle.xyz, through the seed node that answered for its repository (the first one set, until one has).
 - Select and copy any text in the reading pane. Web addresses in it open in the browser.
 - Keeps working when search is down by asking a seed node instead. See [below](#when-the-search-service-is-down).
 - Use it with the keyboard alone. Every control is reachable with Tab. Screen readers get names, states and the text of each result and of the reading pane; see [accessibility](docs/accessibility.md).
 - Light or dark, following your system setting, or the one you pick in **Settings**.
 - A **Settings** panel (the sliders button at the bottom of the sidebar) for the theme, the language and the update check, with a button that opens the log folder and a list of every keyboard shortcut. Icon buttons and text cut short show their full text when the pointer rests on them.
 - Remembers the window's size and position.
-- Save results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
+- Save results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved. Opening **Saved** reads the file again, so what rad-meta saved shows up, and a saved repository's name, description and date are brought up to date when you open it. **Undo** under "Removed" puts a removed result back. Messages about a problem stay until you close them.
 - Says when a newer version is out, with a link to it. The sidebar shows the version you have.
 - Explains itself the first time, with a short welcome and a way to browse the latest repositories.
 
@@ -102,12 +102,14 @@ Platform notes:
 | `Ctrl C` / `Ctrl A` | Copy, or select all, in the reading pane or the search box |
 | `Enter` | Search now, without waiting for the pause |
 | `Up` / `Down` | Move through the results. With a screen reader, Tab to the list first so each result is read out. In the open language list, move between the languages; in the settings, between the controls. |
+| `Up` in the empty search box | Bring back your recent searches, newest first. Keep pressing `Up` for older ones; `Down` moves into the results. |
 | `Page Up` / `Page Down` | Scroll the reading pane by a page, also from the search box |
 | `Home` / `End` | Scroll the reading pane to its top or its end. In the search box they move the cursor instead. |
 | `Space` / `Shift Space` | Scroll the reading pane down or up by a page, when the pane or the results list has the keyboard |
 | `Ctrl O` | Open the selected result in the browser |
 | `Ctrl D` | Save or remove the selected result |
-| `Esc` | In the search box, clear it. Otherwise close the settings, the language list, or the reading pane. |
+| `Ctrl Z` | Undo a removal while its message is on screen |
+| `Esc` | In the search box, clear it. Otherwise close the settings, the language list, a message about a problem, or the reading pane. |
 | `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list, the start screen's suggestions, the reading pane and its buttons. While the settings are open, Tab goes round their controls only. |
 | `Enter` or `Space` | Press the focused control |
 
@@ -139,6 +141,7 @@ Radar needs no configuration. These environment variables change its defaults:
 | `RADAR_LANG` | `en`, `zh`, `es`, `fr` or `pt`, in place of the language picked in Radar or the system's. | The picked language, then the system's |
 | `RAD_HOME` | Where Radicle keeps its files; Radar reads `storage` in it to mark what you already have. `rad` reads the same variable. | `~/.radicle` |
 | `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version, whatever Settings says. | On, unless turned off in Settings |
+| `RADAR_HISTORY` | `off` stops Radar remembering your searches. A list kept from before is still shown, so you can clear it, and is not deleted unless you click **Clear**. | On |
 | `RADAR_SMOOTH_SCROLL` | `off` makes the mouse wheel and the scroll keys jump to the new place at once, instead of gliding there. | On |
 | `HTTPS_PROXY`, `HTTP_PROXY` | The proxy for `https://` and for `http://` addresses, such as `http://proxy.example:3128`. `ALL_PROXY` stands in for either when it is not set. Lower-case names work too. | No proxy |
 | `NO_PROXY` | Hosts reached without the proxy, separated by commas. `example.org` also covers its subdomains; `*` covers every host. | None |
@@ -156,6 +159,7 @@ Radar keeps these files. "Config" and "local data" are your system's folders: on
 | `radar/welcomed` in config | Marks that the first-start welcome was shown. |
 | `radar/language` in config | The language picked in Radar, such as `es`. |
 | `radar/theme` in config | The theme picked in Settings: `system`, `light` or `dark`. |
+| `radar/recent.json` in config | Your last 10 searches that found something, newest first, shown on the start screen. **Clear** on the start screen deletes the file; `RADAR_HISTORY=off` keeps Radar from writing it. |
 | `radar/radar.log` in local data | Warnings and errors, and the reason and place of a crash. It starts again past 1 MB, keeping one older copy (`radar.log.1`). It holds no search text, so you can attach its last lines to a bug report. |
 | `radar/crashed` in local data | Left by a crash, so the next start says once that Radar closed unexpectedly and where the log is. Removed when that is shown. |
 
@@ -184,7 +188,7 @@ Everything that leaves your computer, and where it goes:
 - **One request a day to `api.github.com`**, asking for Radar's latest release. You can turn it off (see above).
 - **The user agent `radar/<version>`**, such as `radar/0.1.0`, with each of these requests. Nothing else identifies you or your computer.
 
-There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. A link whose text names one site but opens another, such as `github.com` leading elsewhere, asks first. Characters that hide or reorder text, such as a right-to-left override, are removed from names, titles, descriptions and READMEs before they are shown. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
+Your recent searches stay on this computer, in `radar/recent.json`; they are never sent anywhere. There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. A link whose text names one site but opens another, such as `github.com` leading elsewhere, asks first. Characters that hide or reorder text, such as a right-to-left override, are removed from names, titles, descriptions and READMEs before they are shown. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
 
 ## Project layout
 
@@ -197,6 +201,7 @@ There is no telemetry. READMEs load no pictures: an image shows as a link, and a
 | `src/local_node.rs` | A local Radicle install: which repositories it has, and cloning with `rad`. |
 | `src/i18n.rs` | The languages: picking one at start, and looking up each text in `locales/`. |
 | `src/updates.rs` | The daily check for a newer release. |
+| `src/recent.rs` | The recent searches the start screen offers again. |
 | `src/net.rs` | The shared HTTP connections: the proxy, the trusted certificates, and error text without addresses. |
 | `src/log.rs` | The log file of warnings and errors. |
 | `src/crash.rs` | Writes a crash to the log and tells the next start about it. |
