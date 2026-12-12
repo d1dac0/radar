@@ -18,6 +18,7 @@ use crate::i18n::{self, t, tn};
 use crate::log;
 use crate::markdown;
 use crate::selectable_text::SelectableText;
+use crate::smooth_scroll::{self, SmoothScroll};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
 use crate::updates;
@@ -336,6 +337,14 @@ pub struct Radar {
     pane_end: Option<gpui::Pixels>,
     /// The result the pane's scroll belongs to.
     scrolled_for: Option<String>,
+    /// Whether the wheel and the scroll keys glide (`RADAR_SMOOTH_SCROLL`).
+    smooth: bool,
+    /// The reading pane's glide and the results list's.
+    pane_smooth: SmoothScroll,
+    list_smooth: SmoothScroll,
+    /// Where the pane and the list were when the last wheel or touchpad
+    /// event came, before gpui's own handlers moved them.
+    wheel_from: Rc<std::cell::Cell<(gpui::Pixels, gpui::Pixels)>>,
     /// The reading pane itself, a tab stop, so Space can scroll it.
     detail_focus: gpui::FocusHandle,
     /// The results list, where Space scrolls the reading pane too.
@@ -451,6 +460,10 @@ impl Radar {
             detail_scroll: gpui::ScrollHandle::new(),
             pane_end: None,
             scrolled_for: None,
+            smooth: smooth_scroll::enabled(),
+            pane_smooth: SmoothScroll::default(),
+            list_smooth: SmoothScroll::default(),
+            wheel_from: Rc::default(),
             detail_focus: tab_stop(cx),
             list_focus: tab_stop(cx),
             language_button,
@@ -1040,6 +1053,7 @@ impl Radar {
         let open = key.as_ref().map(|(index_key, _, _)| index_key.clone());
         if open != self.scrolled_for {
             self.detail_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.pane_smooth.stop();
             self.pane_end = None;
             self.scrolled_for = open;
         }
@@ -1369,7 +1383,10 @@ impl Radar {
             elapsed: self.elapsed,
             notice: self.notice.clone(),
             fallback_node: self.fallback_node.clone(),
-            scroll: std::mem::replace(&mut self.scroll, UniformListScrollHandle::new()),
+            scroll: {
+                self.list_smooth.stop();
+                std::mem::replace(&mut self.scroll, UniformListScrollHandle::new())
+            },
             taken: Instant::now(),
         })
     }
@@ -1435,6 +1452,7 @@ impl Radar {
     fn set_results(&mut self, results: Vec<SearchResult>) {
         self.results = results;
         self.results_version += 1;
+        self.list_smooth.stop();
         self.rows.clear();
         self.listing.replace(None);
     }
@@ -1517,8 +1535,97 @@ impl Radar {
             None => 0,
         };
         self.selected = Some(visible[next]);
-        self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        if !self.reveal_smoothly(next, visible.len(), cx) {
+            self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        }
         cx.notify();
+    }
+
+    /// Whether scrolling glides just now: not when turned off, nor when the
+    /// system asks for less motion (as far as gpui reports it).
+    fn smooth_on(&self, cx: &App) -> bool {
+        self.smooth && !cx.reduce_motion()
+    }
+
+    /// Glides the list to bring row `ix` of `count` into view, the way
+    /// `scroll_to_item` would jump it there. False when it can't: gliding
+    /// is off, or the list has not been laid out yet.
+    fn reveal_smoothly(&mut self, ix: usize, count: usize, cx: &mut Context<Self>) -> bool {
+        if !self.smooth_on(cx) || count == 0 {
+            return false;
+        }
+        let (handle, size) = {
+            let state = self.scroll.0.borrow();
+            (state.base_handle.clone(), state.last_item_size)
+        };
+        let Some(size) = size.filter(|size| size.contents.height > px(0.)) else {
+            return false;
+        };
+        let row = size.contents.height / count as f32;
+        let at = handle.offset().y;
+        let from = self.list_smooth.target().unwrap_or(at);
+        let to = smooth_scroll::reveal(from, ix, count, row, size.item.height);
+        if to != from {
+            let lowest = -handle.max_offset().y;
+            let now = cx.background_executor().now();
+            self.list_smooth.glide(at, to, lowest, now);
+        }
+        true
+    }
+
+    /// A wheel or touchpad event over the list (`list`) or the pane, after
+    /// gpui's own handler has moved it: a wheel notch glides instead.
+    fn wheel(&mut self, list: bool, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        // A touchpad sends exact distances, and follows the fingers as it is.
+        let notch = !event.delta.precise() && self.smooth_on(cx);
+        let now = cx.background_executor().now();
+        let (pane_from, list_from) = self.wheel_from.get();
+        let started = if list {
+            let handle = self.scroll.0.borrow().base_handle.clone();
+            self.list_smooth.on_wheel(&handle, list_from, notch, now)
+        } else {
+            self.pane_smooth
+                .on_wheel(&self.detail_scroll, pane_from, notch, now)
+        };
+        if started {
+            cx.notify();
+        }
+    }
+
+    /// Notes where the pane and the list are when a wheel or touchpad event
+    /// comes, before gpui's own handlers move them (this runs first, in the
+    /// capture phase), so a notch can be taken back and glided instead.
+    fn wheel_watch(&self) -> impl IntoElement {
+        let pane = self.detail_scroll.clone();
+        let list = self.scroll.0.borrow().base_handle.clone();
+        let from = self.wheel_from.clone();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, _| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        from.set((pane.offset().y, list.offset().y));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// Moves the gliding views on a frame, and asks for the next frame only
+    /// while one still moves.
+    fn step_glides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pane_smooth.is_moving() && !self.list_smooth.is_moving() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let list = self.scroll.0.borrow().base_handle.clone();
+        let pane = self.pane_smooth.step_handle(&self.detail_scroll, now);
+        let list = self.list_smooth.step_handle(&list, now);
+        if pane || list {
+            window.request_animation_frame();
+        }
     }
 
     /// Moves the reading pane by a page, or to its top or end.
@@ -1530,14 +1637,21 @@ impl Radar {
         let offset = handle.offset();
         let most = handle.max_offset().y.max(px(0.));
         let page = (handle.bounds().size.height - px(PAGE_OVERLAP)).max(px(PAGE_OVERLAP));
+        // Pages in a row add up while the pane glides.
+        let from = self.pane_smooth.target().unwrap_or(offset.y);
         let y = match how {
-            PaneScroll::PageDown => offset.y - page,
-            PaneScroll::PageUp => offset.y + page,
+            PaneScroll::PageDown => from - page,
+            PaneScroll::PageUp => from + page,
             PaneScroll::Top => px(0.),
             PaneScroll::End => -most,
         }
         .clamp(-most, px(0.));
-        handle.set_offset(gpui::point(offset.x, y));
+        if self.smooth_on(cx) {
+            let now = cx.background_executor().now();
+            self.pane_smooth.glide(offset.y, y, -most, now);
+        } else {
+            handle.set_offset(gpui::point(offset.x, y));
+        }
         self.pane_end = matches!(how, PaneScroll::End).then_some(y);
         cx.notify();
     }
@@ -1548,6 +1662,15 @@ impl Radar {
         let Some(at) = self.pane_end else {
             return;
         };
+        if self.pane_smooth.target() == Some(at) {
+            // Still gliding to the end, which may have moved on.
+            let end = -self.detail_scroll.max_offset().y.max(px(0.));
+            if end != at {
+                self.pane_smooth.retarget(end);
+                self.pane_end = Some(end);
+            }
+            return;
+        }
         let offset = self.detail_scroll.offset();
         if offset.y != at {
             // Scrolled by the wheel or a key since.
@@ -1997,6 +2120,7 @@ impl Radar {
                     .flex_1()
                     .px_2()
                     .track_scroll(&self.scroll)
+                    .on_scroll(cx.listener(|this, event, _, cx| this.wheel(true, event, cx)))
                 })
                 .into_any_element(),
         };
@@ -2784,6 +2908,7 @@ impl Radar {
                 .track_focus(&self.detail_focus)
                 .control(Role::Region, t!("pane.reading"))
                 .track_scroll(&self.detail_scroll)
+                .on_scroll(cx.listener(|this, event, _, cx| this.wheel(false, event, cx)))
                 .flex_1()
                 .overflow_y_scroll()
                 .px(px(36.))
@@ -3029,6 +3154,7 @@ impl Render for Radar {
 
         self.sync_detail(window, cx);
         self.keep_pane_at_end();
+        self.step_glides(window, cx);
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
@@ -3036,6 +3162,7 @@ impl Render for Radar {
         div()
             .key_context("Radar")
             .track_focus(&self.focus)
+            .child(self.wheel_watch())
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
                 if !this.move_in_language_menu(1, window, cx) {
                     this.move_selection(1, cx)
@@ -5647,5 +5774,262 @@ mod ui_tests {
             .advance_clock(INDEX_WARNING_TIME + Duration::from_millis(50));
         cx.run_until_parked();
         assert!(view.read_with(cx, |this, _| this.toast.is_none()));
+    }
+
+    /// Turns gliding on, as it is outside tests.
+    fn glide_on(view: &Entity<Radar>, cx: &mut VisualTestContext) {
+        view.update(cx, |this, _| this.smooth = true);
+    }
+
+    /// Draws the next frame 16 ms on, as the screen would. Gives how many
+    /// frame requests it answered: none when nothing moves.
+    fn next_frame(cx: &mut VisualTestContext) -> usize {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let asked = cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        asked
+    }
+
+    /// Nothing glides, and after what the last draw left, no frame is
+    /// asked for.
+    fn at_rest(view: &Entity<Radar>, cx: &mut VisualTestContext) {
+        view.read_with(cx, |this, _| {
+            assert!(!this.pane_smooth.is_moving() && !this.list_smooth.is_moving());
+        });
+        next_frame(cx);
+        assert_eq!(next_frame(cx), 0, "a frame asked for at rest");
+    }
+
+    /// Draws frames until nothing moves, with each frame's offset; checks
+    /// that at rest no more frames are asked for.
+    fn glide_to_rest(
+        view: &Entity<Radar>,
+        cx: &mut VisualTestContext,
+        offset: impl Fn(&Entity<Radar>, &mut VisualTestContext) -> Pixels,
+    ) -> Vec<Pixels> {
+        let mut seen = Vec::new();
+        let moving = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                this.pane_smooth.is_moving() || this.list_smooth.is_moving()
+            })
+        };
+        for _ in 0..60 {
+            if !moving(view, cx) {
+                let rest = offset(view, cx);
+                at_rest(view, cx);
+                assert_eq!(offset(view, cx), rest);
+                return seen;
+            }
+            next_frame(cx);
+            seen.push(offset(view, cx));
+        }
+        panic!("still moving after 60 frames: {seen:?}");
+    }
+
+    fn list_offset(view: &Entity<Radar>, cx: &mut VisualTestContext) -> Pixels {
+        view.read_with(cx, |this, _| this.scroll.0.borrow().base_handle.offset().y)
+    }
+
+    /// Turns the mouse wheel by `lines` (negative is down) over `name`.
+    fn wheel(name: &'static str, lines: f32, cx: &mut VisualTestContext) {
+        let position = cx.debug_bounds(name).unwrap().center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., lines)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    fn long_readme() -> Backend {
+        with_readme("A paragraph of the README.\n\n".repeat(120))
+    }
+
+    /// From one offset to the next, always the same way and never still.
+    fn steady(seen: &[Pixels]) -> bool {
+        seen.windows(2).all(|pair| pair[1] < pair[0])
+    }
+
+    #[gpui::test]
+    fn a_wheel_notch_glides_the_pane_to_where_the_jump_would_go(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        // Turned off, as with RADAR_SMOOTH_SCROLL=off: one jump, no frames.
+        wheel("detail", -3., cx);
+        let jump = pane_offset(&view, cx);
+        assert!(jump < px(0.), "{jump:?}");
+        at_rest(&view, cx);
+
+        view.update(cx, |this, _| {
+            this.detail_scroll.set_offset(gpui::point(px(0.), px(0.)))
+        });
+        settle(cx);
+        glide_on(&view, cx);
+        wheel("detail", -3., cx);
+        assert_eq!(pane_offset(&view, cx), px(0.), "jumped at once");
+        let seen = glide_to_rest(&view, cx, pane_offset);
+        assert!(seen.len() >= 6, "{seen:?}");
+        assert!(steady(&seen), "{seen:?}");
+        assert_eq!(seen.last(), Some(&jump));
+    }
+
+    #[gpui::test]
+    fn wheel_notches_in_a_row_add_up_and_stop_at_the_ends(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        // How far one notch jumps with gliding off.
+        wheel("detail", -3., cx);
+        let notch = -pane_offset(&view, cx);
+        wheel("detail", 3., cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        glide_on(&view, cx);
+        // At the top, a notch up goes nowhere and asks for no frames.
+        wheel("detail", 3., cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        at_rest(&view, cx);
+
+        // Three notches, each before the last has ended.
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            wheel("detail", -3., cx);
+            next_frame(cx);
+            seen.push(pane_offset(&view, cx));
+        }
+        seen.extend(glide_to_rest(&view, cx, pane_offset));
+        assert!(steady(&seen), "{seen:?}");
+        assert_eq!(seen.last(), Some(&(-notch * 3.)));
+
+        // At the end, a notch down goes nowhere either.
+        focus_pane(&view, cx);
+        view.update(cx, |this, _| this.smooth = false);
+        // The README is laid out as it comes into view, so its end can move
+        // on once reached.
+        for _ in 0..5 {
+            cx.simulate_keystrokes("end");
+            settle(cx);
+        }
+        glide_on(&view, cx);
+        let end = pane_end(&view, cx);
+        assert_eq!(pane_offset(&view, cx), end);
+        wheel("detail", -3., cx);
+        assert_eq!(pane_offset(&view, cx), end);
+        at_rest(&view, cx);
+        assert_eq!(pane_offset(&view, cx), end);
+    }
+
+    #[gpui::test]
+    fn a_touchpad_moves_the_pane_at_once(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        glide_on(&view, cx);
+        let position = cx.debug_bounds("detail").unwrap().center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-37.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(pane_offset(&view, cx), px(-37.));
+        at_rest(&view, cx);
+        assert_eq!(pane_offset(&view, cx), px(-37.));
+    }
+
+    #[gpui::test]
+    fn the_scroll_keys_glide_the_pane(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        let page = cx.debug_bounds("detail").unwrap().size.height - px(PAGE_OVERLAP);
+        glide_on(&view, cx);
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        let seen = glide_to_rest(&view, cx, pane_offset);
+        assert!(seen.len() >= 6 && steady(&seen), "{seen:?}");
+        assert_eq!(seen.last(), Some(&-page));
+
+        // Two pages in a row go two pages on.
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        next_frame(cx);
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        glide_to_rest(&view, cx, pane_offset);
+        assert_eq!(pane_offset(&view, cx), -page * 3.);
+
+        // End, Home and Space on the pane glide too.
+        focus_pane(&view, cx);
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert_eq!(pane_offset(&view, cx), -page * 3.);
+        glide_to_rest(&view, cx, pane_offset);
+        assert_eq!(pane_offset(&view, cx), pane_end(&view, cx));
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        glide_to_rest(&view, cx, pane_offset);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        glide_to_rest(&view, cx, pane_offset);
+        assert_eq!(pane_offset(&view, cx), -page);
+    }
+
+    #[gpui::test]
+    fn another_result_opens_at_the_top_with_no_motion_left(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        glide_on(&view, cx);
+        wheel("detail", -3., cx);
+        wheel("detail", -3., cx);
+        next_frame(cx);
+        assert!(pane_offset(&view, cx) < px(0.));
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        at_rest(&view, cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+    }
+
+    #[gpui::test]
+    fn the_result_list_glides_with_the_wheel_and_the_arrows(cx: &mut TestAppContext) {
+        let (backend, _) = counting(200, &Arc::new(AtomicBool::new(true)));
+        let (view, cx) = open("alpha", backend, cx);
+        wheel("results", -3., cx);
+        let notch = -list_offset(&view, cx);
+        assert!(notch > px(0.));
+        wheel("results", 3., cx);
+        assert_eq!(list_offset(&view, cx), px(0.));
+        glide_on(&view, cx);
+        wheel("results", -3., cx);
+        assert_eq!(list_offset(&view, cx), px(0.), "jumped at once");
+        let seen = glide_to_rest(&view, cx, list_offset);
+        assert!(seen.len() >= 6 && steady(&seen), "{seen:?}");
+        assert_eq!(seen.last(), Some(&-notch));
+        wheel("results", 3., cx);
+        glide_to_rest(&view, cx, list_offset);
+        assert_eq!(list_offset(&view, cx), px(0.));
+
+        // Down past the bottom of the view glides the list along.
+        focus_list(&view, cx);
+        let mut moved = Vec::new();
+        for _ in 0..40 {
+            cx.simulate_keystrokes("down");
+            cx.run_until_parked();
+            moved.extend(glide_to_rest(&view, cx, list_offset));
+        }
+        assert!(moved.len() > 6 && steady(&moved), "{moved:?}");
+        // The selected row ends in view: gpui's own jump to it has nothing to do.
+        let (offset, selected) = view.read_with(cx, |this, _| {
+            (this.scroll.0.borrow().base_handle.offset().y, this.selected)
+        });
+        assert_eq!(selected, Some(40));
+        view.update(cx, |this, _| {
+            this.scroll.scroll_to_item(40, ScrollStrategy::Nearest)
+        });
+        settle(cx);
+        assert_eq!(list_offset(&view, cx), offset);
+        // Up past the top of the view glides it back.
+        for _ in 0..40 {
+            cx.simulate_keystrokes("up");
+            cx.run_until_parked();
+            glide_to_rest(&view, cx, list_offset);
+        }
+        assert_eq!(list_offset(&view, cx), px(0.));
     }
 }
