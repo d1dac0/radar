@@ -138,6 +138,13 @@ const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
 const SEARCH_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
 /// How much of the last page stays in view after Page Down or Page Up.
 const PAGE_OVERLAP: f32 = 48.;
+/// Recently updated fetches the last commit date of this many of the most
+/// seeded repositories, one request each.
+const DATED: usize = 30;
+/// How long a fetched commit date is used before it is asked for again.
+const DATE_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// The most sort choices a list offers, for the menu's focus handles.
+const SORT_CHOICES: usize = 6;
 /// A search that only grows or shrinks the one just remembered, within this
 /// long, takes its place in the recent searches: typing "hea", then
 /// "heartwood", leaves one entry.
@@ -146,6 +153,8 @@ const RECENT_REFINE_TIME: Duration = Duration::from_secs(30);
 type SearchFn = dyn Fn(&str) -> Result<Vec<SearchResult>, api::SearchError> + Send + Sync;
 type FallbackFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
 type DetailFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::RepoDetail> + Send + Sync;
+type SeedListFn = dyn Fn(&api::Cancel) -> anyhow::Result<api::SeedList> + Send + Sync;
+type LastCommitFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<Option<i64>> + Send + Sync;
 type ReleaseFn = dyn Fn() -> anyhow::Result<updates::Release> + Send + Sync;
 type LocalReposFn = dyn Fn() -> std::collections::HashSet<String> + Send + Sync;
 type CloneFn = dyn Fn(&str, &std::path::Path, &api::Cancel) -> anyhow::Result<std::path::PathBuf>
@@ -160,6 +169,12 @@ pub struct Backend {
     pub fallback: Arc<FallbackFn>,
     /// Counts, delegate names and README for one repository.
     pub detail: Arc<DetailFn>,
+    /// A seed node's repositories, most seeded first.
+    pub most_seeded: Arc<SeedListFn>,
+    /// The repositories a seed node's operator pinned.
+    pub featured: Arc<SeedListFn>,
+    /// When a repository last had a commit, for the Recently updated sort.
+    pub last_commit: Arc<LastCommitFn>,
     pub index_path: std::path::PathBuf,
     /// The latest published release of Radar.
     pub latest_release: Arc<ReleaseFn>,
@@ -172,6 +187,11 @@ pub struct Backend {
     /// Where the reading pane's text size is kept. `None` keeps it for this
     /// run only.
     pub text_size_path: Option<std::path::PathBuf>,
+    /// Where the picked theme is kept. `None` keeps it for this run only.
+    pub theme_path: Option<std::path::PathBuf>,
+    /// The folder the log is written to, opened from the settings. `None`
+    /// when there is none.
+    pub log_dir: Option<std::path::PathBuf>,
     /// Where the recent searches are kept. `None` remembers none.
     pub recent_path: Option<std::path::PathBuf>,
     /// False with `RADAR_HISTORY=off`: no search is added to the list. A
@@ -191,12 +211,17 @@ impl Backend {
             search: Arc::new(api::query),
             fallback: Arc::new(api::seed_search),
             detail: Arc::new(api::repo_detail),
+            most_seeded: Arc::new(api::most_seeded),
+            featured: Arc::new(api::featured),
+            last_commit: Arc::new(api::last_commit),
             index_path: LocalIndex::path(),
             latest_release: Arc::new(updates::latest_release),
             updates_path: updates::state_path(),
             welcome_path: dirs::config_dir().map(|dir| dir.join("radar").join("welcomed")),
             language_path: i18n::setting_path(),
             text_size_path: dirs::config_dir().map(|dir| dir.join("radar").join("text-size")),
+            theme_path: theme::setting_path(),
+            log_dir: log::path().and_then(|path| path.parent().map(std::path::Path::to_path_buf)),
             recent_path: recent::path(),
             keep_history: !recent::turned_off_by_env(),
             local_repos: Arc::new(crate::local_node::local_repos),
@@ -219,6 +244,68 @@ enum View {
     Latest(Kind),
     /// Items kept in the local index.
     Saved,
+    /// A seed node's repositories, most seeded first.
+    MostSeeded,
+    /// The repositories a seed node's operator pinned.
+    Featured,
+}
+
+impl View {
+    /// The views listed from a seed node alone, the same whether or not
+    /// the search service is up.
+    fn is_seed_list(self) -> bool {
+        matches!(self, View::MostSeeded | View::Featured)
+    }
+}
+
+/// How the result list is ordered. Sorting orders what is loaded; it asks
+/// for nothing, except Recently updated (see `DATED`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sort {
+    /// As the source gave it: best match, newest, saved order, the
+    /// operator's order.
+    Default,
+    Seeders,
+    Issues,
+    Patches,
+    Name,
+    /// The last commit first. Most seeded only.
+    Updated,
+}
+
+impl Sort {
+    fn label(self, view: View) -> String {
+        match self {
+            Sort::Default => match view {
+                View::Search => t!("sort.best_match"),
+                View::Latest(_) => t!("sort.newest"),
+                View::Saved => t!("sort.saved"),
+                View::Featured => t!("sort.pinned"),
+                View::MostSeeded => t!("sort.seeders"),
+            },
+            Sort::Seeders => t!("sort.seeders"),
+            Sort::Issues => t!("sort.issues"),
+            Sort::Patches => t!("sort.patches"),
+            Sort::Name => t!("sort.name"),
+            Sort::Updated => t!("sort.updated"),
+        }
+    }
+}
+
+/// The last commit dates fetched for Recently updated, by RID.
+#[derive(Clone, Copy)]
+struct CommitDate {
+    /// `None` when the history held no commit.
+    time: Option<i64>,
+    fetched: Instant,
+}
+
+/// What the seed node said about the Most seeded or Featured list on screen.
+#[derive(Clone, Debug)]
+struct SeedListInfo {
+    node: String,
+    /// False when the node did not answer most seeded first.
+    ordered: bool,
 }
 
 /// How much room the fallback notice takes.
@@ -284,6 +371,8 @@ enum SearchFailure {
         down: Option<String>,
         detail: String,
     },
+    /// No seed node gave the Most seeded or Featured list.
+    SeedList(String),
 }
 
 impl SearchFailure {
@@ -299,6 +388,7 @@ impl SearchFailure {
                 down: error,
                 detail,
             } => t!("fallback.no_answer", error = down(error), detail = detail),
+            SearchFailure::SeedList(detail) => t!("seeds.failed", detail = detail),
         }
     }
 }
@@ -494,6 +584,41 @@ pub struct Radar {
     language_button: gpui::FocusHandle,
     language_items: Vec<gpui::FocusHandle>,
     _language_blur: Vec<Subscription>,
+    /// The settings panel is open.
+    settings_open: bool,
+    /// The sidebar's Settings button: the keyboard comes back to it when
+    /// the panel closes.
+    settings_button: gpui::FocusHandle,
+    /// The panel's controls.
+    settings_focus: SettingsFocus,
+    /// Whether the daily check for new versions is on, as the update file
+    /// says once it is read.
+    update_check_on: bool,
+    /// What environment variables set, which the panel can't change.
+    overrides: Overrides,
+    /// The last write of a setting. The next one waits for it, so the file
+    /// ends with the last choice.
+    settings_write: Option<gpui::Task<()>>,
+    /// The sort chosen in each view, for this run. A view not in here uses
+    /// its default.
+    sorts: Vec<(View, Sort)>,
+    /// The sort list under the list's sort button is open.
+    sort_menu: bool,
+    /// The sort button and the choices: the list closes when focus leaves
+    /// them.
+    sort_button: gpui::FocusHandle,
+    sort_items: Vec<gpui::FocusHandle>,
+    _sort_blur: Vec<Subscription>,
+    /// Which node gave the Most seeded or Featured list on screen.
+    seed_list: Option<SeedListInfo>,
+    /// Last commit dates for Recently updated, by RID, kept for a day.
+    commit_dates: std::collections::HashMap<String, CommitDate>,
+    /// Stops the dates being fetched when the view or the sort changes.
+    dates_cancel: api::Cancel,
+    /// Dates are being fetched; the list is sorted by them once all are in.
+    dates_loading: bool,
+    /// Bumped when a round of dates is in, so the list is sorted again.
+    dates_version: u64,
     _input_events: Subscription,
     _appearance: Subscription,
     _activation: gpui::Subscription,
@@ -550,6 +675,29 @@ impl Radar {
                         this.language_menu = false;
                         // Focus moves are reported while a frame is drawn:
                         // the list goes in the next one.
+                        cx.defer_in(window, |_, _, cx| cx.notify());
+                    }
+                })
+            })
+            .collect();
+        let settings_focus = SettingsFocus {
+            theme: theme::Choice::ALL.iter().map(|_| tab_stop(cx)).collect(),
+            language: i18n::Lang::ALL.iter().map(|_| tab_stop(cx)).collect(),
+            updates: tab_stop(cx),
+            log: tab_stop(cx),
+            close: tab_stop(cx),
+        };
+        let sort_button = tab_stop(cx);
+        let sort_items: Vec<_> = (0..SORT_CHOICES).map(|_| tab_stop(cx)).collect();
+        // The sort list closes the same way.
+        let sort_blur = std::iter::once(&sort_button)
+            .chain(&sort_items)
+            .map(|handle| {
+                cx.on_blur(handle, window, |this: &mut Self, window, cx| {
+                    let inside = this.sort_button.is_focused(window)
+                        || this.sort_items.iter().any(|item| item.is_focused(window));
+                    if this.sort_menu && !inside {
+                        this.sort_menu = false;
                         cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 })
@@ -632,6 +780,22 @@ impl Radar {
             language_button,
             language_items,
             _language_blur: language_blur,
+            settings_open: false,
+            settings_button: tab_stop(cx),
+            settings_focus,
+            update_check_on: true,
+            overrides: Overrides::from_env(),
+            settings_write: None,
+            sorts: Vec::new(),
+            sort_menu: false,
+            sort_button,
+            sort_items,
+            _sort_blur: sort_blur,
+            seed_list: None,
+            commit_dates: std::collections::HashMap::new(),
+            dates_cancel: api::Cancel::default(),
+            dates_loading: false,
+            dates_version: 0,
             _input_events: input_events,
             _appearance: appearance,
             _activation: activation,
@@ -891,13 +1055,12 @@ impl Radar {
     fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
         i18n::set(lang);
         self.language_menu = false;
-        if let Some(path) = &self.backend.language_path
-            && let Err(error) = i18n::save_setting(path, lang)
-        {
-            log::error(format!(
-                "Could not save the language to {}: {error}",
-                path.display()
-            ));
+        if let Some(path) = self.backend.language_path.clone() {
+            self.write_setting(cx, move || {
+                i18n::save_setting(&path, lang).map_err(|error| {
+                    format!("Could not save the language to {}: {error}", path.display())
+                })
+            });
         }
         self.update_placeholder(cx);
         // The description and the README hold texts of their own (a picture
@@ -919,6 +1082,8 @@ impl Radar {
             View::Latest(Kind::Repo) => t!("search.filter_latest_repos"),
             View::Latest(Kind::Issue) => t!("search.filter_latest_issues"),
             View::Latest(Kind::Patch) => t!("search.filter_latest_patches"),
+            View::MostSeeded => t!("search.filter_most_seeded"),
+            View::Featured => t!("search.filter_featured"),
         }
     }
 
@@ -1042,6 +1207,125 @@ impl Radar {
                         }))
                 })),
         )
+    }
+
+    // --- Settings ---
+
+    /// Writes a setting off the interface thread, once the write before it
+    /// is done, and logs a failure.
+    fn write_setting(
+        &mut self,
+        cx: &mut Context<Self>,
+        write: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        let previous = self.settings_write.take();
+        self.settings_write = Some(cx.background_spawn(async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            if let Err(error) = write() {
+                log::error(error);
+            }
+        }));
+    }
+
+    /// Uses `choice` from now on, and remembers it.
+    fn set_theme(&mut self, choice: theme::Choice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overrides.theme.is_some() {
+            return;
+        }
+        theme::set_choice(choice);
+        self.follow_appearance(window, cx);
+        if let Some(path) = self.backend.theme_path.clone() {
+            self.write_setting(cx, move || {
+                theme::save_setting(&path, choice).map_err(|error| {
+                    format!("Could not save the theme to {}: {error}", path.display())
+                })
+            });
+        }
+    }
+
+    /// Opens the folder the log is written to, making it first if nothing
+    /// has been logged yet.
+    fn open_log_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.backend.log_dir.clone() else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let made = cx
+                .background_spawn({
+                    let dir = dir.clone();
+                    async move { std::fs::create_dir_all(&dir) }
+                })
+                .await;
+            if let Err(error) = made {
+                log::error(format!("Could not make {}: {error}", dir.display()));
+            }
+            cx.update(|cx| cx.open_with_system(&dir));
+        })
+        .detach();
+    }
+
+    /// The panel's controls that take the keyboard, in Tab order. Settings
+    /// an environment variable holds are not among them.
+    fn settings_stops(&self) -> Vec<&gpui::FocusHandle> {
+        let focus = &self.settings_focus;
+        let mut stops = Vec::new();
+        if self.overrides.theme.is_none() {
+            stops.extend(&focus.theme);
+        }
+        stops.extend(&focus.language);
+        if self.update_check_changeable() {
+            stops.push(&focus.updates);
+        }
+        if self.backend.log_dir.is_some() {
+            stops.push(&focus.log);
+        }
+        stops.push(&focus.close);
+        stops
+    }
+
+    fn update_check_changeable(&self) -> bool {
+        !self.overrides.updates_off && self.backend.updates_path.is_some()
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.language_menu = false;
+        // The keyboard starts on the theme in use, or the first control.
+        let first = match self.overrides.theme {
+            None => {
+                let ix = theme::Choice::ALL
+                    .iter()
+                    .position(|choice| *choice == theme::choice())
+                    .unwrap_or(0);
+                self.settings_focus.theme[ix].clone()
+            }
+            Some(_) => self.settings_stops()[0].clone(),
+        };
+        window.focus(&first, cx);
+        cx.notify();
+    }
+
+    /// Closes the panel and gives the keyboard back to the Settings button.
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        window.focus(&self.settings_button, cx);
+        cx.notify();
+    }
+
+    /// Tab, Shift Tab, Up and Down while the panel is open: the keyboard
+    /// moves between its controls and does not leave it.
+    fn move_in_settings(&mut self, step: isize, window: &mut Window, cx: &mut App) {
+        let stops = self.settings_stops();
+        let count = stops.len() as isize;
+        let next = match stops.iter().position(|stop| stop.is_focused(window)) {
+            Some(current) => (current as isize + step).rem_euclid(count) as usize,
+            None if step < 0 => stops.len() - 1,
+            None => 0,
+        };
+        let next = stops[next].clone();
+        window.focus(&next, cx);
     }
 
     fn first_start(marker: Option<&std::path::Path>) -> bool {
@@ -1187,6 +1471,7 @@ impl Radar {
     /// A failed check says nothing and is tried again at the next start.
     fn check_for_update(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.backend.updates_path.clone() else {
+            self.update_check_on = false;
             return;
         };
         let latest = self.backend.latest_release.clone();
@@ -1200,6 +1485,7 @@ impl Radar {
                 .await;
             let due = state.due(updates::now());
             this.update(cx, |this, cx| {
+                this.update_check_on = !state.disabled;
                 this.update = state.newer().cloned();
                 cx.notify();
             })
@@ -1238,23 +1524,43 @@ impl Radar {
 
     /// Stops the daily check for good, and hides the notice.
     fn turn_off_update_check(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.backend.updates_path.clone() {
-            cx.background_spawn(async move {
-                let state = updates::UpdateState {
-                    disabled: true,
-                    ..updates::UpdateState::load(&path)
-                };
-                if let Err(error) = state.save(&path) {
-                    log::error(format!(
-                        "Could not save the update setting to {}: {error}",
-                        path.display()
-                    ));
-                }
-            })
-            .detach();
-        }
-        self.update = None;
+        self.set_update_check(false, cx);
         self.show_toast(t!("update.turned_off"), cx);
+    }
+
+    /// Turns the daily check for new versions on or off, and keeps the
+    /// choice in the update file. Turned on, it checks at once if a day has
+    /// passed.
+    fn set_update_check(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.backend.updates_path.clone() else {
+            return;
+        };
+        self.update_check_on = on;
+        if !on {
+            self.update = None;
+        }
+        self.write_setting(cx, move || {
+            let state = updates::UpdateState {
+                disabled: !on,
+                ..updates::UpdateState::load(&path)
+            };
+            state.save(&path).map_err(|error| {
+                format!(
+                    "Could not save the update setting to {}: {error}",
+                    path.display()
+                )
+            })
+        });
+        if on {
+            // After the write, so the check reads the file as turned on.
+            let written = self.settings_write.take();
+            self.settings_write = Some(cx.spawn(async move |this, cx| {
+                if let Some(written) = written {
+                    written.await;
+                }
+                this.update(cx, |this, cx| this.check_for_update(cx)).ok();
+            }));
+        }
         cx.notify();
     }
 
@@ -1857,6 +2163,8 @@ impl Radar {
         self.update_placeholder(cx);
         self.filter = None;
         self.selected = None;
+        self.sort_menu = false;
+        self.seed_list = None;
         // Results from another view would mislead if the next load fails.
         self.set_results(Vec::new());
         self.stale = None;
@@ -1889,8 +2197,403 @@ impl Radar {
                 // What rad-meta or another window saved meanwhile shows up.
                 self.reload_saved(cx);
             }
+            View::MostSeeded | View::Featured => {
+                self.input.update(cx, |input, cx| input.set_content("", cx));
+                self.load_seed_list(cx);
+            }
+        }
+        // Dates for Recently updated are fetched in Most seeded only: leaving
+        // it stops them.
+        self.fetch_dates(cx);
+        cx.notify();
+    }
+
+    /// Asks the seed nodes for the Most seeded or the Featured list, the
+    /// same way whether or not the search service is up.
+    fn load_seed_list(&mut self, cx: &mut Context<Self>) {
+        let view = self.view;
+        let fetch = match view {
+            View::MostSeeded => self.backend.most_seeded.clone(),
+            View::Featured => self.backend.featured.clone(),
+            _ => return,
+        };
+        let generation = self.next_generation();
+        self.status = Status::Loading;
+        self.elapsed = None;
+        // The fallback's notice is about searches, not these lists.
+        self.notice = None;
+        self.active_query.clear();
+        self.fetch_dates(cx);
+        let cancel = self.search_cancel.clone();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { fetch(&cancel) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation || this.view != view {
+                    return;
+                }
+                match outcome {
+                    Ok(list) => {
+                        let open = this.selected_result().map(SearchResult::index_key);
+                        this.set_results(list.results);
+                        this.selected = open.and_then(|key| {
+                            this.results
+                                .iter()
+                                .position(|result| result.index_key() == key)
+                        });
+                        this.seed_list = Some(SeedListInfo {
+                            node: list.node,
+                            ordered: list.ordered,
+                        });
+                        this.stale = None;
+                        this.status = Status::Ready;
+                        this.elapsed = Some(started.elapsed());
+                        this.fetch_dates(cx);
+                    }
+                    Err(error) if api::was_cancelled(&error) => {}
+                    Err(error) => {
+                        log::error(format!("No seed node gave the list: {error:#}"));
+                        let failure = SearchFailure::SeedList(format!("{error:#}"));
+                        if this.results.is_empty() {
+                            this.status = Status::Failed(failure);
+                        } else {
+                            this.stale = Some(failure);
+                            this.status = Status::Ready;
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // --- Sorting ---
+
+    /// The sort in use in `view`: the one chosen there, or its default.
+    fn sort_of(&self, view: View) -> Sort {
+        match self.sorts.iter().find(|(chosen_in, _)| *chosen_in == view) {
+            Some((_, sort)) => *sort,
+            None if view == View::MostSeeded => Sort::Seeders,
+            None => Sort::Default,
+        }
+    }
+
+    fn sort(&self) -> Sort {
+        self.sort_of(self.view)
+    }
+
+    /// The sorts the list on screen offers: its own order, the counts that
+    /// some result in it carries, the name, and in Most seeded the last
+    /// commit. The sort in use is always offered.
+    fn sort_choices(&self) -> Vec<Sort> {
+        let repos = || {
+            self.results.iter().filter_map(|result| match result {
+                SearchResult::Repo(repo) => Some(repo),
+                _ => None,
+            })
+        };
+        let mut choices = Vec::new();
+        if self.view == View::MostSeeded {
+            choices.extend([Sort::Seeders, Sort::Updated]);
+        } else {
+            choices.push(Sort::Default);
+            if repos().any(|repo| repo.seeding.is_some()) {
+                choices.push(Sort::Seeders);
+            }
+        }
+        if repos().any(|repo| repo.issues.is_some()) {
+            choices.push(Sort::Issues);
+        }
+        if repos().any(|repo| repo.patches.is_some()) {
+            choices.push(Sort::Patches);
+        }
+        let current = self.sort();
+        if !choices.contains(&current) {
+            choices.push(current);
+        }
+        choices.push(Sort::Name);
+        choices.truncate(SORT_CHOICES);
+        choices
+    }
+
+    /// Orders the list on screen by `sort`, and remembers it for this view.
+    /// Nothing is asked for, except the dates Recently updated needs. The
+    /// selected result stays selected, and in view.
+    fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        let view = self.view;
+        self.sorts.retain(|(chosen_in, _)| *chosen_in != view);
+        self.sorts.push((view, sort));
+        self.list_smooth.stop();
+        self.fetch_dates(cx);
+        if let Some(selected) = self.selected
+            && let Some(position) = self.visible(cx).iter().position(|ix| *ix == selected)
+        {
+            self.scroll
+                .scroll_to_item(position, ScrollStrategy::Nearest);
         }
         cx.notify();
+    }
+
+    /// Orders `visible`, indices into `results` in their order, by `sort`.
+    /// Ties keep their order, and results without the value sorted by come
+    /// last, in their order.
+    fn sort_visible(&self, visible: &mut [usize], sort: Sort) {
+        let repo = |ix: usize| match &self.results[ix] {
+            SearchResult::Repo(repo) => Some(repo),
+            _ => None,
+        };
+        // Highest first, then those without a value.
+        let highest = |value: Option<i64>| (value.is_none(), std::cmp::Reverse(value));
+        match sort {
+            Sort::Default => {}
+            Sort::Seeders => {
+                visible.sort_by_key(|ix| highest(repo(*ix).and_then(|r| r.seeding).map(i64::from)))
+            }
+            Sort::Issues => {
+                visible.sort_by_key(|ix| highest(repo(*ix).and_then(|r| r.issues).map(i64::from)))
+            }
+            Sort::Patches => {
+                visible.sort_by_key(|ix| highest(repo(*ix).and_then(|r| r.patches).map(i64::from)))
+            }
+            Sort::Name => visible.sort_by_cached_key(|ix| self.results[*ix].title().to_lowercase()),
+            // Until every date is in, the list stays most seeded first, so
+            // it doesn't jump with each answer.
+            Sort::Updated if self.dates_loading => {}
+            Sort::Updated => visible.sort_by_key(|ix| highest(self.commit_date(*ix))),
+        }
+    }
+
+    /// The last commit time of result `ix`, when it is one of the first
+    /// `DATED` and its date is in.
+    fn commit_date(&self, ix: usize) -> Option<i64> {
+        if ix >= DATED {
+            return None;
+        }
+        self.commit_dates
+            .get(self.results.get(ix)?.rid())
+            .and_then(|date| date.time)
+    }
+
+    /// In Most seeded sorted by Recently updated, fetches the last commit
+    /// date of each of the first `DATED` repositories that has none from the
+    /// last day, one request at a time. Anywhere else it stops a fetch that
+    /// is running. A date that failed is asked for again the next time.
+    fn fetch_dates(&mut self, cx: &mut Context<Self>) {
+        self.dates_cancel.cancel();
+        self.dates_cancel = api::Cancel::default();
+        let was_loading = std::mem::take(&mut self.dates_loading);
+        let wanted = self.view == View::MostSeeded
+            && self.sort() == Sort::Updated
+            && matches!(self.status, Status::Ready);
+        if !wanted {
+            if was_loading {
+                self.dates_version += 1;
+            }
+            return;
+        }
+        let now = cx.background_executor().now();
+        let missing: Vec<String> = self
+            .results
+            .iter()
+            .take(DATED)
+            .map(|result| result.rid().to_string())
+            .filter(|rid| {
+                self.commit_dates
+                    .get(rid)
+                    .is_none_or(|date| now.saturating_duration_since(date.fetched) >= DATE_KEPT_FOR)
+            })
+            .collect();
+        self.dates_version += 1;
+        if missing.is_empty() {
+            return;
+        }
+        self.dates_loading = true;
+        let cancel = self.dates_cancel.clone();
+        let last_commit = self.backend.last_commit.clone();
+        cx.spawn(async move |this, cx| {
+            for rid in missing {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let outcome = cx
+                    .background_executor()
+                    .spawn({
+                        let (rid, cancel, last_commit) =
+                            (rid.clone(), cancel.clone(), last_commit.clone());
+                        async move { last_commit(&rid, &cancel) }
+                    })
+                    .await;
+                let go_on = this
+                    .update(cx, |this, cx| {
+                        if cancel.is_cancelled() {
+                            return false;
+                        }
+                        match outcome {
+                            Ok(time) => {
+                                let fetched = cx.background_executor().now();
+                                this.commit_dates
+                                    .insert(rid.clone(), CommitDate { time, fetched });
+                            }
+                            Err(error) if api::was_cancelled(&error) => return false,
+                            Err(error) => log::error(format!(
+                                "Could not load the last commit of {rid}: {error:#}"
+                            )),
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !go_on {
+                    return;
+                }
+            }
+            this.update(cx, |this, cx| {
+                if !cancel.is_cancelled() {
+                    this.dates_loading = false;
+                    this.dates_version += 1;
+                    this.list_smooth.stop();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Closes the sort list and gives the keyboard back to its button.
+    fn close_sort_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sort_menu = false;
+        window.focus(&self.sort_button, cx);
+        cx.notify();
+    }
+
+    /// Up and Down move between the sorts while one has the keyboard.
+    /// Returns false when none has it.
+    fn move_in_sort_menu(&mut self, step: isize, window: &mut Window, cx: &mut App) -> bool {
+        if !self.sort_menu {
+            return false;
+        }
+        let count = self.sort_choices().len().min(self.sort_items.len());
+        let Some(current) = self.sort_items[..count]
+            .iter()
+            .position(|item| item.is_focused(window))
+        else {
+            return false;
+        };
+        let next = (current as isize + step).rem_euclid(count as isize) as usize;
+        window.focus(&self.sort_items[next], cx);
+        true
+    }
+
+    /// The button at the right of the list's toolbar that opens the sorts.
+    fn render_sort_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if self.results.is_empty() || !matches!(self.status, Status::Ready | Status::Loading) {
+            return None;
+        }
+        let label = self.sort().label(self.view);
+        Some(
+            div()
+                .id("sort")
+                .debug_selector(|| "sort".to_string())
+                .track_focus(&self.sort_button)
+                .control(Role::Button, t!("sort.spoken", sort = label))
+                .aria_expanded(self.sort_menu)
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(6.))
+                .h(px(24.))
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(theme::text_dim())
+                .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                .child(icon("icons/sort.svg", 13., theme::text_dim()))
+                .child(div().min_w_0().truncate().child(label))
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    this.sort_menu = !this.sort_menu;
+                    // Opened from the keyboard, the list takes the keyboard,
+                    // on the sort in use.
+                    if this.sort_menu && matches!(event, ClickEvent::Keyboard(_)) {
+                        let current = this
+                            .sort_choices()
+                            .iter()
+                            .position(|sort| *sort == this.sort())
+                            .unwrap_or(0);
+                        window.focus(&this.sort_items[current], cx);
+                    }
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// The sorts, under the toolbar while the list is open.
+    fn render_sort_menu(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.sort_menu {
+            return None;
+        }
+        let current = self.sort();
+        let view = self.view;
+        Some(
+            div()
+                .id("sort-menu")
+                .role(Role::Menu)
+                .aria_label(t!("sort.menu"))
+                .mx_3()
+                .mt_2()
+                .p_1()
+                .flex()
+                .flex_col()
+                .rounded_lg()
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border())
+                .children(
+                    self.sort_choices()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, sort)| {
+                            let chosen = sort == current;
+                            div()
+                                .id(("sort-item", ix))
+                                .debug_selector(move || {
+                                    format!("sort-{}", format!("{sort:?}").to_lowercase())
+                                })
+                                .track_focus(&self.sort_items[ix])
+                                .control(Role::MenuItemRadio, sort.label(view))
+                                .aria_toggled(if chosen {
+                                    gpui::Toggled::True
+                                } else {
+                                    gpui::Toggled::False
+                                })
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .h(px(28.))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_sm()
+                                .when(chosen, |el| el.bg(theme::selected()))
+                                .when(!chosen, |el| el.hover(|style| style.bg(theme::hover())))
+                                .child(div().w(px(14.)).when(chosen, |el| {
+                                    el.child(icon("icons/check.svg", 13., theme::accent()))
+                                }))
+                                .child(sort.label(view))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.sort_menu = false;
+                                    this.set_sort(sort, cx);
+                                    window.focus(&this.sort_button, cx);
+                                }))
+                        }),
+                ),
+        )
     }
 
     /// The Search view's text, results, selection, tab, scroll and notice,
@@ -1959,6 +2662,11 @@ impl Radar {
     }
 
     fn retry(&mut self, cx: &mut Context<Self>) {
+        // These lists don't use the search service.
+        if self.view.is_seed_list() {
+            self.load_seed_list(cx);
+            return;
+        }
         // Asking by hand always tries the search service again, even inside
         // the pause that follows a failure.
         self.search_down_at = None;
@@ -1999,10 +2707,13 @@ impl Radar {
     /// text or the tab change.
     fn listing(&self, cx: &App) -> (Rc<Vec<usize>>, [usize; 4]) {
         let text = self.local_filter_text(cx);
+        let sort = self.sort();
         if let Some(listing) = &*self.listing.borrow()
             && listing.results_version == self.results_version
             && listing.filter == self.filter
             && listing.text == text
+            && listing.sort == sort
+            && listing.dates_version == self.dates_version
         {
             return (listing.visible.clone(), listing.counts);
         }
@@ -2018,11 +2729,14 @@ impl Radar {
                 visible.push(ix);
             }
         }
+        self.sort_visible(&mut visible, sort);
         let visible = Rc::new(visible);
         self.listing.replace(Some(Listing {
             results_version: self.results_version,
             filter: self.filter,
             text,
+            sort,
+            dates_version: self.dates_version,
             visible: visible.clone(),
             counts,
         }));
@@ -2117,7 +2831,7 @@ impl Radar {
             self.filter = None;
         }
         self.selected = Some(ix);
-        if let Ok(position) = self.visible(cx).binary_search(&ix) {
+        if let Some(position) = self.visible(cx).iter().position(|shown| *shown == ix) {
             self.scroll.scroll_to_item(position, ScrollStrategy::Top);
         }
         cx.notify();
@@ -2130,7 +2844,7 @@ impl Radar {
         }
         let current = self
             .selected
-            .and_then(|selected| visible.binary_search(&selected).ok());
+            .and_then(|selected| visible.iter().position(|shown| *shown == selected));
         let next = match current {
             Some(position) => {
                 (position as isize + step).clamp(0, visible.len() as isize - 1) as usize
@@ -2234,7 +2948,8 @@ impl Radar {
 
     /// Moves the reading pane by a page, or to its top or end.
     fn scroll_pane(&mut self, how: PaneScroll, cx: &mut Context<Self>) {
-        if self.selected_result().is_none() {
+        // The settings panel keeps the keys while it is open.
+        if self.selected_result().is_none() || self.settings_open {
             return;
         }
         let handle = &self.detail_scroll;
@@ -2521,10 +3236,13 @@ impl Radar {
         };
         // The node that gave the results on screen, while they came from
         // one.
-        let results_node = self
-            .fallback_node
-            .as_deref()
-            .filter(|_| self.notice.is_some() && self.view != View::Saved);
+        let results_node = if self.view.is_seed_list() {
+            self.seed_list.as_ref().map(|list| list.node.as_str())
+        } else {
+            self.fallback_node
+                .as_deref()
+                .filter(|_| self.notice.is_some() && self.view != View::Saved)
+        };
         let node = api::link_node(detail_node, results_node, api::first_seed_host);
         Some(result.url_on(&node))
     }
@@ -2691,7 +3409,8 @@ impl Radar {
                                     div()
                                         .id("search-clear")
                                         .debug_selector(|| "search-clear".to_string())
-                                        .control(Role::Button, clear_name)
+                                        .control(Role::Button, clear_name.clone())
+                                        .tooltip(tip(clear_name))
                                         .size(px(20.))
                                         .flex_shrink_0()
                                         .flex()
@@ -2730,6 +3449,24 @@ impl Radar {
                         t!("nav.search"),
                         search_count,
                         View::Search,
+                        cx,
+                    ))
+                    // These two ask a seed node, so they stay while search
+                    // is down.
+                    .child(self.nav_item(
+                        "nav-most-seeded",
+                        "icons/seed.svg",
+                        t!("nav.most_seeded"),
+                        0,
+                        View::MostSeeded,
+                        cx,
+                    ))
+                    .child(self.nav_item(
+                        "nav-featured",
+                        "icons/star.svg",
+                        t!("nav.featured"),
+                        0,
+                        View::Featured,
                         cx,
                     ))
                     .child(section_label(t!("nav.latest")))
@@ -2795,6 +3532,274 @@ impl Radar {
                     ),
             )
             .child(self.render_language_button(cx))
+            .child(self.render_settings_button(cx))
+    }
+
+    /// The button in the sidebar's foot that opens the settings.
+    fn render_settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let name = t!("settings.title");
+        div()
+            .id("settings-button")
+            .debug_selector(|| "settings-button".to_string())
+            .track_focus(&self.settings_button)
+            .control(Role::Button, name.clone())
+            .aria_expanded(self.settings_open)
+            .size(px(24.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
+            .child(icon("icons/settings.svg", 14., theme::text_dim()))
+            .tooltip(tip(name))
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.open_settings(window, cx)),
+            )
+    }
+
+    /// The settings panel: a dialog over the window. The keyboard stays in
+    /// it until Esc or the close button.
+    fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let focus = &self.settings_focus;
+        let picked_theme = self.overrides.theme.unwrap_or_else(theme::choice);
+        let theme_locked = self.overrides.theme.is_some();
+        let theme_names = [
+            t!("settings.theme_system"),
+            t!("settings.theme_light"),
+            t!("settings.theme_dark"),
+        ];
+        let themes = theme::Choice::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(ix, choice)| {
+                choice_button(
+                    ("settings-theme", ix),
+                    format!("theme-{}", choice.code()),
+                    &focus.theme[ix],
+                    theme_names[ix].clone().into(),
+                    choice == picked_theme,
+                    theme_locked,
+                )
+                .when(!theme_locked, |el| {
+                    el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_theme(choice, window, cx)
+                    }))
+                })
+            });
+        let current = i18n::current();
+        let languages = i18n::Lang::ALL.into_iter().enumerate().map(|(ix, lang)| {
+            choice_button(
+                ("settings-language", lang as usize),
+                format!("settings-language-{}", lang.code()),
+                &focus.language[ix],
+                lang.name().into(),
+                lang == current,
+                false,
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_language(lang, cx)))
+        });
+        let updates_on = self.update_check_on && !self.overrides.updates_off;
+        let updates_locked = !self.update_check_changeable();
+        let updates_name = t!("settings.updates");
+        let updates = div()
+            .id("settings-updates")
+            .debug_selector(|| "settings-updates".to_string())
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(28.))
+            .rounded_md()
+            .map(|el| {
+                if updates_locked {
+                    el.role(Role::CheckBox)
+                        .aria_label(updates_name.clone())
+                        .opacity(0.5)
+                } else {
+                    el.track_focus(&focus.updates)
+                        .control(Role::CheckBox, updates_name.clone())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::hover()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_update_check(!updates_on, cx)
+                        }))
+                }
+            })
+            .aria_toggled(if updates_on {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .child(switch(updates_on))
+            .child(updates_name);
+        let note = |id: &'static str, text: String| {
+            div()
+                .id(id)
+                .says(text.clone())
+                .text_xs()
+                .text_color(theme::text_faint())
+                .child(text)
+        };
+        let settings = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                settings_group("settings-theme-group", t!("settings.theme"))
+                    .child(div().flex().flex_wrap().gap_2().children(themes))
+                    .when_some(self.overrides.theme, |el, choice| {
+                        el.child(note(
+                            "settings-theme-note",
+                            t!(
+                                "settings.set_by",
+                                name = format!("RADAR_THEME={}", choice.code())
+                            ),
+                        ))
+                    }),
+            )
+            .child(
+                settings_group("settings-language-group", t!("settings.language"))
+                    .child(div().flex().flex_wrap().gap_2().children(languages))
+                    .when_some(self.overrides.language, |el, lang| {
+                        el.child(note(
+                            "settings-language-note",
+                            t!("settings.language_env", language = lang.name()),
+                        ))
+                    }),
+            )
+            .child(
+                settings_group("settings-updates-group", t!("settings.updates_title"))
+                    .child(updates)
+                    .when(self.overrides.updates_off, |el| {
+                        el.child(note(
+                            "settings-updates-note",
+                            t!("settings.set_by", name = "RADAR_UPDATE_CHECK=off"),
+                        ))
+                    }),
+            )
+            .when(self.backend.log_dir.is_some(), |el| {
+                el.child(
+                    settings_group("settings-log-group", t!("settings.log")).child(
+                        button(
+                            "settings-log",
+                            "icons/external.svg",
+                            t!("settings.open_log"),
+                        )
+                        .track_focus(&focus.log)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.open_log_folder(cx)),
+                        ),
+                    ),
+                )
+            });
+        let keys = div()
+            .w(px(330.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title(t!("settings.shortcuts")))
+            .children(
+                shortcuts()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (keys, what))| {
+                        let keys = shown_keys(keys);
+                        div()
+                            .id(("settings-shortcut", ix))
+                            .says(t!("settings.shortcut_spoken", keys = keys, what = what))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_h(px(22.))
+                            .text_xs()
+                            .child(div().w(px(150.)).flex_shrink_0().child(key_hint(keys)))
+                            // `min_w_0` lets a long description wrap inside
+                            // the panel instead of running past its edge.
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("settings-shortcut-what-{ix}"))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(theme::text_dim())
+                                    .child(what),
+                            )
+                    }),
+            );
+        let title = t!("settings.title");
+        div()
+            .id("settings-backdrop")
+            .debug_selector(|| "settings-backdrop".to_string())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.4))
+            .child(
+                div()
+                    .id("settings")
+                    .debug_selector(|| "settings".to_string())
+                    .role(Role::Dialog)
+                    .aria_label(title.clone())
+                    .w(px(820.))
+                    .max_h(window.viewport_size().height - px(48.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .shadow_lg()
+                    // A click outside the panel closes it, as Esc does.
+                    .on_mouse_down_out(
+                        cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_5()
+                            .h(px(48.))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .child(
+                                div()
+                                    .id("settings-heading")
+                                    .role(Role::Heading)
+                                    .aria_level(1)
+                                    .aria_label(title.clone())
+                                    .flex_1()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(
+                                icon_button("settings-close", "icons/x.svg", t!("settings.close"))
+                                    .track_focus(&focus.close)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.close_settings(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_6()
+                            .px_5()
+                            .py_4()
+                            .child(settings)
+                            .child(keys),
+                    ),
+            )
     }
 
     /// A quiet line above the sidebar's foot when a newer release is out.
@@ -2913,8 +3918,33 @@ impl Radar {
             View::Search => t!("list.results_for", query = self.active_query),
             View::Latest(kind) => latest_name(kind),
             View::Saved => t!("nav.saved"),
+            View::MostSeeded => match (&self.seed_list, self.sort()) {
+                (Some(list), Sort::Updated) => tn!(
+                    "list.recent_heading",
+                    self.results.len().min(DATED),
+                    node = list.node
+                ),
+                (Some(list), _) => t!("list.most_seeded_on", node = list.node),
+                (None, _) => t!("nav.most_seeded"),
+            },
+            View::Featured => match &self.seed_list {
+                Some(list) => t!("list.featured_on", node = list.node),
+                None => t!("nav.featured"),
+            },
+        };
+        let dates_in = || {
+            self.results
+                .iter()
+                .take(DATED)
+                .filter(|result| self.commit_dates.contains_key(result.rid()))
+                .count()
         };
         let summary = match (&self.status, self.elapsed) {
+            (Status::Ready, _) if self.dates_loading => t!(
+                "list.dates_loading",
+                done = dates_in(),
+                total = self.results.len().min(DATED)
+            ),
             (Status::Ready, Some(elapsed)) => {
                 format!("{} · {} ms", visible.len(), elapsed.as_millis())
             }
@@ -2922,6 +3952,11 @@ impl Radar {
             (Status::Loading, _) => t!("list.searching"),
             _ => String::new(),
         };
+        // The order is said when it isn't the list's own.
+        let sort = self.sort();
+        let sorted_by = (sort != Sort::Default
+            && !(self.view == View::MostSeeded && sort == Sort::Seeders))
+            .then(|| sort.label(self.view));
 
         let body: AnyElement = match &self.status {
             Status::Idle => self.render_idle(cx).into_any_element(),
@@ -2929,9 +3964,17 @@ impl Radar {
             Status::Loading if !dimmed => render_skeleton(cx.reduce_motion()).into_any_element(),
             Status::Failed(failure) => self.render_error(failure.text(), cx).into_any_element(),
             Status::Ready | Status::Loading if visible.is_empty() => {
-                let hint = match self.view {
-                    View::Saved if self.saved.entries.is_empty() => t!("empty.saved"),
-                    View::Search => t!("empty.search"),
+                let filtered = !self.local_filter_text(cx).is_empty();
+                let node = self.seed_list.as_ref().map(|list| list.node.clone());
+                let hint = match (self.view, node) {
+                    (View::Saved, _) if self.saved.entries.is_empty() => t!("empty.saved"),
+                    (View::Search, _) => t!("empty.search"),
+                    (View::Featured, Some(node)) if !filtered => {
+                        t!("empty.featured", node = node)
+                    }
+                    (View::MostSeeded, Some(node)) if !filtered => {
+                        t!("empty.most_seeded", node = node)
+                    }
                     _ => t!("empty.filter"),
                 };
                 empty_state("icons/search.svg", t!("empty.title"), hint)
@@ -2991,9 +4034,10 @@ impl Radar {
             .border_r_1()
             .border_color(theme::border())
             .child(
-                // Fallback results are repositories only, so the type tabs
-                // would have nothing to filter.
-                if self.notice.is_some() {
+                // Fallback results and the seed node's lists are
+                // repositories only, so the type tabs would have nothing to
+                // filter.
+                if self.notice.is_some() || self.view.is_seed_list() {
                     toolbar().child(self.tab("tab-all", t!("kind.repos"), None, cx))
                 } else {
                     toolbar()
@@ -3006,14 +4050,25 @@ impl Radar {
                             };
                             self.tab(id, kind.label(), Some(kind), cx)
                         }))
-                },
+                }
+                .child(div().flex_1())
+                .children(self.render_sort_button(cx)),
             )
+            .children(self.render_sort_menu(cx))
             .child(
                 div()
                     .id("list-status")
                     .role(Role::Status)
                     .aria_label(match (&self.status, visible.len()) {
-                        (Status::Ready, count) => tn!("list.status", count, heading = heading),
+                        (Status::Ready, count) => {
+                            let status = tn!("list.status", count, heading = heading);
+                            match &sorted_by {
+                                Some(sort) => {
+                                    t!("list.status_sorted", status = status, sort = sort)
+                                }
+                                None => status,
+                            }
+                        }
                         (Status::Loading, _) => t!("list.searching"),
                         _ => heading.clone(),
                     })
@@ -3118,6 +4173,26 @@ impl Radar {
                                 ),
                             )),
                     )
+                    .into_any_element(),
+            );
+        }
+
+        // A node that did not rank its answer: what is shown is its first
+        // page, sorted here.
+        if let (Status::Ready, View::MostSeeded, Some(list)) =
+            (&self.status, self.view, &self.seed_list)
+            && !list.ordered
+        {
+            let text = t!("list.unranked", node = list.node);
+            return Some(
+                frame()
+                    .id("unranked-notice")
+                    .debug_selector(|| "unranked-notice".to_string())
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .py_2()
+                    .child(div().pt(px(1.)).child(icon("icons/alert.svg", 14., color)))
+                    .child(div().flex_1().child(text))
                     .into_any_element(),
             );
         }
@@ -3265,12 +4340,24 @@ impl Radar {
         let saved = self.saved.contains(result);
         let local = self.is_local(result);
         let kind = result.kind();
+        // The views from a seed node show each repository's seed count, and
+        // Recently updated its last commit, worded as it is drawn.
+        let seeds =
+            (self.view.is_seed_list() && !text.seeds.is_empty()).then(|| text.seeds.clone());
+        let committed = (self.view == View::MostSeeded && self.sort() == Sort::Updated)
+            .then(|| self.commit_date(ix))
+            .flatten()
+            .map(api::format_timestamp);
         let mut spoken = text.spoken.clone();
         let join = t!("spoken.join");
         for part in [
             saved.then(|| t!("spoken.saved")),
             local.then(|| t!("spoken.local")),
             (!text.spoken_updated.is_empty()).then(|| text.spoken_updated.clone()),
+            seeds.as_ref().map(ToString::to_string),
+            committed
+                .as_ref()
+                .map(|when| t!("spoken.updated", when = when)),
         ]
         .into_iter()
         .flatten()
@@ -3285,6 +4372,8 @@ impl Radar {
             .role(Role::ListItem)
             .aria_label(spoken)
             .aria_description(text.preview.clone())
+            // A long title is cut short in the row.
+            .tooltip(tip(text.title.clone()))
             .aria_selected(selected)
             .aria_position_in_set(position + 1)
             .aria_size_of_set(total)
@@ -3337,6 +4426,29 @@ impl Radar {
                                         .text_xs()
                                         .text_color(theme::text_faint())
                                         .child(text.updated.clone()),
+                                )
+                            })
+                            .when_some(committed, |el, when| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme::text_faint())
+                                        .child(when),
+                                )
+                            })
+                            .when_some(seeds, |el, seeds| {
+                                el.child(
+                                    div()
+                                        .debug_selector(move || format!("seeds-{ix}"))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .text_xs()
+                                        .text_color(theme::text_dim())
+                                        .child(icon("icons/seed.svg", 11., theme::text_faint()))
+                                        .child(seeds),
                                 )
                             }),
                     )
@@ -3876,6 +4988,8 @@ impl Radar {
                                     .collect::<Vec<_>>()
                                     .join(&t!("spoken.join")),
                                 )
+                                // The RID can be cut short.
+                                .tooltip(tip(rid.clone()))
                                 .flex_1()
                                 .overflow_hidden()
                                 .flex()
@@ -4030,10 +5144,15 @@ impl Radar {
     ) -> Stateful<Div> {
         let label = label.into();
         let what = what.into();
+        let id: gpui::ElementId = id.into();
+        let selector = format!("copy-line-{id}");
         div()
             .id(id)
+            .debug_selector(move || selector.clone())
             .control(Role::Button, t!("copy.name", what = lower_first(&what)))
             .aria_description(t!("copy.describe", label = label, value = value))
+            // The value is cut short in the box: the tooltip has it whole.
+            .tooltip(tip(t!("copy.describe", label = label, value = value)))
             .flex()
             .items_center()
             .gap_3()
@@ -4134,7 +5253,7 @@ impl Render for Radar {
         let visible = self.visible(cx);
         // A filter or new results can hide the selected item.
         if let Some(selected) = self.selected
-            && visible.binary_search(&selected).is_err()
+            && !visible.contains(&selected)
         {
             self.selected = None;
         }
@@ -4152,18 +5271,35 @@ impl Render for Radar {
             .track_focus(&self.focus)
             .child(self.wheel_watch())
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
-                if !this.move_in_language_menu(1, window, cx) {
+                if this.settings_open {
+                    this.move_in_settings(1, window, cx)
+                } else if !this.move_in_language_menu(1, window, cx)
+                    && !this.move_in_sort_menu(1, window, cx)
+                {
                     this.move_selection(1, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
-                if !this.move_in_language_menu(-1, window, cx) && !this.recall_older(window, cx) {
+                if this.settings_open {
+                    this.move_in_settings(-1, window, cx)
+                } else if !this.move_in_language_menu(-1, window, cx)
+                    && !this.move_in_sort_menu(-1, window, cx)
+                    && !this.recall_older(window, cx)
+                {
                     this.move_selection(-1, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
+                if this.settings_open {
+                    this.close_settings(window, cx);
+                    return;
+                }
                 if this.language_menu {
                     this.close_language_menu(window, cx);
+                    return;
+                }
+                if this.sort_menu {
+                    this.close_sort_menu(window, cx);
                     return;
                 }
                 // A problem on screen is closed first.
@@ -4193,24 +5329,57 @@ impl Render for Radar {
                 this.space_scroll(PaneScroll::PageUp, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if this.settings_open {
+                    return;
+                }
                 window.focus(&this.input.focus_handle(cx), cx);
                 this.input
                     .update(cx, |input, cx| input.select_everything(window, cx));
             }))
-            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
-            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSaved, _, cx| this.toggle_saved(cx)))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                if this.settings_open {
+                    this.move_in_settings(1, window, cx)
+                } else {
+                    window.focus_next(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                if this.settings_open {
+                    this.move_in_settings(-1, window, cx)
+                } else {
+                    window.focus_prev(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
+                if !this.settings_open {
+                    this.open_selected(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSaved, _, cx| {
+                if !this.settings_open {
+                    this.toggle_saved(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &UndoRemoval, _, cx| {
+                if !this.settings_open {
+                    this.undo_removal(cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &TextBigger, window, cx| {
-                this.change_text_size(Some(1), window, cx)
+                if !this.settings_open {
+                    this.change_text_size(Some(1), window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &TextSmaller, window, cx| {
-                this.change_text_size(Some(-1), window, cx)
+                if !this.settings_open {
+                    this.change_text_size(Some(-1), window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &TextNormal, window, cx| {
-                this.change_text_size(None, window, cx)
+                if !this.settings_open {
+                    this.change_text_size(None, window, cx)
+                }
             }))
-            .on_action(cx.listener(|this, _: &UndoRemoval, _, cx| this.undo_removal(cx)))
             .relative()
             .size_full()
             .flex()
@@ -4230,6 +5399,9 @@ impl Render for Radar {
                     .child(self.render_list(&visible, cx))
                     .child(self.render_detail(cx)),
             )
+            .when(self.settings_open, |el| {
+                el.child(self.render_settings(window, cx))
+            })
             .when_some(self.toast.clone(), |el, message| {
                 el.child(
                     div()
@@ -4464,6 +5636,9 @@ struct RowText {
     spoken: String,
     /// "updated 3 days ago", said last; empty without a time.
     spoken_updated: String,
+    /// "21 seeds", shown and said in the views from a seed node; empty
+    /// without a count.
+    seeds: SharedString,
 }
 
 impl RowText {
@@ -4496,6 +5671,14 @@ impl RowText {
             preview: one_line(result.description(), 160).into(),
             updated: updated.into(),
             spoken_updated,
+            seeds: match result {
+                SearchResult::Repo(repo) => repo
+                    .seeding
+                    .map(|n| tn!("row.seeds", n))
+                    .unwrap_or_default()
+                    .into(),
+                _ => SharedString::default(),
+            },
         }
     }
 }
@@ -4506,7 +5689,9 @@ struct Listing {
     results_version: u64,
     filter: Option<Kind>,
     text: String,
-    /// Indices into the results, in order.
+    sort: Sort,
+    dates_version: u64,
+    /// Indices into the results, in the order shown.
     visible: Rc<Vec<usize>>,
     /// All, then repositories, issues and patches.
     counts: [usize; 4],
@@ -4599,15 +5784,17 @@ fn button(
         .child(label)
 }
 
+/// A button that shows only an icon: its name is its tooltip.
 fn icon_button(
     id: &'static str,
     icon_path: &'static str,
     name: impl Into<SharedString>,
 ) -> Stateful<Div> {
+    let name: SharedString = name.into();
     div()
         .id(id)
         .debug_selector(|| id.to_string())
-        .control(Role::Button, name)
+        .control(Role::Button, name.clone())
         .size(px(28.))
         .flex()
         .items_center()
@@ -4616,6 +5803,184 @@ fn icon_button(
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
         .child(icon(icon_path, 15., theme::text_dim()))
+        .tooltip(tip(name))
+}
+
+/// The small box that shows a control's name, or text cut short, in full.
+/// gpui builds it only when the pointer rests on the element.
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let text = self.0.clone();
+        div()
+            .debug_selector(move || format!("tooltip {text}"))
+            .max_w(px(480.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::toast())
+            .shadow_lg()
+            .text_color(theme::text())
+            .text_xs()
+            .child(self.0.clone())
+    }
+}
+
+/// What `.tooltip(...)` takes, for a tooltip of `text`.
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
+}
+
+/// The settings panel's controls that take the keyboard.
+struct SettingsFocus {
+    theme: Vec<gpui::FocusHandle>,
+    language: Vec<gpui::FocusHandle>,
+    updates: gpui::FocusHandle,
+    log: gpui::FocusHandle,
+    close: gpui::FocusHandle,
+}
+
+/// Settings an environment variable holds. They win over the panel, which
+/// says so.
+#[derive(Clone, Copy, Debug, Default)]
+struct Overrides {
+    /// `RADAR_THEME`.
+    theme: Option<theme::Choice>,
+    /// `RADAR_LANG`, which picks the language at each start.
+    language: Option<i18n::Lang>,
+    /// `RADAR_UPDATE_CHECK=off`.
+    updates_off: bool,
+}
+
+impl Overrides {
+    fn from_env() -> Self {
+        Self {
+            theme: theme::env_choice(),
+            language: i18n::env_lang(),
+            updates_off: updates::turned_off_by_env(),
+        }
+    }
+}
+
+/// Every keyboard shortcut, as the settings panel lists it: the keys, as
+/// the README's Keyboard table writes them, and what they do. A test keeps
+/// this list, the README and the keys bound in step.
+fn shortcuts() -> Vec<(&'static str, String)> {
+    vec![
+        ("Ctrl K", t!("keys.focus_search")),
+        ("Ctrl C / Ctrl A", t!("keys.copy")),
+        ("Enter", t!("keys.search_now")),
+        ("Up / Down", t!("keys.move")),
+        ("Page Up / Page Down", t!("keys.page")),
+        ("Home / End", t!("keys.top_end")),
+        ("Space / Shift Space", t!("keys.space")),
+        ("Ctrl O", t!("keys.open")),
+        ("Ctrl D", t!("keys.save")),
+        ("Ctrl + / Ctrl = / Ctrl - / Ctrl 0", t!("keys.text_size")),
+        ("Ctrl Z", t!("keys.undo")),
+        ("Esc", t!("keys.escape")),
+        ("Tab / Shift Tab", t!("keys.tab")),
+        ("Enter / Space", t!("keys.press")),
+    ]
+}
+
+/// Keys as this system writes them: Cmd in place of Ctrl on macOS.
+fn shown_keys(keys: &str) -> String {
+    if cfg!(target_os = "macos") {
+        keys.replace("Ctrl ", "⌘")
+    } else {
+        keys.to_string()
+    }
+}
+
+/// A group of the settings panel, under its name.
+fn settings_group(id: &'static str, title: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().id(id).says(title.clone()).child(section_title(title)))
+}
+
+fn section_title(title: String) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_dim())
+        .child(title)
+}
+
+/// One of several choices, such as a theme. A choice an environment
+/// variable holds (`locked`) is shown dimmed and takes no keyboard.
+fn choice_button(
+    id: impl Into<gpui::ElementId>,
+    selector: String,
+    focus: &gpui::FocusHandle,
+    name: SharedString,
+    chosen: bool,
+    locked: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .map(|el| {
+            if locked {
+                el.role(Role::RadioButton)
+                    .aria_label(name.clone())
+                    .opacity(0.5)
+            } else {
+                el.track_focus(focus)
+                    .control(Role::RadioButton, name.clone())
+                    .cursor_pointer()
+                    .when(!chosen, |el| el.hover(|style| style.bg(theme::hover())))
+            }
+        })
+        .aria_toggled(if chosen {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_3()
+        .h(px(28.))
+        .rounded_md()
+        .border_1()
+        .text_sm()
+        .border_color(if chosen {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .when(chosen, |el| el.bg(theme::selected()))
+        .when(chosen, |el| {
+            el.child(icon("icons/check.svg", 12., theme::accent()))
+        })
+        .child(name)
+}
+
+/// An on and off switch's picture.
+fn switch(on: bool) -> Div {
+    div()
+        .w(px(28.))
+        .h(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .px(px(2.))
+        .rounded_full()
+        .when(on, |el| el.justify_end().bg(theme::accent()))
+        .when(!on, |el| el.bg(theme::border()))
+        .child(div().size(px(12.)).rounded_full().bg(if on {
+            gpui::white()
+        } else {
+            theme::text_faint()
+        }))
 }
 
 fn section_label(label: String) -> Div {
@@ -5006,6 +6371,26 @@ mod ui_tests {
         })
     }
 
+    /// A repository as the Most seeded list gives it: a seed count and no
+    /// issue or patch counts.
+    fn seeded(name: &str, seeds: u32) -> SearchResult {
+        let SearchResult::Repo(mut repo) = repo(name) else {
+            unreachable!()
+        };
+        repo.seeding = Some(seeds);
+        SearchResult::Repo(repo)
+    }
+
+    /// A repository as the Featured list gives it, with all three counts.
+    fn with_counts(name: &str, seeds: u32, issues: u32, patches: u32) -> SearchResult {
+        let SearchResult::Repo(mut repo) = seeded(name, seeds) else {
+            unreachable!()
+        };
+        repo.issues = Some(issues);
+        repo.patches = Some(patches);
+        SearchResult::Repo(repo)
+    }
+
     /// A backend whose search works while `search_up` is true.
     fn backend(search_up: &Arc<AtomicBool>) -> Backend {
         let search_up = search_up.clone();
@@ -5048,6 +6433,24 @@ mod ui_tests {
                     ..Default::default()
                 })
             }),
+            most_seeded: Arc::new(|_| {
+                Ok(api::SeedList {
+                    results: vec![seeded("top", 21), seeded("middle", 9), seeded("tail", 2)],
+                    node: "seed.example".to_string(),
+                    ordered: true,
+                })
+            }),
+            featured: Arc::new(|_| {
+                Ok(api::SeedList {
+                    results: vec![
+                        with_counts("pinned", 3, 5, 1),
+                        with_counts("busy", 8, 40, 0),
+                    ],
+                    node: "seed.example".to_string(),
+                    ordered: true,
+                })
+            }),
+            last_commit: Arc::new(|_, _| Ok(None)),
             index_path: std::env::temp_dir().join(format!(
                 "radar-test-{}-{}.json",
                 std::process::id(),
@@ -5067,6 +6470,8 @@ mod ui_tests {
             welcome_path: None,
             language_path: None,
             text_size_path: None,
+            theme_path: None,
+            log_dir: None,
             recent_path: None,
             keep_history: true,
             local_repos: Arc::new(std::collections::HashSet::new),
@@ -6088,6 +7493,30 @@ mod ui_tests {
     }
 
     #[gpui::test]
+    fn a_long_shortcut_description_stays_inside_the_settings(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        for lang in i18n::Lang::ALL {
+            switch_language(&view, lang, cx);
+            click("settings-button", cx);
+            let panel = cx.debug_bounds("settings").unwrap();
+            for ix in 0..shortcuts().len() {
+                let what = cx
+                    .debug_bounds(Box::leak(
+                        format!("settings-shortcut-what-{ix}").into_boxed_str(),
+                    ))
+                    .unwrap();
+                assert!(
+                    what.right() <= panel.right(),
+                    "{lang:?}: shortcut {ix} ends at {:?}, the panel at {:?}",
+                    what.right(),
+                    panel.right()
+                );
+            }
+            cx.simulate_keystrokes("escape");
+        }
+    }
+
+    #[gpui::test]
     fn thousands_of_results_build_only_the_rows_in_view(cx: &mut TestAppContext) {
         let (backend, _loads) = counting(5_000, &Arc::new(AtomicBool::new(true)));
         let (view, cx) = open("alpha", backend, cx);
@@ -6974,13 +8403,14 @@ mod ui_tests {
     fn tab_reaches_the_sidebar_the_tabs_and_the_list(cx: &mut TestAppContext) {
         let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
 
-        // From the search box: its clear button, five sidebar entries, the
-        // language button, then All and Repos.
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab");
+        // From the search box: its clear button, seven sidebar entries, the
+        // language and settings buttons, then All and Repos.
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab tab tab tab");
         press_enter(cx);
         view.read_with(cx, |this, _| assert!(this.filter == Some(Kind::Repo)));
-        // Past Issues and Patches to the list, where Esc closes the pane.
-        cx.simulate_keystrokes("tab tab tab");
+        // Past Issues, Patches and the sort button to the list, where Esc
+        // closes the pane.
+        cx.simulate_keystrokes("tab tab tab tab");
         assert_eq!(focus_of(&a11y(cx), "gpui_focus"), r#"Name("results")"#);
         cx.simulate_keystrokes("escape");
         view.read_with(cx, |this, _| assert_eq!(this.selected, None));
@@ -6989,8 +8419,11 @@ mod ui_tests {
         cx.simulate_keystrokes("down");
         view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
 
-        // Back past the language button to the sidebar, to Saved.
-        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab");
+        // Back past the sort button, the tabs and the settings and language
+        // buttons to the sidebar, to Saved.
+        cx.simulate_keystrokes(
+            "shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab",
+        );
         press_enter(cx);
         view.read_with(cx, |this, _| assert!(this.view == View::Saved));
     }
@@ -7201,15 +8634,18 @@ mod ui_tests {
         assert_eq!(chip["role"], "Button");
         assert_eq!(chip["label"], "Search for radicle");
 
-        // From the empty search box: five sidebar entries, the language
-        // button, the four tabs, Browse, then the suggestions.
+        // From the empty search box: seven sidebar entries, the language and
+        // settings buttons, the four tabs, Browse, then the suggestions.
         let order = [
             r#"Name("nav-search")"#,
+            r#"Name("nav-most-seeded")"#,
+            r#"Name("nav-featured")"#,
             r#"Name("nav-repos")"#,
             r#"Name("nav-issues")"#,
             r#"Name("nav-patches")"#,
             r#"Name("nav-saved")"#,
             r#"Name("language")"#,
+            r#"Name("settings-button")"#,
             r#"Name("tab-all")"#,
             r#"Name("tab-repos")"#,
             r#"Name("tab-issues")"#,
@@ -7946,6 +9382,386 @@ mod ui_tests {
         settle(cx);
         assert_eq!(searches.load(Ordering::SeqCst), before + 1);
     }
+
+    // --- Most seeded, Featured and sorting (#149) ---
+
+    /// The titles of the rows on screen, in the order shown.
+    fn shown_titles(view: &Entity<Radar>, cx: &mut VisualTestContext) -> Vec<String> {
+        view.read_with(cx, |this, cx| {
+            this.visible(cx)
+                .iter()
+                .map(|ix| this.results[*ix].title().to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn most_seeded_works_while_search_is_down_and_shows_seed_counts(cx: &mut TestAppContext) {
+        // The search service is down: the seed node's lists still show.
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(false))), cx);
+        click("nav-most-seeded", cx);
+        assert_eq!(shown_titles(&view, cx), ["top", "middle", "tail"]);
+        assert!(cx.debug_bounds("seeds-0").is_some());
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Most seeded on seed.example: 3 results"
+        );
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 0)"#)["label"],
+            "top, repository, 21 seeds"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("sort")"#)["label"],
+            "Sort by: Seeders"
+        );
+        assert!(cx.debug_bounds("unranked-notice").is_none());
+        // The web link goes through the node that gave the list.
+        click("row-1", cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.selected_link().as_deref(),
+                Some("https://app.radicle.xyz/nodes/seed.example/rad:zmiddle")
+            )
+        });
+        click("nav-featured", cx);
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Featured on seed.example: 2 results"
+        );
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 1)"#)["label"],
+            "busy, repository, 8 seeds"
+        );
+    }
+
+    #[gpui::test]
+    fn search_rows_do_not_show_the_seed_count(cx: &mut TestAppContext) {
+        let (_view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        assert!(cx.debug_bounds("seeds-0").is_none());
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 0)"#)["label"],
+            "alpha, repository"
+        );
+    }
+
+    #[gpui::test]
+    fn a_node_that_did_not_rank_its_answer_is_named(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.most_seeded = Arc::new(|_| {
+            Ok(api::SeedList {
+                results: vec![seeded("high", 7), seeded("low", 1)],
+                node: "rosa.example".to_string(),
+                ordered: false,
+            })
+        });
+        let (_view, cx) = open("", backend, cx);
+        click("nav-most-seeded", cx);
+        let tree = a11y(cx);
+        let notice = spoken(&tree, r#"Name("unranked-notice")"#);
+        assert_eq!(notice["role"], "Status");
+        assert!(
+            notice["label"]
+                .as_str()
+                .unwrap()
+                .starts_with("rosa.example did not rank its answer by seeders")
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_list_says_why_and_try_again_asks_again(cx: &mut TestAppContext) {
+        let up = Arc::new(AtomicBool::new(false));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let fallback = backend.most_seeded.clone();
+        backend.most_seeded = Arc::new({
+            let up = up.clone();
+            move |cancel| {
+                if up.load(Ordering::SeqCst) {
+                    fallback(cancel)
+                } else {
+                    Err(anyhow::anyhow!("No seed node answered: a.example is down"))
+                }
+            }
+        });
+        let (view, cx) = open("", backend, cx);
+        click("nav-most-seeded", cx);
+        let tree = a11y(cx);
+        assert!(
+            spoken(&tree, r#"Name("search-error")"#)["label"]
+                .as_str()
+                .unwrap()
+                .contains("a.example is down")
+        );
+        up.store(true, Ordering::SeqCst);
+        click("retry", cx);
+        assert_eq!(shown_titles(&view, cx), ["top", "middle", "tail"]);
+    }
+
+    #[gpui::test]
+    fn sorting_orders_what_is_shown_without_a_request_and_keeps_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let featured = backend.featured.clone();
+        backend.featured = Arc::new({
+            let asked = asked.clone();
+            move |cancel| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                featured(cancel)
+            }
+        });
+        let (view, cx) = open("", backend, cx);
+        click("nav-featured", cx);
+        assert_eq!(shown_titles(&view, cx), ["pinned", "busy"]);
+        click("row-0", cx);
+        // Start a glide, as a wheel notch would.
+        view.update(cx, |this, cx| {
+            let now = cx.background_executor().now();
+            this.list_smooth.glide(px(0.), px(-40.), px(-400.), now);
+        });
+
+        click("sort", cx);
+        click("sort-issues", cx);
+        assert_eq!(shown_titles(&view, cx), ["busy", "pinned"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        view.read_with(cx, |this, _| {
+            // Still the same result, now in second place.
+            assert_eq!(this.selected, Some(0));
+            assert!(!this.sort_menu);
+            assert!(!this.list_smooth.is_moving());
+        });
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 0)"#)["position_in_set"],
+            2
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Featured on seed.example: 2 results, sorted by Open issues"
+        );
+
+        click("sort", cx);
+        click("sort-patches", cx);
+        assert_eq!(shown_titles(&view, cx), ["pinned", "busy"]);
+        click("sort", cx);
+        click("sort-name", cx);
+        assert_eq!(shown_titles(&view, cx), ["busy", "pinned"]);
+        click("sort", cx);
+        click("sort-default", cx);
+        assert_eq!(shown_titles(&view, cx), ["pinned", "busy"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn issues_and_patches_sort_after_the_repositories_by_seeders(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|_| {
+            Ok(vec![
+                issue_in("rad:zalpha", "aa11", "Crash"),
+                seeded("few", 1),
+                patch_in("rad:zalpha", "bb22", "Fix"),
+                seeded("many", 9),
+            ])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| this.set_sort(Sort::Seeders, cx));
+        assert_eq!(shown_titles(&view, cx), ["many", "few", "Crash", "Fix"]);
+    }
+
+    #[gpui::test]
+    fn each_view_keeps_its_own_sort(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        click("nav-featured", cx);
+        click("sort", cx);
+        click("sort-name", cx);
+        click("nav-search", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.sort(), Sort::Default));
+        assert_eq!(shown_titles(&view, cx), ["alpha", "beta", "gamma"]);
+        click("nav-most-seeded", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.sort(), Sort::Seeders));
+        click("nav-featured", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.sort(), Sort::Name));
+        assert_eq!(shown_titles(&view, cx), ["busy", "pinned"]);
+    }
+
+    #[gpui::test]
+    fn the_sort_list_works_from_the_keyboard(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        // Focus moves are only reported in the window in front.
+        cx.update(|window, _| window.activate_window());
+        click("nav-featured", cx);
+        let focused = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.update_in(cx, |this, window, _| {
+                (
+                    this.sort_button.is_focused(window),
+                    this.sort_items
+                        .iter()
+                        .position(|item| item.is_focused(window)),
+                )
+            })
+        };
+        view.update_in(cx, |this, window, cx| window.focus(&this.sort_button, cx));
+        press_enter(cx);
+        // It opens on the sort in use, and Up and Down move.
+        assert_eq!(focused(&view, cx), (false, Some(0)));
+        let tree = a11y(cx);
+        let first = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|node| node["aria"]["label"] == "Pinned order")
+            .unwrap();
+        assert_eq!(first["aria"]["role"], "MenuItemRadio");
+        assert_eq!(first["aria"]["toggled"], "True");
+        assert_eq!(spoken(&tree, r#"Name("sort")"#)["expanded"], true);
+        cx.simulate_keystrokes("down");
+        assert_eq!(focused(&view, cx), (false, Some(1)));
+        cx.simulate_keystrokes("up up");
+        assert_eq!(focused(&view, cx).1, Some(4));
+        cx.simulate_keystrokes("down down");
+        press_enter(cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.sort(), Sort::Seeders);
+            assert!(!this.sort_menu);
+        });
+        assert_eq!(focused(&view, cx), (true, None));
+        assert_eq!(shown_titles(&view, cx), ["busy", "pinned"]);
+
+        // Esc closes it and gives the keyboard back to the button.
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert!(this.sort_menu));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| assert!(!this.sort_menu));
+        assert_eq!(focused(&view, cx), (true, None));
+        // So does moving the focus away.
+        press_enter(cx);
+        view.update_in(cx, |this, window, cx| {
+            window.focus(&this.input.focus_handle(cx), cx)
+        });
+        settle(cx);
+        view.read_with(cx, |this, _| assert!(!this.sort_menu));
+        assert!(cx.debug_bounds("sort-name").is_none());
+    }
+
+    /// 40 repositories, most seeded first, and a fake history that dates
+    /// `r07` at 7 seconds after 1970: later ones are newer.
+    fn dated(calls: &Arc<std::sync::Mutex<Vec<String>>>) -> Backend {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.most_seeded = Arc::new(|_| {
+            Ok(api::SeedList {
+                results: (0..40)
+                    .map(|n| seeded(&format!("r{n:02}"), 100 - n))
+                    .collect(),
+                node: "seed.example".to_string(),
+                ordered: true,
+            })
+        });
+        let calls = calls.clone();
+        backend.last_commit = Arc::new(move |rid: &str, _| {
+            calls.lock().unwrap().push(rid.to_string());
+            Ok(rid.strip_prefix("rad:zr").and_then(|n| n.parse().ok()))
+        });
+        backend
+    }
+
+    #[gpui::test]
+    fn recently_updated_dates_the_first_thirty_one_by_one_and_keeps_them_a_day(
+        cx: &mut TestAppContext,
+    ) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (view, cx) = open("", dated(&calls), cx);
+        click("nav-most-seeded", cx);
+        assert!(calls.lock().unwrap().is_empty());
+        click("sort", cx);
+        click("sort-updated", cx);
+        // One request for each of the first 30, in the list's order.
+        let expected: Vec<String> = (0..30).map(|n| format!("rad:zr{n:02}")).collect();
+        assert_eq!(*calls.lock().unwrap(), expected);
+        let titles = shown_titles(&view, cx);
+        assert_eq!(&titles[..3], ["r29", "r28", "r27"]);
+        // The ones without a date follow, most seeded first.
+        assert_eq!(&titles[29..32], ["r00", "r30", "r31"]);
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Recently updated: the 30 most seeded on seed.example: 40 results, sorted by Recently updated"
+        );
+        assert!(
+            spoken(&tree, r#"NamedInteger("row", 29)"#)["label"]
+                .as_str()
+                .unwrap()
+                .starts_with("r29, repository, 71 seeds, updated ")
+        );
+
+        // Within the day the dates are not asked for again.
+        click("nav-search", cx);
+        click("nav-most-seeded", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.sort(), Sort::Updated));
+        assert_eq!(calls.lock().unwrap().len(), 30);
+        assert_eq!(&shown_titles(&view, cx)[..1], ["r29"]);
+
+        // A day later they are.
+        cx.executor()
+            .advance_clock(DATE_KEPT_FOR + Duration::from_secs(1));
+        click("nav-search", cx);
+        click("nav-most-seeded", cx);
+        assert_eq!(calls.lock().unwrap().len(), 60);
+    }
+
+    #[gpui::test]
+    fn leaving_most_seeded_stops_fetching_dates(cx: &mut TestAppContext) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (view, cx) = open("", dated(&calls), cx);
+        click("nav-most-seeded", cx);
+        view.update(cx, |this, cx| {
+            this.set_sort(Sort::Updated, cx);
+            assert!(this.dates_loading);
+            this.set_view(View::Featured, cx);
+            assert!(!this.dates_loading);
+            // Most seeded opens by seeders again, for the part below.
+            this.sorts.clear();
+        });
+        settle(cx);
+        assert!(calls.lock().unwrap().is_empty());
+        // So does choosing another sort.
+        click("nav-most-seeded", cx);
+        view.update(cx, |this, cx| {
+            this.set_sort(Sort::Updated, cx);
+            this.set_sort(Sort::Name, cx);
+        });
+        settle(cx);
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_new_texts_follow_a_language_switch(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        click("nav-most-seeded", cx);
+        view.update(cx, |this, cx| this.set_language(i18n::Lang::Es, cx));
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("nav-most-seeded")"#)["label"],
+            "Más sembrados"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Más sembrados en seed.example: 3 resultados"
+        );
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 0)"#)["label"],
+            "top, repositorio, 21 semillas"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("sort")"#)["label"],
+            "Ordenar por: Semillas"
+        );
+        i18n::set(i18n::Lang::En);
+    }
+
     /// Saves these results in the index file, as rad-meta would.
     fn save_outside(path: &std::path::Path, names: &[&str]) {
         let mut index = LocalIndex::load_from(path).unwrap_or_default();
@@ -8554,5 +10370,305 @@ mod ui_tests {
             this.smooth = true;
             assert!(!this.smooth_on(cx));
         });
+    }
+
+    // --- Settings ---
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "radar-{name}-{}-{}",
+            std::process::id(),
+            NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    fn focused(cx: &mut VisualTestContext) -> String {
+        focus_of(&a11y(cx), "gpui_focus")
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[gpui::test]
+    fn the_settings_panel_keeps_the_keyboard_until_escape(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.log_dir = Some(temp_dir("log"));
+        let (view, cx) = open("alpha", backend, cx);
+        cx.update(|window, _| window.activate_window());
+        settle(cx);
+        assert!(cx.debug_bounds("settings").is_none());
+        view.update_in(cx, |this, window, cx| {
+            window.focus(&this.settings_button, cx)
+        });
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("settings-button")"#)["label"],
+            "Settings"
+        );
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert!(this.settings_open));
+        let tree = a11y(cx);
+        let dialog = spoken(&tree, r#"Name("settings")"#);
+        assert_eq!(dialog["role"], "Dialog");
+        assert_eq!(dialog["label"], "Settings");
+        // The keyboard starts on the theme in use.
+        assert_eq!(
+            focus_of(&tree, "gpui_focus"),
+            r#"NamedInteger("settings-theme", 0)"#
+        );
+        let system = spoken(&tree, r#"NamedInteger("settings-theme", 0)"#);
+        assert_eq!(system["role"], "RadioButton");
+        assert_eq!(system["toggled"], "True");
+        // Tab goes round the panel's controls and never leaves it: three
+        // themes, five languages, the update check, the log and Close.
+        let mut seen = Vec::new();
+        for _ in 0..11 {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            seen.push(focused(cx));
+        }
+        assert_eq!(seen[9], r#"Name("settings-close")"#);
+        assert_eq!(seen[10], r#"NamedInteger("settings-theme", 0)"#);
+        assert!(
+            seen.iter().all(|id| id.contains("settings")),
+            "the keyboard left the panel: {seen:?}"
+        );
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        assert_eq!(focused(cx), r#"Name("settings-close")"#);
+        // Up and Down move in the panel, not through the results.
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(0)));
+        assert_eq!(focused(cx), r#"NamedInteger("settings-theme", 0)"#);
+        // Esc closes it and gives the keyboard back to the Settings button.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(!this.settings_open);
+            // Esc only closed the panel.
+            assert_eq!(this.selected, Some(0));
+        });
+        assert!(cx.debug_bounds("settings").is_none());
+        assert_eq!(focused(cx), r#"Name("settings-button")"#);
+        // The close button does the same.
+        click("settings-button", cx);
+        click("settings-close", cx);
+        view.read_with(cx, |this, _| assert!(!this.settings_open));
+    }
+
+    #[gpui::test]
+    fn the_theme_and_the_update_check_are_picked_in_settings_and_kept(cx: &mut TestAppContext) {
+        let dir = temp_dir("settings");
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.theme_path = Some(dir.join("theme"));
+        let updates_path = backend.updates_path.clone().unwrap();
+        let (view, cx) = open("alpha", backend, cx);
+        click("settings-button", cx);
+        click("theme-light", cx);
+        assert_eq!(theme::choice(), theme::Choice::Light);
+        assert_eq!(theme::palette().bg, theme::LIGHT.bg);
+        assert_eq!(
+            theme::read_setting(&dir.join("theme")),
+            Some(theme::Choice::Light)
+        );
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("settings-theme", 1)"#)["toggled"],
+            "True"
+        );
+        click("theme-dark", cx);
+        assert_eq!(theme::palette().bg, theme::DARK.bg);
+        assert_eq!(
+            theme::read_setting(&dir.join("theme")),
+            Some(theme::Choice::Dark)
+        );
+
+        // The update check: on, then off and kept, then on again.
+        let updates = spoken(&a11y(cx), r#"Name("settings-updates")"#);
+        assert_eq!(updates["role"], "CheckBox");
+        assert_eq!(updates["toggled"], "True");
+        click("settings-updates", cx);
+        view.read_with(cx, |this, _| assert!(!this.update_check_on));
+        assert!(updates::UpdateState::load(&updates_path).disabled);
+        assert_eq!(
+            spoken(&a11y(cx), r#"Name("settings-updates")"#)["toggled"],
+            "False"
+        );
+        click("settings-updates", cx);
+        view.read_with(cx, |this, _| assert!(this.update_check_on));
+        assert!(!updates::UpdateState::load(&updates_path).disabled);
+
+        // The language, as in the sidebar's list.
+        click("settings-language-fr", cx);
+        assert_eq!(i18n::current(), i18n::Lang::Fr);
+        i18n::set(i18n::Lang::En);
+        theme::set_choice(theme::Choice::System);
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_file(updates_path).ok();
+    }
+
+    #[gpui::test]
+    fn an_environment_variable_wins_and_the_panel_says_so(cx: &mut TestAppContext) {
+        let dir = temp_dir("settings-env");
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.theme_path = Some(dir.join("theme"));
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, _| {
+            this.overrides = Overrides {
+                theme: Some(theme::Choice::Dark),
+                language: Some(i18n::Lang::Fr),
+                updates_off: true,
+            };
+        });
+        click("settings-button", cx);
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("settings-theme-note")"#)["label"],
+            "Set by RADAR_THEME=dark, which wins over this setting."
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("settings-updates-note")"#)["label"],
+            "Set by RADAR_UPDATE_CHECK=off, which wins over this setting."
+        );
+        assert!(
+            spoken(&tree, r#"Name("settings-language-note")"#)["label"]
+                .as_str()
+                .unwrap()
+                .contains("Français")
+        );
+        // The theme the variable names is shown, and the others can't be
+        // picked or reached with the keyboard.
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("settings-theme", 2)"#)["toggled"],
+            "True"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("settings-updates")"#)["toggled"],
+            "False"
+        );
+        assert_eq!(focus_of(&tree, "gpui_focus"), a11y_settings_language_id(0));
+        click("theme-light", cx);
+        click("settings-updates", cx);
+        assert_eq!(theme::choice(), theme::Choice::System);
+        assert!(!dir.join("theme").exists());
+        view.read_with(cx, |this, _| assert!(this.settings_open));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn a11y_settings_language_id(ix: usize) -> String {
+        let lang = i18n::Lang::ALL[ix] as usize;
+        format!(r#"NamedInteger("settings-language", {lang})"#)
+    }
+
+    #[gpui::test]
+    fn open_log_folder_opens_the_folder_of_the_log(cx: &mut TestAppContext) {
+        let dir = temp_dir("log");
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.log_dir = Some(dir.clone());
+        let (_view, cx) = open("", backend, cx);
+        click("settings-button", cx);
+        assert_eq!(
+            spoken(&a11y(cx), r#"Name("settings-log")"#)["label"],
+            "Open log folder"
+        );
+        click("settings-log", cx);
+        // The test platform records the folder; nothing opens.
+        assert_eq!(cx.opened_path(), Some(dir.clone()));
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// How the README writes a key bound as `keystroke`, such as `Ctrl K`
+    /// for `ctrl-k` (and for `cmd-k`, which the README names beside it).
+    fn readme_keys(keystroke: &gpui::KeybindingKeystroke) -> String {
+        let modifiers = keystroke.modifiers();
+        let mut parts = Vec::new();
+        if modifiers.control || modifiers.platform {
+            parts.push("Ctrl".to_string());
+        }
+        if modifiers.alt {
+            parts.push("Alt".to_string());
+        }
+        if modifiers.shift {
+            parts.push("Shift".to_string());
+        }
+        let key = keystroke.key();
+        parts.push(match key {
+            "pagedown" => "Page Down".to_string(),
+            "pageup" => "Page Up".to_string(),
+            "escape" => "Esc".to_string(),
+            key if key.chars().count() == 1 => key.to_uppercase(),
+            key => {
+                let mut chars = key.chars();
+                let first = chars.next().unwrap().to_uppercase();
+                format!("{first}{}", chars.as_str())
+            }
+        });
+        parts.join(" ")
+    }
+
+    #[gpui::test]
+    fn every_bound_key_is_in_the_settings_and_the_readme(cx: &mut TestAppContext) {
+        let bound: Vec<String> = cx.update(|cx| {
+            bind_keys(cx);
+            crate::selectable_text::bind_keys(cx);
+            cx.key_bindings()
+                .borrow()
+                .bindings()
+                .flat_map(|binding| binding.keystrokes().iter().map(readme_keys))
+                .collect()
+        });
+        assert!(bound.len() >= 16, "{bound:?}");
+        let listed: Vec<&str> = shortcuts()
+            .iter()
+            .flat_map(|(keys, _)| keys.split(" / "))
+            .collect();
+        let readme = include_str!("../README.md");
+        let table = readme
+            .split("## Keyboard")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .expect("the README has a Keyboard section");
+        for keys in &bound {
+            assert!(
+                listed.contains(&keys.as_str()),
+                "{keys} is not in the settings' list"
+            );
+        }
+        for keys in &listed {
+            assert!(
+                table.contains(&format!("`{keys}`")),
+                "{keys} is not in the README's Keyboard table"
+            );
+        }
+    }
+
+    // --- Tooltips ---
+
+    /// Rests the pointer on `name` long enough for its tooltip.
+    fn hover(name: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is not on screen"));
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn icon_buttons_and_cut_off_text_show_their_full_text(cx: &mut TestAppContext) {
+        let (_view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        assert!(cx.debug_bounds("tooltip Next result").is_none());
+        hover("next", cx);
+        assert!(cx.debug_bounds("tooltip Next result").is_some());
+        hover("search-clear", cx);
+        assert!(cx.debug_bounds("tooltip Clear search").is_some());
+        hover("settings-button", cx);
+        assert!(cx.debug_bounds("tooltip Settings").is_some());
+        hover("row-1", cx);
+        assert!(cx.debug_bounds("tooltip beta").is_some());
+        hover("copy-line-rid", cx);
+        assert!(cx.debug_bounds("tooltip Repository: rad:zalpha").is_some());
     }
 }

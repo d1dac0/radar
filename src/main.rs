@@ -44,6 +44,7 @@ fn main() {
         .with_assets(theme::Assets)
         .run(move |cx: &mut App| {
             i18n::init();
+            theme::init();
             // Less motion: placeholders stop pulsing and scrolling stops gliding.
             cx.set_reduce_motion(motion::reduced());
             text_input::bind_keys(cx);

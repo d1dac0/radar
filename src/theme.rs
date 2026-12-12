@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{AssetSource, Hsla, SharedString, WindowAppearance, rgb, rgba};
@@ -77,29 +78,135 @@ pub const LIGHT: Palette = Palette {
     patch: 0x4f3bd1ff,
 };
 
+// The theme in use, and the one picked in the settings. Tests each run on
+// their own thread, so there both are per thread, as with the language.
+#[cfg(not(test))]
 static USE_LIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static USE_LIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CHOICE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn use_light() -> bool {
+    #[cfg(not(test))]
+    return USE_LIGHT.load(Ordering::Relaxed);
+    #[cfg(test)]
+    return USE_LIGHT.with(|light| light.get());
+}
+
+fn set_use_light(light: bool) {
+    #[cfg(not(test))]
+    USE_LIGHT.store(light, Ordering::Relaxed);
+    #[cfg(test)]
+    USE_LIGHT.with(|cell| cell.set(light));
+}
 
 /// The theme in use.
 pub fn palette() -> &'static Palette {
-    if USE_LIGHT.load(Ordering::Relaxed) {
-        &LIGHT
-    } else {
-        &DARK
+    if use_light() { &LIGHT } else { &DARK }
+}
+
+/// Which theme to use: the system's, or always light or dark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    System,
+    Light,
+    Dark,
+}
+
+impl Choice {
+    pub const ALL: [Choice; 3] = [Choice::System, Choice::Light, Choice::Dark];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Choice::System => "system",
+            Choice::Light => "light",
+            Choice::Dark => "dark",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Choice> {
+        let code = code.trim().to_ascii_lowercase();
+        Choice::ALL.into_iter().find(|choice| choice.code() == code)
     }
 }
 
-/// Follows the system's light or dark setting. `RADAR_THEME=light` or
-/// `RADAR_THEME=dark` overrides it.
-pub fn follow(appearance: WindowAppearance) {
-    let light = match std::env::var("RADAR_THEME").ok().as_deref() {
-        Some("light") => true,
-        Some("dark") => false,
-        _ => matches!(
+/// The theme picked in the settings.
+pub fn choice() -> Choice {
+    #[cfg(not(test))]
+    let index = CHOICE.load(Ordering::Relaxed);
+    #[cfg(test)]
+    let index = CHOICE.with(|choice| choice.get());
+    Choice::ALL
+        .get(usize::from(index))
+        .copied()
+        .unwrap_or(Choice::System)
+}
+
+/// Picks a theme; `follow` then applies it.
+pub fn set_choice(choice: Choice) {
+    let index = choice as u8;
+    #[cfg(not(test))]
+    CHOICE.store(index, Ordering::Relaxed);
+    #[cfg(test)]
+    CHOICE.with(|cell| cell.set(index));
+}
+
+/// `RADAR_THEME=light` or `dark`, which wins over the setting.
+pub fn env_choice() -> Option<Choice> {
+    std::env::var("RADAR_THEME")
+        .ok()
+        .and_then(|value| Choice::from_code(&value))
+        .filter(|choice| *choice != Choice::System)
+}
+
+/// Light or dark: `RADAR_THEME`, then the theme picked in the settings,
+/// then the system's.
+pub fn light_for(env: Option<Choice>, picked: Choice, appearance: WindowAppearance) -> bool {
+    match env.unwrap_or(picked) {
+        Choice::Light => true,
+        Choice::Dark => false,
+        Choice::System => matches!(
             appearance,
             WindowAppearance::Light | WindowAppearance::VibrantLight
         ),
-    };
-    USE_LIGHT.store(light, Ordering::Relaxed);
+    }
+}
+
+/// Follows the system's light or dark setting, unless a theme was picked in
+/// the settings or `RADAR_THEME` names one.
+pub fn follow(appearance: WindowAppearance) {
+    set_use_light(light_for(env_choice(), choice(), appearance));
+}
+
+/// Where the picked theme is kept.
+pub fn setting_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("radar").join("theme"))
+}
+
+/// The theme kept at `path`; none when the file is missing or unreadable.
+pub fn read_setting(path: &std::path::Path) -> Option<Choice> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| Choice::from_code(&text))
+}
+
+pub fn save_setting(path: &std::path::Path, choice: Choice) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, choice.code())
+}
+
+/// Sets the theme Radar starts with, from the settings.
+pub fn init() {
+    if let Some(choice) = setting_path().and_then(|path| read_setting(&path)) {
+        set_choice(choice);
+    }
 }
 
 fn color(value: u32) -> Hsla {
@@ -252,6 +359,9 @@ icons!(
     "refresh",
     "alert",
     "check",
+    "settings",
+    "sort",
+    "star",
     "win-minimize",
     "win-maximize",
     "win-restore",
@@ -362,5 +472,31 @@ mod tests {
         for kind in Kind::ALL {
             assert!(icon_bytes(kind_icon(kind)).is_some());
         }
+    }
+
+    #[test]
+    fn the_variable_wins_then_the_picked_theme_then_the_system() {
+        let light = WindowAppearance::Light;
+        let dark = WindowAppearance::Dark;
+        assert!(light_for(None, Choice::System, light));
+        assert!(!light_for(None, Choice::System, dark));
+        assert!(light_for(None, Choice::Light, dark));
+        assert!(!light_for(None, Choice::Dark, light));
+        assert!(!light_for(Some(Choice::Dark), Choice::Light, light));
+        assert!(light_for(Some(Choice::Light), Choice::Dark, dark));
+    }
+
+    #[test]
+    fn the_picked_theme_is_kept() {
+        let path = std::env::temp_dir()
+            .join(format!("radar-theme-{}", std::process::id()))
+            .join("theme");
+        assert_eq!(read_setting(&path), None);
+        save_setting(&path, Choice::Light).unwrap();
+        assert_eq!(read_setting(&path), Some(Choice::Light));
+        std::fs::write(&path, "purple").unwrap();
+        assert_eq!(read_setting(&path), None);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        assert_eq!(Choice::from_code(" Dark\n"), Some(Choice::Dark));
     }
 }
