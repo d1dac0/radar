@@ -8274,7 +8274,7 @@ mod ui_tests {
         };
         assert_eq!(label_of(stale, cx), said());
         switch_language(&view, i18n::Lang::Pt, cx);
-        assert!(label_of(stale, cx).starts_with("A busca"));
+        assert!(label_of(stale, cx).starts_with("A pesquisa"));
         assert_eq!(label_of(stale, cx), said());
         i18n::set(i18n::Lang::En);
     }
