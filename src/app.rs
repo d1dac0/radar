@@ -3969,8 +3969,10 @@ mod ui_tests {
                     node: "seed.example".to_string(),
                 })
             }),
-            detail: Arc::new(|_, _| {
+            // "rad:zalpha" is named "alpha".
+            detail: Arc::new(|rid: &str, _| {
                 Ok(api::RepoDetail {
+                    name: rid.strip_prefix("rad:z").map(str::to_string),
                     head: Some("abc123".to_string()),
                     seeding: 4,
                     open_issues: 7,
@@ -5095,6 +5097,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.detail = Arc::new(|_, _| {
             Ok(api::RepoDetail {
+                name: None,
                 head: Some("abc123".to_string()),
                 seeding: 1,
                 open_issues: 0,
@@ -5169,6 +5172,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.detail = Arc::new(|_, _| {
             Ok(api::RepoDetail {
+                name: None,
                 head: None,
                 seeding: 1,
                 open_issues: 0,
@@ -5206,6 +5210,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.detail = Arc::new(move |_, _| {
             Ok(api::RepoDetail {
+                name: None,
                 head: None,
                 seeding: 1,
                 open_issues: 0,

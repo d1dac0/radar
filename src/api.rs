@@ -1130,6 +1130,8 @@ pub struct Readme {
 /// What the reading pane shows beyond the search result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepoDetail {
+    /// The repository's name, so an issue or patch can say where it is from.
+    pub name: Option<String>,
     pub head: Option<String>,
     pub seeding: u32,
     pub open_issues: u32,
@@ -1153,12 +1155,13 @@ struct SeedReadme {
 fn parse_repo_detail(json: &str) -> Result<RepoDetail> {
     let repo: SeedRepo =
         serde_json::from_str(json).context("Could not read the seed node's repository")?;
-    let meta = repo
+    let (name, meta) = repo
         .payloads
         .project
-        .map(|project| project.meta)
+        .map(|project| (non_blank(project.data.name), project.meta))
         .unwrap_or_default();
     Ok(RepoDetail {
+        name,
         // An unsafe head is dropped, so no README request is built from it.
         head: meta.head.filter(|head| is_hex(head)),
         seeding: repo.seeding,
@@ -1395,6 +1398,7 @@ mod tests {
             (40, 77, 2)
         );
         assert_eq!(detail.head.as_deref(), Some("d7d3"));
+        assert_eq!(detail.name.as_deref(), Some("radicle-ci-broker"));
         assert_eq!(detail.delegates[0].alias.as_deref(), Some("liw"));
         assert_eq!(detail.delegates[1].alias, None);
     }
