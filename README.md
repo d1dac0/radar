@@ -18,13 +18,13 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - Read a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
 - Read the README of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, one block at a time, and links open in the browser. A very long code block, list or table, or a README that isn't Markdown, is drawn in parts of 100 lines, or 50 items or rows, so a selection there reaches one part at a time. A README is cut at 400,000 characters and a description at 20,000, with a note.
 - Copy the RID, the web link or the `rad clone` command with one click.
-- Open any result on app.radicle.xyz.
+- Open any result on app.radicle.xyz, through the seed node that answered for its repository (the first one set, until one has).
 - Select and copy any text in the reading pane. Web addresses in it open in the browser.
 - Keeps working when search is down by asking a seed node instead. See [below](#when-the-search-service-is-down).
 - Use it with the keyboard alone. Every control is reachable with Tab. Screen readers get names, states and the text of each result and of the reading pane; see [accessibility](docs/accessibility.md).
 - Light or dark, following your system setting.
 - Remembers the window's size and position.
-- Save results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
+- Save results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved. Opening **Saved** reads the file again, so what rad-meta saved shows up, and a saved repository's name, description and date are brought up to date when you open it. **Undo** under "Removed" puts a removed result back. Messages about a problem stay until you close them.
 - Says when a newer version is out, with a link to it. The sidebar shows the version you have.
 - Explains itself the first time, with a short welcome and a way to browse the latest repositories.
 
@@ -106,7 +106,8 @@ Platform notes:
 | `Space` / `Shift Space` | Scroll the reading pane down or up by a page, when the pane or the results list has the keyboard |
 | `Ctrl O` | Open the selected result in the browser |
 | `Ctrl D` | Save or remove the selected result |
-| `Esc` | In the search box, clear it. Otherwise close the language list, or the reading pane. |
+| `Ctrl Z` | Undo a removal while its message is on screen |
+| `Esc` | In the search box, clear it. Otherwise close the language list, a message about a problem, or the reading pane. |
 | `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list, the start screen's suggestions, the reading pane and its buttons |
 | `Enter` or `Space` | Press the focused control |
 
