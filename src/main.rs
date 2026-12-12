@@ -14,6 +14,7 @@ mod net;
 mod old_files;
 mod recent;
 mod selectable_text;
+mod smooth_scroll;
 mod text_input;
 mod theme;
 mod updates;

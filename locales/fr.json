@@ -143,5 +143,13 @@
   "link.disguised": "Ce lien ouvre {real}, pas {shown}",
   "language.name": "Langue : {language}",
   "language.menu": "Langues",
-  "pane.reading": "Volet de lecture"
+  "pane.reading": "Volet de lecture",
+  "notice.badge": "SECOURS",
+  "what.id": "ID",
+  "result.unnamed": "(sans nom)",
+  "result.untitled": "(sans titre)",
+  "markdown.image": "image",
+  "index.read_failed": "Impossible de lire votre index enregistré {path}",
+  "index.backup_failed": "Impossible de conserver une copie de l'index endommagé {path}",
+  "index.backup_failed_at": "Impossible de conserver une copie de l'index endommagé dans {backup}"
 }

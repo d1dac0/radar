@@ -13,6 +13,7 @@ use gpui::{
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::api::shown_text;
+use crate::i18n::t;
 use crate::selectable_text::{Link, SelectableText, find_links, normalised_link};
 use crate::theme;
 
@@ -172,7 +173,7 @@ impl InlineBuilder {
                 };
                 // A picture can't be shown, so its description stands in.
                 if *tag == TagEnd::Image && start == self.out.text.len() {
-                    self.push("image", false);
+                    self.push(&t!("markdown.image"), false);
                 }
                 let end = self.out.text.len();
                 // Only an address that parses becomes a link, in its normal
