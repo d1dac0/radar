@@ -309,10 +309,7 @@ impl Radar {
         });
         // No `rad clone` outlives Radar.
         let quit = cx.on_app_quit(|this, _| {
-            for cancel in this.clone_cancels.values() {
-                cancel.cancel();
-            }
-            crate::local_node::end_all_clones();
+            this.stop_all_clones();
             async {}
         });
         window.focus(&input.focus_handle(cx), cx);
@@ -474,6 +471,15 @@ impl Radar {
             .ok();
         })
         .detach();
+    }
+
+    /// Stops every running clone, now: Radar is quitting, and may exit
+    /// before the threads watching them wake up.
+    fn stop_all_clones(&self) {
+        for cancel in self.clone_cancels.values() {
+            cancel.cancel();
+        }
+        crate::local_node::end_all_clones();
     }
 
     /// Stops the clone of `rid`, if one is running. Its state turns to
@@ -3901,7 +3907,9 @@ mod ui_tests {
             this.clone_cancels["rad:zalpha"].clone()
         });
         assert!(!cancel.is_cancelled());
-        cx.quit();
+        // What the quit handler runs. Quitting the test app part-way
+        // through a test crashes the macOS test run, so it is called here.
+        view.update(cx, |this, _| this.stop_all_clones());
         assert!(cancel.is_cancelled());
     }
 
