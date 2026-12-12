@@ -46,3 +46,18 @@ jobs:
 
       - name: Tests
         run: cargo test --locked
+
+  licences:
+    name: Licences
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-deny@0.22.3
+      # Fails on a crate whose licence is not on the list in deny.toml.
+      - name: Licences are on the allowed list
+        run: cargo deny check licenses
