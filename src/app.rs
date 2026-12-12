@@ -1,13 +1,16 @@
 // The Radar window: sidebar, result list and reading pane.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, ClickEvent, ClipboardItem, Context,
-    Div, Entity, Focusable, FontWeight, Hsla, KeyBinding, Role, ScrollHandle, SharedString,
-    Stateful, Subscription, Svg, WeakEntity, Window, WindowControlArea, actions, div,
-    linear_color_stop, linear_gradient, prelude::*, pulsating_between, px, svg,
+    Div, Entity, Focusable, FontWeight, Hsla, KeyBinding, Role, ScrollStrategy, SharedString,
+    Stateful, Subscription, Svg, UniformListScrollHandle, WeakEntity, Window, WindowControlArea,
+    actions, div, linear_color_stop, linear_gradient, prelude::*, pulsating_between, px, svg,
+    uniform_list,
 };
 
 use crate::api::{self, Kind, LocalIndex, SearchResult};
@@ -200,6 +203,15 @@ pub struct Radar {
     view: View,
     filter: Option<Kind>,
     results: Vec<SearchResult>,
+    /// Bumped whenever `results` is replaced, so what is worked out from
+    /// them is worked out again.
+    results_version: u64,
+    /// Each result's row text, by index into `results`, made the first time
+    /// the row is drawn. Made again when the results or the language change.
+    rows: Vec<Option<Rc<RowText>>>,
+    rows_lang: i18n::Lang,
+    /// Which results pass the text filter and the tab, and the tabs' counts.
+    listing: RefCell<Option<Listing>>,
     status: Status,
     /// Index into `results`.
     selected: Option<usize>,
@@ -220,7 +232,7 @@ pub struct Radar {
     notice: Option<SharedString>,
     /// Host name of the seed node that gave the results on screen.
     fallback_node: Option<String>,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     /// Set when the app starts with a query: the first answer opens its top hit.
     select_first_on_load: bool,
     /// Chosen by the timer or the user; kept for the whole outage.
@@ -298,6 +310,10 @@ impl Radar {
             view: View::Search,
             filter: None,
             results: Vec::new(),
+            results_version: 0,
+            rows: Vec::new(),
+            rows_lang: i18n::current(),
+            listing: RefCell::new(None),
             status: Status::Idle,
             selected: None,
             saved,
@@ -312,7 +328,7 @@ impl Radar {
             search_down_at: None,
             notice: None,
             fallback_node: None,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             select_first_on_load: !initial_query.trim().is_empty(),
             notice_mode: NoticeMode::Full,
             outage_announced: false,
@@ -709,7 +725,7 @@ impl Radar {
 
     fn clear_results(&mut self, cx: &mut Context<Self>) {
         self.next_generation();
-        self.results.clear();
+        self.set_results(Vec::new());
         self.status = Status::Idle;
         self.selected = None;
         self.elapsed = None;
@@ -752,7 +768,7 @@ impl Radar {
                 }
                 match outcome {
                     Ok((results, notice)) => {
-                        this.results = results;
+                        this.set_results(results);
                         this.results_query = this.active_query.clone();
                         this.stale = None;
                         if notice.is_some() {
@@ -1118,7 +1134,7 @@ impl Radar {
         self.filter = None;
         self.selected = None;
         // Results from another view would mislead if the next load fails.
-        self.results.clear();
+        self.set_results(Vec::new());
         self.stale = None;
         match view {
             View::Search => {
@@ -1136,7 +1152,7 @@ impl Radar {
             View::Saved => {
                 self.input.update(cx, |input, cx| input.set_content("", cx));
                 self.next_generation();
-                self.results = self.saved.sorted();
+                self.set_results(self.saved.sorted());
                 self.status = Status::Ready;
                 self.elapsed = None;
                 self.notice = None;
@@ -1175,27 +1191,74 @@ impl Radar {
         }
     }
 
-    /// Indices into `results` that pass the text filter and the kind tab.
-    fn visible(&self, cx: &App) -> Vec<usize> {
-        let text = self.local_filter_text(cx);
-        self.results
-            .iter()
-            .enumerate()
-            .filter(|(_, result)| {
-                self.filter.is_none_or(|kind| result.kind() == kind) && result.matches_text(&text)
-            })
-            .map(|(ix, _)| ix)
-            .collect()
+    /// Replaces the results, and drops what was worked out from the old ones.
+    fn set_results(&mut self, results: Vec<SearchResult>) {
+        self.results = results;
+        self.results_version += 1;
+        self.rows.clear();
+        self.listing.replace(None);
     }
 
-    fn count(&self, kind: Option<Kind>, cx: &App) -> usize {
+    /// Which results pass the text filter and the tab, with the tabs' counts.
+    /// Worked out in one pass, and again only when the results, the filter
+    /// text or the tab change.
+    fn listing(&self, cx: &App) -> (Rc<Vec<usize>>, [usize; 4]) {
         let text = self.local_filter_text(cx);
-        self.results
-            .iter()
-            .filter(|result| {
-                kind.is_none_or(|kind| result.kind() == kind) && result.matches_text(&text)
-            })
-            .count()
+        if let Some(listing) = &*self.listing.borrow()
+            && listing.results_version == self.results_version
+            && listing.filter == self.filter
+            && listing.text == text
+        {
+            return (listing.visible.clone(), listing.counts);
+        }
+        let mut visible = Vec::new();
+        let mut counts = [0; 4];
+        for (ix, result) in self.results.iter().enumerate() {
+            if !result.matches_text(&text) {
+                continue;
+            }
+            counts[0] += 1;
+            counts[kind_slot(result.kind())] += 1;
+            if self.filter.is_none_or(|kind| result.kind() == kind) {
+                visible.push(ix);
+            }
+        }
+        let visible = Rc::new(visible);
+        self.listing.replace(Some(Listing {
+            results_version: self.results_version,
+            filter: self.filter,
+            text,
+            visible: visible.clone(),
+            counts,
+        }));
+        (visible, counts)
+    }
+
+    /// Indices into `results` that pass the text filter and the kind tab,
+    /// in order.
+    fn visible(&self, cx: &App) -> Rc<Vec<usize>> {
+        self.listing(cx).0
+    }
+
+    /// How many results a tab holds: `None` is All.
+    fn count(&self, kind: Option<Kind>, cx: &App) -> usize {
+        self.listing(cx).1[kind.map_or(0, kind_slot)]
+    }
+
+    /// The text of result `ix`'s row, made the first time it is needed.
+    fn row_text(&mut self, ix: usize) -> Rc<RowText> {
+        let lang = i18n::current();
+        if lang != self.rows_lang {
+            // Kinds, issue numbers and dates are translated.
+            self.rows.clear();
+            self.rows_lang = lang;
+        }
+        if self.rows.len() != self.results.len() {
+            self.rows.resize(self.results.len(), None);
+        }
+        self.rows[ix]
+            .get_or_insert_with(|| Rc::new(RowText::new(&self.results[ix])))
+            .clone()
     }
 
     fn move_selection(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -1205,7 +1268,7 @@ impl Radar {
         }
         let current = self
             .selected
-            .and_then(|selected| visible.iter().position(|ix| *ix == selected));
+            .and_then(|selected| visible.binary_search(&selected).ok());
         let next = match current {
             Some(position) => {
                 (position as isize + step).clamp(0, visible.len() as isize - 1) as usize
@@ -1214,7 +1277,7 @@ impl Radar {
             None => 0,
         };
         self.selected = Some(visible[next]);
-        self.scroll.scroll_to_item(next);
+        self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -1513,7 +1576,7 @@ impl Radar {
 
     // --- Result list ---
 
-    fn render_list(&self, visible: &[usize], cx: &mut Context<Self>) -> Div {
+    fn render_list(&self, visible: &Rc<Vec<usize>>, cx: &mut Context<Self>) -> Div {
         let heading = match self.view {
             View::Search if self.active_query.is_empty() => t!("nav.search"),
             View::Search if self.stale.is_some() => {
@@ -1555,12 +1618,32 @@ impl Radar {
                     }
                 }))
                 .flex_1()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .pb_2()
-                .children(visible.iter().enumerate().map(|(position, ix)| {
-                    self.render_row(*ix, &self.results[*ix], (position, visible.len()), cx)
-                }))
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child({
+                    // Only the rows in view are built, so thousands of
+                    // results cost no more to draw than a screenful.
+                    let visible = visible.clone();
+                    uniform_list(
+                        "result-rows",
+                        visible.len(),
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .map(|position| {
+                                    this.render_row(
+                                        visible[position],
+                                        (position, visible.len()),
+                                        cx,
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .flex_1()
+                    .px_2()
+                    .track_scroll(&self.scroll)
+                })
                 .into_any_element(),
         };
 
@@ -1833,47 +1916,43 @@ impl Radar {
     }
 
     fn render_row(
-        &self,
+        &mut self,
         ix: usize,
-        result: &SearchResult,
         (position, total): (usize, usize),
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let text = self.row_text(ix);
+        let result = &self.results[ix];
         let selected = self.selected == Some(ix);
         let saved = self.saved.contains(result);
+        let local = self.is_local(result);
         let kind = result.kind();
-        let title = result.title().to_string();
-        let subtitle = match kind {
-            Kind::Repo => short(result.rid(), 14, 6),
-            Kind::Issue => t!("row.issue", id = short(result.rid(), 10, 4)),
-            Kind::Patch => t!("row.patch", id = short(result.rid(), 10, 4)),
-        };
-        let preview = one_line(result.description(), 160);
-        let spoken = [
-            Some(title.clone()),
-            Some(subtitle_spoken(kind)),
+        let mut spoken = text.spoken.clone();
+        let join = t!("spoken.join");
+        for part in [
             saved.then(|| t!("spoken.saved")),
-            self.is_local(result).then(|| t!("spoken.local")),
-            (!result.updated().is_empty()).then(|| t!("spoken.updated", when = result.updated())),
+            local.then(|| t!("spoken.local")),
+            (!text.spoken_updated.is_empty()).then(|| text.spoken_updated.clone()),
         ]
         .into_iter()
         .flatten()
-        .collect::<Vec<_>>()
-        .join(&t!("spoken.join"));
+        {
+            spoken.push_str(&join);
+            spoken.push_str(&part);
+        }
 
         div()
             .id(("row", ix))
             .debug_selector(|| format!("row-{ix}"))
             .role(Role::ListItem)
             .aria_label(spoken)
-            .aria_description(preview.clone())
+            .aria_description(text.preview.clone())
             .aria_selected(selected)
             .aria_position_in_set(position + 1)
             .aria_size_of_set(total)
             // While the list has the keyboard, the selected row is what
             // screen readers announce as Up and Down move.
             .when(selected, |el| el.aria_active_descendant())
-            .mx_2()
             .px_2()
             .py(px(9.))
             .flex()
@@ -1890,7 +1969,7 @@ impl Radar {
                         .when(saved, |el| el.bg(theme::accent())),
                 ),
             )
-            .child(avatar(&title, 30.))
+            .child(avatar(&text.title, 30.))
             .child(
                 div()
                     .flex_1()
@@ -1908,15 +1987,15 @@ impl Radar {
                                     .flex_1()
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title),
+                                    .child(text.title.clone()),
                             )
-                            .when(result.timestamp().is_some(), |el| {
+                            .when(!text.updated.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .flex_shrink_0()
                                         .text_xs()
                                         .text_color(theme::text_faint())
-                                        .child(result.updated()),
+                                        .child(text.updated.clone()),
                                 )
                             }),
                     )
@@ -1928,22 +2007,26 @@ impl Radar {
                             .text_xs()
                             .text_color(theme::text_dim())
                             .child(icon(theme::kind_icon(kind), 12., theme::kind_color(kind)))
-                            .child(div().truncate().child(subtitle))
-                            .when(self.is_local(result), |el| {
+                            .child(div().truncate().child(text.subtitle.clone()))
+                            .when(local, |el| {
                                 el.child(
                                     local_badge().debug_selector(move || format!("local-{ix}")),
                                 )
                             }),
                     )
-                    .when(!preview.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_faint())
-                                .truncate()
-                                .child(preview),
-                        )
-                    }),
+                    // Every row keeps the preview line, even empty, so all rows
+                    // are one height and the list can skip those out of view.
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_faint())
+                            .truncate()
+                            .child(if text.preview.is_empty() {
+                                SharedString::new_static(" ")
+                            } else {
+                                text.preview.clone()
+                            }),
+                    ),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.selected = Some(ix);
@@ -2573,7 +2656,7 @@ impl Render for Radar {
         let visible = self.visible(cx);
         // A filter or new results can hide the selected item.
         if let Some(selected) = self.selected
-            && !visible.contains(&selected)
+            && visible.binary_search(&selected).is_err()
         {
             self.selected = None;
         }
@@ -2786,6 +2869,69 @@ impl Control for Stateful<Div> {
                 }]);
                 style
             })
+    }
+}
+
+/// What a result's row shows and says, worked out once per result and
+/// language rather than on every draw.
+struct RowText {
+    title: SharedString,
+    /// The shortened RID, or "Issue …" / "Patch …".
+    subtitle: SharedString,
+    /// The description on one line, cut short.
+    preview: SharedString,
+    /// How long ago it changed; empty without a time.
+    updated: SharedString,
+    /// The start of what a screen reader says: "alpha, repository".
+    spoken: String,
+    /// "updated 3 days ago", said last; empty without a time.
+    spoken_updated: String,
+}
+
+impl RowText {
+    fn new(result: &SearchResult) -> Self {
+        let kind = result.kind();
+        let title = result.title().to_string();
+        let subtitle = match kind {
+            Kind::Repo => short(result.rid(), 14, 6),
+            Kind::Issue => t!("row.issue", id = short(result.rid(), 10, 4)),
+            Kind::Patch => t!("row.patch", id = short(result.rid(), 10, 4)),
+        };
+        let updated = result.updated();
+        let spoken_updated = if updated.is_empty() {
+            String::new()
+        } else {
+            t!("spoken.updated", when = updated)
+        };
+        Self {
+            spoken: [title.clone(), subtitle_spoken(kind)].join(&t!("spoken.join")),
+            title: title.into(),
+            subtitle: subtitle.into(),
+            preview: one_line(result.description(), 160).into(),
+            updated: updated.into(),
+            spoken_updated,
+        }
+    }
+}
+
+/// Which results the list shows, and how many each tab holds, for one set
+/// of results, filter text and tab.
+struct Listing {
+    results_version: u64,
+    filter: Option<Kind>,
+    text: String,
+    /// Indices into the results, in order.
+    visible: Rc<Vec<usize>>,
+    /// All, then repositories, issues and patches.
+    counts: [usize; 4],
+}
+
+/// A kind's place in `Listing::counts`.
+fn kind_slot(kind: Kind) -> usize {
+    match kind {
+        Kind::Repo => 1,
+        Kind::Issue => 2,
+        Kind::Patch => 3,
     }
 }
 
@@ -3105,12 +3251,23 @@ fn short(text: &str, head: usize, tail: usize) -> String {
 
 /// Collapses whitespace so a description fits one list line.
 fn one_line(text: &str, max_chars: usize) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max_chars)
-        .collect()
+    let mut line = String::new();
+    let mut chars = 0;
+    // Stops once the line is full, so a long description isn't read whole.
+    for word in text.split_whitespace() {
+        if chars >= max_chars {
+            break;
+        }
+        if chars > 0 {
+            line.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars().take(max_chars.saturating_sub(chars)) {
+            line.push(ch);
+            chars += 1;
+        }
+    }
+    line
 }
 
 #[cfg(test)]
@@ -4097,6 +4254,73 @@ mod ui_tests {
             ));
         });
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
+    fn thousands_of_results_build_only_the_rows_in_view(cx: &mut TestAppContext) {
+        let (backend, _loads) = counting(5_000, &Arc::new(AtomicBool::new(true)));
+        let (view, cx) = open("alpha", backend, cx);
+        assert!(cx.debug_bounds("row-0").is_some());
+        assert!(cx.debug_bounds("row-4000").is_none());
+        assert!(cx.debug_bounds("row-4999").is_none());
+        // Only the rows drawn had their text worked out.
+        let made = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |this, _| this.rows.iter().flatten().count())
+        };
+        let first = made(&view, cx);
+        assert!(first > 0 && first < 50, "{first}");
+
+        // The tabs still count all of them, and screen readers hear where
+        // each row sits among them.
+        let tree = a11y(cx);
+        assert_eq!(spoken(&tree, r#"Name("tab-all")"#)["label"], "All, 5000");
+        let row = spoken(&tree, r#"NamedInteger("row", 0)"#);
+        assert_eq!(row["position_in_set"], 1);
+        assert_eq!(row["size_of_set"], 5000);
+
+        // Up from no selection goes to the last result and scrolls it into
+        // view; the top of the list is no longer built.
+        cx.simulate_keystrokes("escape up");
+        settle(cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(4999)));
+        assert!(cx.debug_bounds("row-4999").is_some());
+        assert!(cx.debug_bounds("row-0").is_none());
+        let tree = a11y(cx);
+        let row = spoken(&tree, r#"NamedInteger("row", 4999)"#);
+        assert_eq!(row["position_in_set"], 5000);
+        assert_eq!(row["selected"], true);
+        // Then Up moves one row and keeps it in view.
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(4998)));
+        assert!(cx.debug_bounds("row-4998").is_some());
+        assert!(made(&view, cx) < 100);
+    }
+
+    #[gpui::test]
+    fn row_text_is_made_again_in_another_language(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|_| {
+            let mut alpha = repo("alpha");
+            if let SearchResult::Repo(repo) = &mut alpha {
+                repo.timestamp = Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs() as i64,
+                );
+            }
+            Ok(vec![alpha])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        let label = |cx: &mut VisualTestContext| {
+            spoken(&a11y(cx), r#"NamedInteger("row", 0)"#)["label"].clone()
+        };
+        assert_eq!(label(cx), "alpha, repository, updated today");
+        view.update(cx, |this, cx| this.set_language(i18n::Lang::Es, cx));
+        let spanish = label(cx);
+        i18n::set(i18n::Lang::En);
+        assert_eq!(spanish, "alpha, repositorio, actualizado hoy");
     }
 
     #[gpui::test]
