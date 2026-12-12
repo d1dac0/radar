@@ -1290,6 +1290,159 @@ fn seed_search_on(
     Ok((answer, node))
 }
 
+// --- Most seeded and Featured ---
+
+/// The repositories one seed node listed for the Most seeded or the Featured
+/// view.
+pub struct SeedList {
+    pub results: Vec<SearchResult>,
+    /// Host name of the node that answered.
+    pub node: String,
+    /// False when the node did not answer highest seed count first: Radar
+    /// sorted its first page itself, so it is not the network's top.
+    pub ordered: bool,
+}
+
+/// Only code projects are listed: an entry without the project payload has
+/// no name, and is something else stored on the node.
+fn named_only(results: Vec<SearchResult>) -> Vec<SearchResult> {
+    results
+        .into_iter()
+        .filter(|result| {
+            matches!(result, SearchResult::Repo(repo)
+                if repo.name.as_deref().is_some_and(|name| !name.trim().is_empty()))
+        })
+        .collect()
+}
+
+fn seed_count(result: &SearchResult) -> u32 {
+    match result {
+        SearchResult::Repo(repo) => repo.seeding.unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Checks that `results` come highest seed count first; if not, sorts them
+/// that way (ties keep their order) and says so.
+fn by_seeds(mut results: Vec<SearchResult>) -> (Vec<SearchResult>, bool) {
+    let ordered = results
+        .windows(2)
+        .all(|pair| seed_count(&pair[0]) >= seed_count(&pair[1]));
+    if !ordered {
+        results.sort_by_key(|result| std::cmp::Reverse(seed_count(result)));
+    }
+    (results, ordered)
+}
+
+/// The repositories a seed node holds, most seeded first: one request for
+/// its first page of 100 (`/repos/search` with no words). Blocking.
+pub fn most_seeded(cancel: &Cancel) -> Result<SeedList> {
+    with_seeds(|nodes, fetch| most_seeded_on(nodes, fetch, cancel))
+}
+
+fn most_seeded_on(nodes: &[String], fetch: Fetcher, cancel: &Cancel) -> Result<(SeedList, String)> {
+    let path = format!("repos/search?q=&perPage={SEED_PAGE_SIZE}&page=0");
+    let (results, node) = first_answer(nodes, cancel, |node| match fetch(node, &path) {
+        Fetch::Body(json) => match parse_seed_search(&json) {
+            Ok(results) => Attempt::Done(results),
+            Err(error) => Attempt::Next(error.context(format!("From {}", host_of(node)))),
+        },
+        Fetch::NotFound => Attempt::Next(anyhow::anyhow!(
+            "The seed node {} cannot rank repositories",
+            host_of(node)
+        )),
+        Fetch::Unavailable(error) => Attempt::Next(error),
+        Fetch::Refused(error) => Attempt::Stop(error),
+    })?;
+    // The order is checked on everything the node sent, then what is not a
+    // code project is left out.
+    let (results, ordered) = by_seeds(results);
+    let list = SeedList {
+        results: named_only(results),
+        node: host_of(&node),
+        ordered,
+    };
+    Ok((list, node))
+}
+
+/// The repositories the seed node's operator pinned, in the operator's
+/// order: one request (`/repos?show=pinned`). Blocking.
+pub fn featured(cancel: &Cancel) -> Result<SeedList> {
+    with_seeds(|nodes, fetch| featured_on(nodes, fetch, cancel))
+}
+
+fn featured_on(nodes: &[String], fetch: Fetcher, cancel: &Cancel) -> Result<(SeedList, String)> {
+    let (results, node) = first_answer(nodes, cancel, |node| {
+        match fetch(node, "repos?show=pinned") {
+            Fetch::Body(json) => match parse_seed_list(&json) {
+                Ok(results) => Attempt::Done(results),
+                Err(error) => Attempt::Next(error.context(format!("From {}", host_of(node)))),
+            },
+            Fetch::NotFound => Attempt::Next(anyhow::anyhow!(
+                "The seed node {} does not list pinned repositories",
+                host_of(node)
+            )),
+            Fetch::Unavailable(error) => Attempt::Next(error),
+            Fetch::Refused(error) => Attempt::Stop(error),
+        }
+    })?;
+    let list = SeedList {
+        results: named_only(results),
+        node: host_of(&node),
+        ordered: true,
+    };
+    Ok((list, node))
+}
+
+/// The time of a repository's last commit, in seconds since 1970, from the
+/// first page of its history (`/repos/:rid/commits?perPage=1`). `None` when
+/// the answer holds no commit. Blocking.
+pub fn last_commit(rid: &str, cancel: &Cancel) -> Result<Option<i64>> {
+    anyhow::ensure!(is_rid(rid), "Not a repository id: {rid}");
+    with_seeds(|nodes, fetch| last_commit_on(nodes, fetch, rid, cancel))
+}
+
+fn last_commit_on(
+    nodes: &[String],
+    fetch: Fetcher,
+    rid: &str,
+    cancel: &Cancel,
+) -> Result<(Option<i64>, String)> {
+    let path = format!("repos/{rid}/commits?perPage=1");
+    first_answer(nodes, cancel, |node| match fetch(node, &path) {
+        Fetch::Body(json) => match parse_last_commit(&json) {
+            Ok(time) => Attempt::Done(time),
+            Err(error) => Attempt::Next(error.context(format!("From {}", host_of(node)))),
+        },
+        Fetch::NotFound => Attempt::Next(anyhow::anyhow!(
+            "The seed node {} does not have this repository",
+            host_of(node)
+        )),
+        Fetch::Unavailable(error) => Attempt::Next(error),
+        Fetch::Refused(error) => Attempt::Stop(error),
+    })
+}
+
+/// Reads the commit time out of a history answer. radicle-httpd sends
+/// `{"commits": [...]}`, each commit either bare or under `commit`, with the
+/// time in `committer.time`; a bare list is read too.
+fn parse_last_commit(json: &str) -> Result<Option<i64>> {
+    let value: serde_json::Value =
+        serde_json::from_str(json).context("Could not read the seed node's commit history")?;
+    let commits = match &value {
+        serde_json::Value::Array(commits) => Some(commits),
+        other => other.get("commits").and_then(serde_json::Value::as_array),
+    }
+    .context("The seed node's commit history has no list of commits")?;
+    Ok(commits.first().and_then(|first| {
+        let commit = first.get("commit").unwrap_or(first);
+        commit
+            .pointer("/committer/time")
+            .or_else(|| commit.pointer("/author/time"))
+            .and_then(serde_json::Value::as_i64)
+    }))
+}
+
 /// A delegate with the name its node announces, when it has one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Delegate {
@@ -2097,6 +2250,160 @@ mod tests {
         // A node that only lacked a repository is not moved.
         health.record("https://a.example", &Fetch::NotFound, start);
         assert_eq!(health.order(nodes(), start), nodes());
+    }
+
+    /// A ranked answer: two code projects and, between them, an entry with
+    /// no project payload.
+    fn ranked_body() -> Fetch {
+        Fetch::Body(
+            r#"[{"rid":"rad:zTop","payloads":{"xyz.radicle.project":{"name":"heartwood","description":"Protocol"}},"delegates":[],"seeds":21},
+                {"rid":"rad:zBare","payloads":{},"delegates":[],"seeds":20},
+                {"rid":"rad:zNext","payloads":{"xyz.radicle.project":{"name":"radicle-gui"}},"delegates":[],"seeds":9}]"#
+                .to_string(),
+        )
+    }
+
+    fn unranked_body() -> Fetch {
+        Fetch::Body(
+            r#"[{"rid":"rad:zLow","payloads":{"xyz.radicle.project":{"name":"low"}},"delegates":[],"seeds":1},
+                {"rid":"rad:zHigh","payloads":{"xyz.radicle.project":{"name":"high"}},"delegates":[],"seeds":7},
+                {"rid":"rad:zMid","payloads":{"xyz.radicle.project":{"name":"mid"}},"delegates":[],"seeds":3},
+                {"rid":"rad:zMid2","payloads":{"xyz.radicle.project":{"name":"mid2"}},"delegates":[],"seeds":3}]"#
+                .to_string(),
+        )
+    }
+
+    fn titles(results: &[SearchResult]) -> Vec<String> {
+        results.iter().map(|r| r.title().to_string()).collect()
+    }
+
+    #[test]
+    fn most_seeded_is_one_empty_search_and_leaves_out_what_is_not_a_project() {
+        let fake = FakeSeeds::new(vec![("https://a.example", "repos/search", ranked_body)]);
+        let (list, _) =
+            most_seeded_on(&nodes(), &|n, p| fake.fetch(n, p), &Cancel::default()).unwrap();
+        assert_eq!(
+            fake.asked(),
+            ["https://a.example repos/search?q=&perPage=100&page=0"]
+        );
+        assert!(list.ordered);
+        assert_eq!(list.node, "a.example");
+        assert_eq!(titles(&list.results), ["heartwood", "radicle-gui"]);
+        let SearchResult::Repo(top) = &list.results[0] else {
+            panic!("expected a repo")
+        };
+        assert_eq!(top.seeding, Some(21));
+    }
+
+    #[test]
+    fn a_node_that_does_not_rank_by_seeds_is_sorted_here_and_said_so() {
+        let fake = FakeSeeds::new(vec![("https://a.example", "repos/search", unranked_body)]);
+        let (list, _) =
+            most_seeded_on(&nodes(), &|n, p| fake.fetch(n, p), &Cancel::default()).unwrap();
+        assert!(!list.ordered);
+        // Ties keep the order the node gave them.
+        assert_eq!(titles(&list.results), ["high", "mid", "mid2", "low"]);
+    }
+
+    #[test]
+    fn most_seeded_and_featured_fail_over_like_the_fallback() {
+        fn pinned_body() -> Fetch {
+            Fetch::Body(SEED_SAMPLE.to_string())
+        }
+        let fake = FakeSeeds::new(vec![
+            ("https://a.example", "repos", down),
+            ("https://b.example", "repos/search", ranked_body),
+            ("https://b.example", "repos?show=pinned", pinned_body),
+        ]);
+        let (list, node) =
+            most_seeded_on(&nodes(), &|n, p| fake.fetch(n, p), &Cancel::default()).unwrap();
+        assert_eq!(
+            (node.as_str(), list.node.as_str()),
+            ("https://b.example", "b.example")
+        );
+        let (list, _) =
+            featured_on(&nodes(), &|n, p| fake.fetch(n, p), &Cancel::default()).unwrap();
+        assert_eq!(list.node, "b.example");
+        // The pinned list carries counts; the entry without a project is out.
+        assert_eq!(titles(&list.results), ["radicle-ci-broker", "infra"]);
+        let SearchResult::Repo(first) = &list.results[0] else {
+            panic!("expected a repo")
+        };
+        assert_eq!((first.seeding, first.issues), (Some(40), Some(77)));
+        assert!(
+            fake.asked()
+                .contains(&"https://b.example repos?show=pinned".to_string())
+        );
+        // A refused request is not sent on.
+        fn refused() -> Fetch {
+            Fetch::Refused(anyhow::anyhow!("The seed node returned status 400"))
+        }
+        let fake = FakeSeeds::new(vec![("https://a.example", "repos", refused)]);
+        assert!(featured_on(&nodes(), &|n, p| fake.fetch(n, p), &Cancel::default()).is_err());
+        assert_eq!(fake.asked().len(), 1);
+    }
+
+    #[test]
+    fn the_last_commit_time_is_read_from_the_history() {
+        let wrapped = r#"{"commits":[{"commit":{"id":"ab","committer":{"name":"a","time":1700000000}},"diff":{}}],"stats":{}}"#;
+        let bare =
+            r#"{"commits":[{"id":"ab","author":{"name":"a"},"committer":{"time":1700000500}}]}"#;
+        assert_eq!(parse_last_commit(wrapped).unwrap(), Some(1700000000));
+        assert_eq!(parse_last_commit(bare).unwrap(), Some(1700000500));
+        assert_eq!(
+            parse_last_commit(r#"[{"committer":{"time":5}}]"#).unwrap(),
+            Some(5)
+        );
+        assert_eq!(parse_last_commit(r#"{"commits":[]}"#).unwrap(), None);
+        assert!(parse_last_commit(r#"{"stats":{}}"#).is_err());
+        assert!(parse_last_commit("<html>").is_err());
+    }
+
+    #[test]
+    fn the_last_commit_is_one_request_to_the_first_node_that_has_it() {
+        fn history() -> Fetch {
+            Fetch::Body(r#"{"commits":[{"committer":{"time":42}}]}"#.to_string())
+        }
+        let fake = FakeSeeds::new(vec![(
+            "https://b.example",
+            "repos/rad:zTop/commits",
+            history,
+        )]);
+        let (time, _) = last_commit_on(
+            &nodes(),
+            &|n, p| fake.fetch(n, p),
+            "rad:zTop",
+            &Cancel::default(),
+        )
+        .unwrap();
+        assert_eq!(time, Some(42));
+        assert_eq!(
+            fake.asked(),
+            [
+                "https://a.example repos/rad:zTop/commits?perPage=1",
+                "https://b.example repos/rad:zTop/commits?perPage=1",
+            ]
+        );
+        assert!(last_commit("not a rid", &Cancel::default()).is_err());
+    }
+
+    /// Asks a real seed node for its most seeded repositories and checks the
+    /// order it gave. Run with `cargo test -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_most_seeded_comes_in_seed_order() {
+        let nodes = seed_urls();
+        let (list, node) =
+            most_seeded_on(&nodes, &fetch_seed, &Cancel::default()).expect("a node should answer");
+        println!(
+            "{} projects from {node}, ordered by the node: {}",
+            list.results.len(),
+            list.ordered
+        );
+        assert!(!list.results.is_empty());
+        assert!(list.ordered, "{node} did not answer most seeded first");
+        let featured = featured(&Cancel::default()).expect("a node should list its pins");
+        println!("{} pinned on {}", featured.results.len(), featured.node);
     }
 
     #[test]

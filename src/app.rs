@@ -129,6 +129,13 @@ const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
 const SEARCH_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
 /// How much of the last page stays in view after Page Down or Page Up.
 const PAGE_OVERLAP: f32 = 48.;
+/// Recently updated fetches the last commit date of this many of the most
+/// seeded repositories, one request each.
+const DATED: usize = 30;
+/// How long a fetched commit date is used before it is asked for again.
+const DATE_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// The most sort choices a list offers, for the menu's focus handles.
+const SORT_CHOICES: usize = 6;
 /// A search that only grows or shrinks the one just remembered, within this
 /// long, takes its place in the recent searches: typing "hea", then
 /// "heartwood", leaves one entry.
@@ -137,6 +144,8 @@ const RECENT_REFINE_TIME: Duration = Duration::from_secs(30);
 type SearchFn = dyn Fn(&str) -> Result<Vec<SearchResult>, api::SearchError> + Send + Sync;
 type FallbackFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
 type DetailFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::RepoDetail> + Send + Sync;
+type SeedListFn = dyn Fn(&api::Cancel) -> anyhow::Result<api::SeedList> + Send + Sync;
+type LastCommitFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<Option<i64>> + Send + Sync;
 type ReleaseFn = dyn Fn() -> anyhow::Result<updates::Release> + Send + Sync;
 type LocalReposFn = dyn Fn() -> std::collections::HashSet<String> + Send + Sync;
 type CloneFn = dyn Fn(&str, &std::path::Path, &api::Cancel) -> anyhow::Result<std::path::PathBuf>
@@ -151,6 +160,12 @@ pub struct Backend {
     pub fallback: Arc<FallbackFn>,
     /// Counts, delegate names and README for one repository.
     pub detail: Arc<DetailFn>,
+    /// A seed node's repositories, most seeded first.
+    pub most_seeded: Arc<SeedListFn>,
+    /// The repositories a seed node's operator pinned.
+    pub featured: Arc<SeedListFn>,
+    /// When a repository last had a commit, for the Recently updated sort.
+    pub last_commit: Arc<LastCommitFn>,
     pub index_path: std::path::PathBuf,
     /// The latest published release of Radar.
     pub latest_release: Arc<ReleaseFn>,
@@ -179,6 +194,9 @@ impl Backend {
             search: Arc::new(api::query),
             fallback: Arc::new(api::seed_search),
             detail: Arc::new(api::repo_detail),
+            most_seeded: Arc::new(api::most_seeded),
+            featured: Arc::new(api::featured),
+            last_commit: Arc::new(api::last_commit),
             index_path: LocalIndex::path(),
             latest_release: Arc::new(updates::latest_release),
             updates_path: updates::state_path(),
@@ -206,6 +224,68 @@ enum View {
     Latest(Kind),
     /// Items kept in the local index.
     Saved,
+    /// A seed node's repositories, most seeded first.
+    MostSeeded,
+    /// The repositories a seed node's operator pinned.
+    Featured,
+}
+
+impl View {
+    /// The views listed from a seed node alone, the same whether or not
+    /// the search service is up.
+    fn is_seed_list(self) -> bool {
+        matches!(self, View::MostSeeded | View::Featured)
+    }
+}
+
+/// How the result list is ordered. Sorting orders what is loaded; it asks
+/// for nothing, except Recently updated (see `DATED`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sort {
+    /// As the source gave it: best match, newest, saved order, the
+    /// operator's order.
+    Default,
+    Seeders,
+    Issues,
+    Patches,
+    Name,
+    /// The last commit first. Most seeded only.
+    Updated,
+}
+
+impl Sort {
+    fn label(self, view: View) -> String {
+        match self {
+            Sort::Default => match view {
+                View::Search => t!("sort.best_match"),
+                View::Latest(_) => t!("sort.newest"),
+                View::Saved => t!("sort.saved"),
+                View::Featured => t!("sort.pinned"),
+                View::MostSeeded => t!("sort.seeders"),
+            },
+            Sort::Seeders => t!("sort.seeders"),
+            Sort::Issues => t!("sort.issues"),
+            Sort::Patches => t!("sort.patches"),
+            Sort::Name => t!("sort.name"),
+            Sort::Updated => t!("sort.updated"),
+        }
+    }
+}
+
+/// The last commit dates fetched for Recently updated, by RID.
+#[derive(Clone, Copy)]
+struct CommitDate {
+    /// `None` when the history held no commit.
+    time: Option<i64>,
+    fetched: Instant,
+}
+
+/// What the seed node said about the Most seeded or Featured list on screen.
+#[derive(Clone, Debug)]
+struct SeedListInfo {
+    node: String,
+    /// False when the node did not answer most seeded first.
+    ordered: bool,
 }
 
 /// How much room the fallback notice takes.
@@ -271,6 +351,8 @@ enum SearchFailure {
         down: Option<String>,
         detail: String,
     },
+    /// No seed node gave the Most seeded or Featured list.
+    SeedList(String),
 }
 
 impl SearchFailure {
@@ -286,6 +368,7 @@ impl SearchFailure {
                 down: error,
                 detail,
             } => t!("fallback.no_answer", error = down(error), detail = detail),
+            SearchFailure::SeedList(detail) => t!("seeds.failed", detail = detail),
         }
     }
 }
@@ -481,6 +564,26 @@ pub struct Radar {
     language_button: gpui::FocusHandle,
     language_items: Vec<gpui::FocusHandle>,
     _language_blur: Vec<Subscription>,
+    /// The sort chosen in each view, for this run. A view not in here uses
+    /// its default.
+    sorts: Vec<(View, Sort)>,
+    /// The sort list under the list's sort button is open.
+    sort_menu: bool,
+    /// The sort button and the choices: the list closes when focus leaves
+    /// them.
+    sort_button: gpui::FocusHandle,
+    sort_items: Vec<gpui::FocusHandle>,
+    _sort_blur: Vec<Subscription>,
+    /// Which node gave the Most seeded or Featured list on screen.
+    seed_list: Option<SeedListInfo>,
+    /// Last commit dates for Recently updated, by RID, kept for a day.
+    commit_dates: std::collections::HashMap<String, CommitDate>,
+    /// Stops the dates being fetched when the view or the sort changes.
+    dates_cancel: api::Cancel,
+    /// Dates are being fetched; the list is sorted by them once all are in.
+    dates_loading: bool,
+    /// Bumped when a round of dates is in, so the list is sorted again.
+    dates_version: u64,
     _input_events: Subscription,
     _appearance: Subscription,
     _activation: gpui::Subscription,
@@ -535,6 +638,22 @@ impl Radar {
                         this.language_menu = false;
                         // Focus moves are reported while a frame is drawn:
                         // the list goes in the next one.
+                        cx.defer_in(window, |_, _, cx| cx.notify());
+                    }
+                })
+            })
+            .collect();
+        let sort_button = tab_stop(cx);
+        let sort_items: Vec<_> = (0..SORT_CHOICES).map(|_| tab_stop(cx)).collect();
+        // The sort list closes the same way.
+        let sort_blur = std::iter::once(&sort_button)
+            .chain(&sort_items)
+            .map(|handle| {
+                cx.on_blur(handle, window, |this: &mut Self, window, cx| {
+                    let inside = this.sort_button.is_focused(window)
+                        || this.sort_items.iter().any(|item| item.is_focused(window));
+                    if this.sort_menu && !inside {
+                        this.sort_menu = false;
                         cx.defer_in(window, |_, _, cx| cx.notify());
                     }
                 })
@@ -617,6 +736,16 @@ impl Radar {
             language_button,
             language_items,
             _language_blur: language_blur,
+            sorts: Vec::new(),
+            sort_menu: false,
+            sort_button,
+            sort_items,
+            _sort_blur: sort_blur,
+            seed_list: None,
+            commit_dates: std::collections::HashMap::new(),
+            dates_cancel: api::Cancel::default(),
+            dates_loading: false,
+            dates_version: 0,
             _input_events: input_events,
             _appearance: appearance,
             _activation: activation,
@@ -847,6 +976,8 @@ impl Radar {
             View::Latest(Kind::Repo) => t!("search.filter_latest_repos"),
             View::Latest(Kind::Issue) => t!("search.filter_latest_issues"),
             View::Latest(Kind::Patch) => t!("search.filter_latest_patches"),
+            View::MostSeeded => t!("search.filter_most_seeded"),
+            View::Featured => t!("search.filter_featured"),
         }
     }
 
@@ -1781,6 +1912,8 @@ impl Radar {
         self.update_placeholder(cx);
         self.filter = None;
         self.selected = None;
+        self.sort_menu = false;
+        self.seed_list = None;
         // Results from another view would mislead if the next load fails.
         self.set_results(Vec::new());
         self.stale = None;
@@ -1813,8 +1946,403 @@ impl Radar {
                 // What rad-meta or another window saved meanwhile shows up.
                 self.reload_saved(cx);
             }
+            View::MostSeeded | View::Featured => {
+                self.input.update(cx, |input, cx| input.set_content("", cx));
+                self.load_seed_list(cx);
+            }
+        }
+        // Dates for Recently updated are fetched in Most seeded only: leaving
+        // it stops them.
+        self.fetch_dates(cx);
+        cx.notify();
+    }
+
+    /// Asks the seed nodes for the Most seeded or the Featured list, the
+    /// same way whether or not the search service is up.
+    fn load_seed_list(&mut self, cx: &mut Context<Self>) {
+        let view = self.view;
+        let fetch = match view {
+            View::MostSeeded => self.backend.most_seeded.clone(),
+            View::Featured => self.backend.featured.clone(),
+            _ => return,
+        };
+        let generation = self.next_generation();
+        self.status = Status::Loading;
+        self.elapsed = None;
+        // The fallback's notice is about searches, not these lists.
+        self.notice = None;
+        self.active_query.clear();
+        self.fetch_dates(cx);
+        let cancel = self.search_cancel.clone();
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { fetch(&cancel) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation || this.view != view {
+                    return;
+                }
+                match outcome {
+                    Ok(list) => {
+                        let open = this.selected_result().map(SearchResult::index_key);
+                        this.set_results(list.results);
+                        this.selected = open.and_then(|key| {
+                            this.results
+                                .iter()
+                                .position(|result| result.index_key() == key)
+                        });
+                        this.seed_list = Some(SeedListInfo {
+                            node: list.node,
+                            ordered: list.ordered,
+                        });
+                        this.stale = None;
+                        this.status = Status::Ready;
+                        this.elapsed = Some(started.elapsed());
+                        this.fetch_dates(cx);
+                    }
+                    Err(error) if api::was_cancelled(&error) => {}
+                    Err(error) => {
+                        log::error(format!("No seed node gave the list: {error:#}"));
+                        let failure = SearchFailure::SeedList(format!("{error:#}"));
+                        if this.results.is_empty() {
+                            this.status = Status::Failed(failure);
+                        } else {
+                            this.stale = Some(failure);
+                            this.status = Status::Ready;
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // --- Sorting ---
+
+    /// The sort in use in `view`: the one chosen there, or its default.
+    fn sort_of(&self, view: View) -> Sort {
+        match self.sorts.iter().find(|(chosen_in, _)| *chosen_in == view) {
+            Some((_, sort)) => *sort,
+            None if view == View::MostSeeded => Sort::Seeders,
+            None => Sort::Default,
+        }
+    }
+
+    fn sort(&self) -> Sort {
+        self.sort_of(self.view)
+    }
+
+    /// The sorts the list on screen offers: its own order, the counts that
+    /// some result in it carries, the name, and in Most seeded the last
+    /// commit. The sort in use is always offered.
+    fn sort_choices(&self) -> Vec<Sort> {
+        let repos = || {
+            self.results.iter().filter_map(|result| match result {
+                SearchResult::Repo(repo) => Some(repo),
+                _ => None,
+            })
+        };
+        let mut choices = Vec::new();
+        if self.view == View::MostSeeded {
+            choices.extend([Sort::Seeders, Sort::Updated]);
+        } else {
+            choices.push(Sort::Default);
+            if repos().any(|repo| repo.seeding.is_some()) {
+                choices.push(Sort::Seeders);
+            }
+        }
+        if repos().any(|repo| repo.issues.is_some()) {
+            choices.push(Sort::Issues);
+        }
+        if repos().any(|repo| repo.patches.is_some()) {
+            choices.push(Sort::Patches);
+        }
+        let current = self.sort();
+        if !choices.contains(&current) {
+            choices.push(current);
+        }
+        choices.push(Sort::Name);
+        choices.truncate(SORT_CHOICES);
+        choices
+    }
+
+    /// Orders the list on screen by `sort`, and remembers it for this view.
+    /// Nothing is asked for, except the dates Recently updated needs. The
+    /// selected result stays selected, and in view.
+    fn set_sort(&mut self, sort: Sort, cx: &mut Context<Self>) {
+        let view = self.view;
+        self.sorts.retain(|(chosen_in, _)| *chosen_in != view);
+        self.sorts.push((view, sort));
+        self.list_smooth.stop();
+        self.fetch_dates(cx);
+        if let Some(selected) = self.selected
+            && let Some(position) = self.visible(cx).iter().position(|ix| *ix == selected)
+        {
+            self.scroll
+                .scroll_to_item(position, ScrollStrategy::Nearest);
         }
         cx.notify();
+    }
+
+    /// Orders `visible`, indices into `results` in their order, by `sort`.
+    /// Ties keep their order, and results without the value sorted by come
+    /// last, in their order.
+    fn sort_visible(&self, visible: &mut [usize], sort: Sort) {
+        let repo = |ix: usize| match &self.results[ix] {
+            SearchResult::Repo(repo) => Some(repo),
+            _ => None,
+        };
+        // Highest first, then those without a value.
+        let highest = |value: Option<i64>| (value.is_none(), std::cmp::Reverse(value));
+        match sort {
+            Sort::Default => {}
+            Sort::Seeders => {
+                visible.sort_by_key(|ix| highest(repo(*ix).and_then(|r| r.seeding).map(i64::from)))
+            }
+            Sort::Issues => {
+                visible.sort_by_key(|ix| highest(repo(*ix).and_then(|r| r.issues).map(i64::from)))
+            }
+            Sort::Patches => {
+                visible.sort_by_key(|ix| highest(repo(*ix).and_then(|r| r.patches).map(i64::from)))
+            }
+            Sort::Name => visible.sort_by_cached_key(|ix| self.results[*ix].title().to_lowercase()),
+            // Until every date is in, the list stays most seeded first, so
+            // it doesn't jump with each answer.
+            Sort::Updated if self.dates_loading => {}
+            Sort::Updated => visible.sort_by_key(|ix| highest(self.commit_date(*ix))),
+        }
+    }
+
+    /// The last commit time of result `ix`, when it is one of the first
+    /// `DATED` and its date is in.
+    fn commit_date(&self, ix: usize) -> Option<i64> {
+        if ix >= DATED {
+            return None;
+        }
+        self.commit_dates
+            .get(self.results.get(ix)?.rid())
+            .and_then(|date| date.time)
+    }
+
+    /// In Most seeded sorted by Recently updated, fetches the last commit
+    /// date of each of the first `DATED` repositories that has none from the
+    /// last day, one request at a time. Anywhere else it stops a fetch that
+    /// is running. A date that failed is asked for again the next time.
+    fn fetch_dates(&mut self, cx: &mut Context<Self>) {
+        self.dates_cancel.cancel();
+        self.dates_cancel = api::Cancel::default();
+        let was_loading = std::mem::take(&mut self.dates_loading);
+        let wanted = self.view == View::MostSeeded
+            && self.sort() == Sort::Updated
+            && matches!(self.status, Status::Ready);
+        if !wanted {
+            if was_loading {
+                self.dates_version += 1;
+            }
+            return;
+        }
+        let now = cx.background_executor().now();
+        let missing: Vec<String> = self
+            .results
+            .iter()
+            .take(DATED)
+            .map(|result| result.rid().to_string())
+            .filter(|rid| {
+                self.commit_dates
+                    .get(rid)
+                    .is_none_or(|date| now.saturating_duration_since(date.fetched) >= DATE_KEPT_FOR)
+            })
+            .collect();
+        self.dates_version += 1;
+        if missing.is_empty() {
+            return;
+        }
+        self.dates_loading = true;
+        let cancel = self.dates_cancel.clone();
+        let last_commit = self.backend.last_commit.clone();
+        cx.spawn(async move |this, cx| {
+            for rid in missing {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let outcome = cx
+                    .background_executor()
+                    .spawn({
+                        let (rid, cancel, last_commit) =
+                            (rid.clone(), cancel.clone(), last_commit.clone());
+                        async move { last_commit(&rid, &cancel) }
+                    })
+                    .await;
+                let go_on = this
+                    .update(cx, |this, cx| {
+                        if cancel.is_cancelled() {
+                            return false;
+                        }
+                        match outcome {
+                            Ok(time) => {
+                                let fetched = cx.background_executor().now();
+                                this.commit_dates
+                                    .insert(rid.clone(), CommitDate { time, fetched });
+                            }
+                            Err(error) if api::was_cancelled(&error) => return false,
+                            Err(error) => log::error(format!(
+                                "Could not load the last commit of {rid}: {error:#}"
+                            )),
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !go_on {
+                    return;
+                }
+            }
+            this.update(cx, |this, cx| {
+                if !cancel.is_cancelled() {
+                    this.dates_loading = false;
+                    this.dates_version += 1;
+                    this.list_smooth.stop();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Closes the sort list and gives the keyboard back to its button.
+    fn close_sort_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sort_menu = false;
+        window.focus(&self.sort_button, cx);
+        cx.notify();
+    }
+
+    /// Up and Down move between the sorts while one has the keyboard.
+    /// Returns false when none has it.
+    fn move_in_sort_menu(&mut self, step: isize, window: &mut Window, cx: &mut App) -> bool {
+        if !self.sort_menu {
+            return false;
+        }
+        let count = self.sort_choices().len().min(self.sort_items.len());
+        let Some(current) = self.sort_items[..count]
+            .iter()
+            .position(|item| item.is_focused(window))
+        else {
+            return false;
+        };
+        let next = (current as isize + step).rem_euclid(count as isize) as usize;
+        window.focus(&self.sort_items[next], cx);
+        true
+    }
+
+    /// The button at the right of the list's toolbar that opens the sorts.
+    fn render_sort_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if self.results.is_empty() || !matches!(self.status, Status::Ready | Status::Loading) {
+            return None;
+        }
+        let label = self.sort().label(self.view);
+        Some(
+            div()
+                .id("sort")
+                .debug_selector(|| "sort".to_string())
+                .track_focus(&self.sort_button)
+                .control(Role::Button, t!("sort.spoken", sort = label))
+                .aria_expanded(self.sort_menu)
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px(px(6.))
+                .h(px(24.))
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(theme::text_dim())
+                .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                .child(icon("icons/sort.svg", 13., theme::text_dim()))
+                .child(div().min_w_0().truncate().child(label))
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    this.sort_menu = !this.sort_menu;
+                    // Opened from the keyboard, the list takes the keyboard,
+                    // on the sort in use.
+                    if this.sort_menu && matches!(event, ClickEvent::Keyboard(_)) {
+                        let current = this
+                            .sort_choices()
+                            .iter()
+                            .position(|sort| *sort == this.sort())
+                            .unwrap_or(0);
+                        window.focus(&this.sort_items[current], cx);
+                    }
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// The sorts, under the toolbar while the list is open.
+    fn render_sort_menu(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.sort_menu {
+            return None;
+        }
+        let current = self.sort();
+        let view = self.view;
+        Some(
+            div()
+                .id("sort-menu")
+                .role(Role::Menu)
+                .aria_label(t!("sort.menu"))
+                .mx_3()
+                .mt_2()
+                .p_1()
+                .flex()
+                .flex_col()
+                .rounded_lg()
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border())
+                .children(
+                    self.sort_choices()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, sort)| {
+                            let chosen = sort == current;
+                            div()
+                                .id(("sort-item", ix))
+                                .debug_selector(move || {
+                                    format!("sort-{}", format!("{sort:?}").to_lowercase())
+                                })
+                                .track_focus(&self.sort_items[ix])
+                                .control(Role::MenuItemRadio, sort.label(view))
+                                .aria_toggled(if chosen {
+                                    gpui::Toggled::True
+                                } else {
+                                    gpui::Toggled::False
+                                })
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .h(px(28.))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .text_sm()
+                                .when(chosen, |el| el.bg(theme::selected()))
+                                .when(!chosen, |el| el.hover(|style| style.bg(theme::hover())))
+                                .child(div().w(px(14.)).when(chosen, |el| {
+                                    el.child(icon("icons/check.svg", 13., theme::accent()))
+                                }))
+                                .child(sort.label(view))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.sort_menu = false;
+                                    this.set_sort(sort, cx);
+                                    window.focus(&this.sort_button, cx);
+                                }))
+                        }),
+                ),
+        )
     }
 
     /// The Search view's text, results, selection, tab, scroll and notice,
@@ -1883,6 +2411,11 @@ impl Radar {
     }
 
     fn retry(&mut self, cx: &mut Context<Self>) {
+        // These lists don't use the search service.
+        if self.view.is_seed_list() {
+            self.load_seed_list(cx);
+            return;
+        }
         // Asking by hand always tries the search service again, even inside
         // the pause that follows a failure.
         self.search_down_at = None;
@@ -1923,10 +2456,13 @@ impl Radar {
     /// text or the tab change.
     fn listing(&self, cx: &App) -> (Rc<Vec<usize>>, [usize; 4]) {
         let text = self.local_filter_text(cx);
+        let sort = self.sort();
         if let Some(listing) = &*self.listing.borrow()
             && listing.results_version == self.results_version
             && listing.filter == self.filter
             && listing.text == text
+            && listing.sort == sort
+            && listing.dates_version == self.dates_version
         {
             return (listing.visible.clone(), listing.counts);
         }
@@ -1942,11 +2478,14 @@ impl Radar {
                 visible.push(ix);
             }
         }
+        self.sort_visible(&mut visible, sort);
         let visible = Rc::new(visible);
         self.listing.replace(Some(Listing {
             results_version: self.results_version,
             filter: self.filter,
             text,
+            sort,
+            dates_version: self.dates_version,
             visible: visible.clone(),
             counts,
         }));
@@ -2041,7 +2580,7 @@ impl Radar {
             self.filter = None;
         }
         self.selected = Some(ix);
-        if let Ok(position) = self.visible(cx).binary_search(&ix) {
+        if let Some(position) = self.visible(cx).iter().position(|shown| *shown == ix) {
             self.scroll.scroll_to_item(position, ScrollStrategy::Top);
         }
         cx.notify();
@@ -2054,7 +2593,7 @@ impl Radar {
         }
         let current = self
             .selected
-            .and_then(|selected| visible.binary_search(&selected).ok());
+            .and_then(|selected| visible.iter().position(|shown| *shown == selected));
         let next = match current {
             Some(position) => {
                 (position as isize + step).clamp(0, visible.len() as isize - 1) as usize
@@ -2445,10 +2984,13 @@ impl Radar {
         };
         // The node that gave the results on screen, while they came from
         // one.
-        let results_node = self
-            .fallback_node
-            .as_deref()
-            .filter(|_| self.notice.is_some() && self.view != View::Saved);
+        let results_node = if self.view.is_seed_list() {
+            self.seed_list.as_ref().map(|list| list.node.as_str())
+        } else {
+            self.fallback_node
+                .as_deref()
+                .filter(|_| self.notice.is_some() && self.view != View::Saved)
+        };
         let node = api::link_node(detail_node, results_node, api::first_seed_host);
         Some(result.url_on(&node))
     }
@@ -2656,6 +3198,24 @@ impl Radar {
                         View::Search,
                         cx,
                     ))
+                    // These two ask a seed node, so they stay while search
+                    // is down.
+                    .child(self.nav_item(
+                        "nav-most-seeded",
+                        "icons/seed.svg",
+                        t!("nav.most_seeded"),
+                        0,
+                        View::MostSeeded,
+                        cx,
+                    ))
+                    .child(self.nav_item(
+                        "nav-featured",
+                        "icons/star.svg",
+                        t!("nav.featured"),
+                        0,
+                        View::Featured,
+                        cx,
+                    ))
                     .child(section_label(t!("nav.latest")))
                     .children(self.listable_kinds().into_iter().map(|kind| {
                         let id = match kind {
@@ -2837,8 +3397,33 @@ impl Radar {
             View::Search => t!("list.results_for", query = self.active_query),
             View::Latest(kind) => latest_name(kind),
             View::Saved => t!("nav.saved"),
+            View::MostSeeded => match (&self.seed_list, self.sort()) {
+                (Some(list), Sort::Updated) => tn!(
+                    "list.recent_heading",
+                    self.results.len().min(DATED),
+                    node = list.node
+                ),
+                (Some(list), _) => t!("list.most_seeded_on", node = list.node),
+                (None, _) => t!("nav.most_seeded"),
+            },
+            View::Featured => match &self.seed_list {
+                Some(list) => t!("list.featured_on", node = list.node),
+                None => t!("nav.featured"),
+            },
+        };
+        let dates_in = || {
+            self.results
+                .iter()
+                .take(DATED)
+                .filter(|result| self.commit_dates.contains_key(result.rid()))
+                .count()
         };
         let summary = match (&self.status, self.elapsed) {
+            (Status::Ready, _) if self.dates_loading => t!(
+                "list.dates_loading",
+                done = dates_in(),
+                total = self.results.len().min(DATED)
+            ),
             (Status::Ready, Some(elapsed)) => {
                 format!("{} · {} ms", visible.len(), elapsed.as_millis())
             }
@@ -2846,6 +3431,11 @@ impl Radar {
             (Status::Loading, _) => t!("list.searching"),
             _ => String::new(),
         };
+        // The order is said when it isn't the list's own.
+        let sort = self.sort();
+        let sorted_by = (sort != Sort::Default
+            && !(self.view == View::MostSeeded && sort == Sort::Seeders))
+            .then(|| sort.label(self.view));
 
         let body: AnyElement = match &self.status {
             Status::Idle => self.render_idle(cx).into_any_element(),
@@ -2853,9 +3443,17 @@ impl Radar {
             Status::Loading if !dimmed => render_skeleton().into_any_element(),
             Status::Failed(failure) => self.render_error(failure.text(), cx).into_any_element(),
             Status::Ready | Status::Loading if visible.is_empty() => {
-                let hint = match self.view {
-                    View::Saved if self.saved.entries.is_empty() => t!("empty.saved"),
-                    View::Search => t!("empty.search"),
+                let filtered = !self.local_filter_text(cx).is_empty();
+                let node = self.seed_list.as_ref().map(|list| list.node.clone());
+                let hint = match (self.view, node) {
+                    (View::Saved, _) if self.saved.entries.is_empty() => t!("empty.saved"),
+                    (View::Search, _) => t!("empty.search"),
+                    (View::Featured, Some(node)) if !filtered => {
+                        t!("empty.featured", node = node)
+                    }
+                    (View::MostSeeded, Some(node)) if !filtered => {
+                        t!("empty.most_seeded", node = node)
+                    }
                     _ => t!("empty.filter"),
                 };
                 empty_state("icons/search.svg", t!("empty.title"), hint)
@@ -2915,9 +3513,10 @@ impl Radar {
             .border_r_1()
             .border_color(theme::border())
             .child(
-                // Fallback results are repositories only, so the type tabs
-                // would have nothing to filter.
-                if self.notice.is_some() {
+                // Fallback results and the seed node's lists are
+                // repositories only, so the type tabs would have nothing to
+                // filter.
+                if self.notice.is_some() || self.view.is_seed_list() {
                     toolbar().child(self.tab("tab-all", t!("kind.repos"), None, cx))
                 } else {
                     toolbar()
@@ -2930,14 +3529,25 @@ impl Radar {
                             };
                             self.tab(id, kind.label(), Some(kind), cx)
                         }))
-                },
+                }
+                .child(div().flex_1())
+                .children(self.render_sort_button(cx)),
             )
+            .children(self.render_sort_menu(cx))
             .child(
                 div()
                     .id("list-status")
                     .role(Role::Status)
                     .aria_label(match (&self.status, visible.len()) {
-                        (Status::Ready, count) => tn!("list.status", count, heading = heading),
+                        (Status::Ready, count) => {
+                            let status = tn!("list.status", count, heading = heading);
+                            match &sorted_by {
+                                Some(sort) => {
+                                    t!("list.status_sorted", status = status, sort = sort)
+                                }
+                                None => status,
+                            }
+                        }
                         (Status::Loading, _) => t!("list.searching"),
                         _ => heading.clone(),
                     })
@@ -3042,6 +3652,26 @@ impl Radar {
                                 ),
                             )),
                     )
+                    .into_any_element(),
+            );
+        }
+
+        // A node that did not rank its answer: what is shown is its first
+        // page, sorted here.
+        if let (Status::Ready, View::MostSeeded, Some(list)) =
+            (&self.status, self.view, &self.seed_list)
+            && !list.ordered
+        {
+            let text = t!("list.unranked", node = list.node);
+            return Some(
+                frame()
+                    .id("unranked-notice")
+                    .debug_selector(|| "unranked-notice".to_string())
+                    .role(Role::Status)
+                    .aria_label(text.clone())
+                    .py_2()
+                    .child(div().pt(px(1.)).child(icon("icons/alert.svg", 14., color)))
+                    .child(div().flex_1().child(text))
                     .into_any_element(),
             );
         }
@@ -3189,12 +3819,24 @@ impl Radar {
         let saved = self.saved.contains(result);
         let local = self.is_local(result);
         let kind = result.kind();
+        // The views from a seed node show each repository's seed count, and
+        // Recently updated its last commit, worded as it is drawn.
+        let seeds =
+            (self.view.is_seed_list() && !text.seeds.is_empty()).then(|| text.seeds.clone());
+        let committed = (self.view == View::MostSeeded && self.sort() == Sort::Updated)
+            .then(|| self.commit_date(ix))
+            .flatten()
+            .map(api::format_timestamp);
         let mut spoken = text.spoken.clone();
         let join = t!("spoken.join");
         for part in [
             saved.then(|| t!("spoken.saved")),
             local.then(|| t!("spoken.local")),
             (!text.spoken_updated.is_empty()).then(|| text.spoken_updated.clone()),
+            seeds.as_ref().map(ToString::to_string),
+            committed
+                .as_ref()
+                .map(|when| t!("spoken.updated", when = when)),
         ]
         .into_iter()
         .flatten()
@@ -3261,6 +3903,29 @@ impl Radar {
                                         .text_xs()
                                         .text_color(theme::text_faint())
                                         .child(text.updated.clone()),
+                                )
+                            })
+                            .when_some(committed, |el, when| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(theme::text_faint())
+                                        .child(when),
+                                )
+                            })
+                            .when_some(seeds, |el, seeds| {
+                                el.child(
+                                    div()
+                                        .debug_selector(move || format!("seeds-{ix}"))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .text_xs()
+                                        .text_color(theme::text_dim())
+                                        .child(icon("icons/seed.svg", 11., theme::text_faint()))
+                                        .child(seeds),
                                 )
                             }),
                     )
@@ -4058,7 +4723,7 @@ impl Render for Radar {
         let visible = self.visible(cx);
         // A filter or new results can hide the selected item.
         if let Some(selected) = self.selected
-            && visible.binary_search(&selected).is_err()
+            && !visible.contains(&selected)
         {
             self.selected = None;
         }
@@ -4076,18 +4741,27 @@ impl Render for Radar {
             .track_focus(&self.focus)
             .child(self.wheel_watch())
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
-                if !this.move_in_language_menu(1, window, cx) {
+                if !this.move_in_language_menu(1, window, cx)
+                    && !this.move_in_sort_menu(1, window, cx)
+                {
                     this.move_selection(1, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
-                if !this.move_in_language_menu(-1, window, cx) && !this.recall_older(window, cx) {
+                if !this.move_in_language_menu(-1, window, cx)
+                    && !this.move_in_sort_menu(-1, window, cx)
+                    && !this.recall_older(window, cx)
+                {
                     this.move_selection(-1, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
                 if this.language_menu {
                     this.close_language_menu(window, cx);
+                    return;
+                }
+                if this.sort_menu {
+                    this.close_sort_menu(window, cx);
                     return;
                 }
                 // A problem on screen is closed first.
@@ -4379,6 +5053,9 @@ struct RowText {
     spoken: String,
     /// "updated 3 days ago", said last; empty without a time.
     spoken_updated: String,
+    /// "21 seeds", shown and said in the views from a seed node; empty
+    /// without a count.
+    seeds: SharedString,
 }
 
 impl RowText {
@@ -4411,6 +5088,14 @@ impl RowText {
             preview: one_line(result.description(), 160).into(),
             updated: updated.into(),
             spoken_updated,
+            seeds: match result {
+                SearchResult::Repo(repo) => repo
+                    .seeding
+                    .map(|n| tn!("row.seeds", n))
+                    .unwrap_or_default()
+                    .into(),
+                _ => SharedString::default(),
+            },
         }
     }
 }
@@ -4421,7 +5106,9 @@ struct Listing {
     results_version: u64,
     filter: Option<Kind>,
     text: String,
-    /// Indices into the results, in order.
+    sort: Sort,
+    dates_version: u64,
+    /// Indices into the results, in the order shown.
     visible: Rc<Vec<usize>>,
     /// All, then repositories, issues and patches.
     counts: [usize; 4],
@@ -4891,6 +5578,26 @@ mod ui_tests {
         })
     }
 
+    /// A repository as the Most seeded list gives it: a seed count and no
+    /// issue or patch counts.
+    fn seeded(name: &str, seeds: u32) -> SearchResult {
+        let SearchResult::Repo(mut repo) = repo(name) else {
+            unreachable!()
+        };
+        repo.seeding = Some(seeds);
+        SearchResult::Repo(repo)
+    }
+
+    /// A repository as the Featured list gives it, with all three counts.
+    fn with_counts(name: &str, seeds: u32, issues: u32, patches: u32) -> SearchResult {
+        let SearchResult::Repo(mut repo) = seeded(name, seeds) else {
+            unreachable!()
+        };
+        repo.issues = Some(issues);
+        repo.patches = Some(patches);
+        SearchResult::Repo(repo)
+    }
+
     /// A backend whose search works while `search_up` is true.
     fn backend(search_up: &Arc<AtomicBool>) -> Backend {
         let search_up = search_up.clone();
@@ -4933,6 +5640,24 @@ mod ui_tests {
                     ..Default::default()
                 })
             }),
+            most_seeded: Arc::new(|_| {
+                Ok(api::SeedList {
+                    results: vec![seeded("top", 21), seeded("middle", 9), seeded("tail", 2)],
+                    node: "seed.example".to_string(),
+                    ordered: true,
+                })
+            }),
+            featured: Arc::new(|_| {
+                Ok(api::SeedList {
+                    results: vec![
+                        with_counts("pinned", 3, 5, 1),
+                        with_counts("busy", 8, 40, 0),
+                    ],
+                    node: "seed.example".to_string(),
+                    ordered: true,
+                })
+            }),
+            last_commit: Arc::new(|_, _| Ok(None)),
             index_path: std::env::temp_dir().join(format!(
                 "radar-test-{}-{}.json",
                 std::process::id(),
@@ -6858,13 +7583,14 @@ mod ui_tests {
     fn tab_reaches_the_sidebar_the_tabs_and_the_list(cx: &mut TestAppContext) {
         let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
 
-        // From the search box: its clear button, five sidebar entries, the
+        // From the search box: its clear button, seven sidebar entries, the
         // language button, then All and Repos.
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab");
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab tab tab");
         press_enter(cx);
         view.read_with(cx, |this, _| assert!(this.filter == Some(Kind::Repo)));
-        // Past Issues and Patches to the list, where Esc closes the pane.
-        cx.simulate_keystrokes("tab tab tab");
+        // Past Issues, Patches and the sort button to the list, where Esc
+        // closes the pane.
+        cx.simulate_keystrokes("tab tab tab tab");
         assert_eq!(focus_of(&a11y(cx), "gpui_focus"), r#"Name("results")"#);
         cx.simulate_keystrokes("escape");
         view.read_with(cx, |this, _| assert_eq!(this.selected, None));
@@ -6874,7 +7600,9 @@ mod ui_tests {
         view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
 
         // Back past the language button to the sidebar, to Saved.
-        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab");
+        cx.simulate_keystrokes(
+            "shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab",
+        );
         press_enter(cx);
         view.read_with(cx, |this, _| assert!(this.view == View::Saved));
     }
@@ -7085,10 +7813,12 @@ mod ui_tests {
         assert_eq!(chip["role"], "Button");
         assert_eq!(chip["label"], "Search for radicle");
 
-        // From the empty search box: five sidebar entries, the language
+        // From the empty search box: seven sidebar entries, the language
         // button, the four tabs, Browse, then the suggestions.
         let order = [
             r#"Name("nav-search")"#,
+            r#"Name("nav-most-seeded")"#,
+            r#"Name("nav-featured")"#,
             r#"Name("nav-repos")"#,
             r#"Name("nav-issues")"#,
             r#"Name("nav-patches")"#,
@@ -7830,6 +8560,386 @@ mod ui_tests {
         settle(cx);
         assert_eq!(searches.load(Ordering::SeqCst), before + 1);
     }
+
+    // --- Most seeded, Featured and sorting (#149) ---
+
+    /// The titles of the rows on screen, in the order shown.
+    fn shown_titles(view: &Entity<Radar>, cx: &mut VisualTestContext) -> Vec<String> {
+        view.read_with(cx, |this, cx| {
+            this.visible(cx)
+                .iter()
+                .map(|ix| this.results[*ix].title().to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn most_seeded_works_while_search_is_down_and_shows_seed_counts(cx: &mut TestAppContext) {
+        // The search service is down: the seed node's lists still show.
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(false))), cx);
+        click("nav-most-seeded", cx);
+        assert_eq!(shown_titles(&view, cx), ["top", "middle", "tail"]);
+        assert!(cx.debug_bounds("seeds-0").is_some());
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Most seeded on seed.example: 3 results"
+        );
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 0)"#)["label"],
+            "top, repository, 21 seeds"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("sort")"#)["label"],
+            "Sort by: Seeders"
+        );
+        assert!(cx.debug_bounds("unranked-notice").is_none());
+        // The web link goes through the node that gave the list.
+        click("row-1", cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.selected_link().as_deref(),
+                Some("https://app.radicle.xyz/nodes/seed.example/rad:zmiddle")
+            )
+        });
+        click("nav-featured", cx);
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Featured on seed.example: 2 results"
+        );
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 1)"#)["label"],
+            "busy, repository, 8 seeds"
+        );
+    }
+
+    #[gpui::test]
+    fn search_rows_do_not_show_the_seed_count(cx: &mut TestAppContext) {
+        let (_view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        assert!(cx.debug_bounds("seeds-0").is_none());
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 0)"#)["label"],
+            "alpha, repository"
+        );
+    }
+
+    #[gpui::test]
+    fn a_node_that_did_not_rank_its_answer_is_named(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.most_seeded = Arc::new(|_| {
+            Ok(api::SeedList {
+                results: vec![seeded("high", 7), seeded("low", 1)],
+                node: "rosa.example".to_string(),
+                ordered: false,
+            })
+        });
+        let (_view, cx) = open("", backend, cx);
+        click("nav-most-seeded", cx);
+        let tree = a11y(cx);
+        let notice = spoken(&tree, r#"Name("unranked-notice")"#);
+        assert_eq!(notice["role"], "Status");
+        assert!(
+            notice["label"]
+                .as_str()
+                .unwrap()
+                .starts_with("rosa.example did not rank its answer by seeders")
+        );
+    }
+
+    #[gpui::test]
+    fn a_failed_list_says_why_and_try_again_asks_again(cx: &mut TestAppContext) {
+        let up = Arc::new(AtomicBool::new(false));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let fallback = backend.most_seeded.clone();
+        backend.most_seeded = Arc::new({
+            let up = up.clone();
+            move |cancel| {
+                if up.load(Ordering::SeqCst) {
+                    fallback(cancel)
+                } else {
+                    Err(anyhow::anyhow!("No seed node answered: a.example is down"))
+                }
+            }
+        });
+        let (view, cx) = open("", backend, cx);
+        click("nav-most-seeded", cx);
+        let tree = a11y(cx);
+        assert!(
+            spoken(&tree, r#"Name("search-error")"#)["label"]
+                .as_str()
+                .unwrap()
+                .contains("a.example is down")
+        );
+        up.store(true, Ordering::SeqCst);
+        click("retry", cx);
+        assert_eq!(shown_titles(&view, cx), ["top", "middle", "tail"]);
+    }
+
+    #[gpui::test]
+    fn sorting_orders_what_is_shown_without_a_request_and_keeps_the_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let featured = backend.featured.clone();
+        backend.featured = Arc::new({
+            let asked = asked.clone();
+            move |cancel| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                featured(cancel)
+            }
+        });
+        let (view, cx) = open("", backend, cx);
+        click("nav-featured", cx);
+        assert_eq!(shown_titles(&view, cx), ["pinned", "busy"]);
+        click("row-0", cx);
+        // Start a glide, as a wheel notch would.
+        view.update(cx, |this, cx| {
+            let now = cx.background_executor().now();
+            this.list_smooth.glide(px(0.), px(-40.), px(-400.), now);
+        });
+
+        click("sort", cx);
+        click("sort-issues", cx);
+        assert_eq!(shown_titles(&view, cx), ["busy", "pinned"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        view.read_with(cx, |this, _| {
+            // Still the same result, now in second place.
+            assert_eq!(this.selected, Some(0));
+            assert!(!this.sort_menu);
+            assert!(!this.list_smooth.is_moving());
+        });
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 0)"#)["position_in_set"],
+            2
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Featured on seed.example: 2 results, sorted by Open issues"
+        );
+
+        click("sort", cx);
+        click("sort-patches", cx);
+        assert_eq!(shown_titles(&view, cx), ["pinned", "busy"]);
+        click("sort", cx);
+        click("sort-name", cx);
+        assert_eq!(shown_titles(&view, cx), ["busy", "pinned"]);
+        click("sort", cx);
+        click("sort-default", cx);
+        assert_eq!(shown_titles(&view, cx), ["pinned", "busy"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn issues_and_patches_sort_after_the_repositories_by_seeders(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|_| {
+            Ok(vec![
+                issue_in("rad:zalpha", "aa11", "Crash"),
+                seeded("few", 1),
+                patch_in("rad:zalpha", "bb22", "Fix"),
+                seeded("many", 9),
+            ])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| this.set_sort(Sort::Seeders, cx));
+        assert_eq!(shown_titles(&view, cx), ["many", "few", "Crash", "Fix"]);
+    }
+
+    #[gpui::test]
+    fn each_view_keeps_its_own_sort(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        click("nav-featured", cx);
+        click("sort", cx);
+        click("sort-name", cx);
+        click("nav-search", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.sort(), Sort::Default));
+        assert_eq!(shown_titles(&view, cx), ["alpha", "beta", "gamma"]);
+        click("nav-most-seeded", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.sort(), Sort::Seeders));
+        click("nav-featured", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.sort(), Sort::Name));
+        assert_eq!(shown_titles(&view, cx), ["busy", "pinned"]);
+    }
+
+    #[gpui::test]
+    fn the_sort_list_works_from_the_keyboard(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        // Focus moves are only reported in the window in front.
+        cx.update(|window, _| window.activate_window());
+        click("nav-featured", cx);
+        let focused = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.update_in(cx, |this, window, _| {
+                (
+                    this.sort_button.is_focused(window),
+                    this.sort_items
+                        .iter()
+                        .position(|item| item.is_focused(window)),
+                )
+            })
+        };
+        view.update_in(cx, |this, window, cx| window.focus(&this.sort_button, cx));
+        press_enter(cx);
+        // It opens on the sort in use, and Up and Down move.
+        assert_eq!(focused(&view, cx), (false, Some(0)));
+        let tree = a11y(cx);
+        let first = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|node| node["aria"]["label"] == "Pinned order")
+            .unwrap();
+        assert_eq!(first["aria"]["role"], "MenuItemRadio");
+        assert_eq!(first["aria"]["toggled"], "True");
+        assert_eq!(spoken(&tree, r#"Name("sort")"#)["expanded"], true);
+        cx.simulate_keystrokes("down");
+        assert_eq!(focused(&view, cx), (false, Some(1)));
+        cx.simulate_keystrokes("up up");
+        assert_eq!(focused(&view, cx).1, Some(4));
+        cx.simulate_keystrokes("down down");
+        press_enter(cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.sort(), Sort::Seeders);
+            assert!(!this.sort_menu);
+        });
+        assert_eq!(focused(&view, cx), (true, None));
+        assert_eq!(shown_titles(&view, cx), ["busy", "pinned"]);
+
+        // Esc closes it and gives the keyboard back to the button.
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert!(this.sort_menu));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| assert!(!this.sort_menu));
+        assert_eq!(focused(&view, cx), (true, None));
+        // So does moving the focus away.
+        press_enter(cx);
+        view.update_in(cx, |this, window, cx| {
+            window.focus(&this.input.focus_handle(cx), cx)
+        });
+        settle(cx);
+        view.read_with(cx, |this, _| assert!(!this.sort_menu));
+        assert!(cx.debug_bounds("sort-name").is_none());
+    }
+
+    /// 40 repositories, most seeded first, and a fake history that dates
+    /// `r07` at 7 seconds after 1970: later ones are newer.
+    fn dated(calls: &Arc<std::sync::Mutex<Vec<String>>>) -> Backend {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.most_seeded = Arc::new(|_| {
+            Ok(api::SeedList {
+                results: (0..40)
+                    .map(|n| seeded(&format!("r{n:02}"), 100 - n))
+                    .collect(),
+                node: "seed.example".to_string(),
+                ordered: true,
+            })
+        });
+        let calls = calls.clone();
+        backend.last_commit = Arc::new(move |rid: &str, _| {
+            calls.lock().unwrap().push(rid.to_string());
+            Ok(rid.strip_prefix("rad:zr").and_then(|n| n.parse().ok()))
+        });
+        backend
+    }
+
+    #[gpui::test]
+    fn recently_updated_dates_the_first_thirty_one_by_one_and_keeps_them_a_day(
+        cx: &mut TestAppContext,
+    ) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (view, cx) = open("", dated(&calls), cx);
+        click("nav-most-seeded", cx);
+        assert!(calls.lock().unwrap().is_empty());
+        click("sort", cx);
+        click("sort-updated", cx);
+        // One request for each of the first 30, in the list's order.
+        let expected: Vec<String> = (0..30).map(|n| format!("rad:zr{n:02}")).collect();
+        assert_eq!(*calls.lock().unwrap(), expected);
+        let titles = shown_titles(&view, cx);
+        assert_eq!(&titles[..3], ["r29", "r28", "r27"]);
+        // The ones without a date follow, most seeded first.
+        assert_eq!(&titles[29..32], ["r00", "r30", "r31"]);
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Recently updated: the 30 most seeded on seed.example: 40 results, sorted by Recently updated"
+        );
+        assert!(
+            spoken(&tree, r#"NamedInteger("row", 29)"#)["label"]
+                .as_str()
+                .unwrap()
+                .starts_with("r29, repository, 71 seeds, updated ")
+        );
+
+        // Within the day the dates are not asked for again.
+        click("nav-search", cx);
+        click("nav-most-seeded", cx);
+        view.read_with(cx, |this, _| assert_eq!(this.sort(), Sort::Updated));
+        assert_eq!(calls.lock().unwrap().len(), 30);
+        assert_eq!(&shown_titles(&view, cx)[..1], ["r29"]);
+
+        // A day later they are.
+        cx.executor()
+            .advance_clock(DATE_KEPT_FOR + Duration::from_secs(1));
+        click("nav-search", cx);
+        click("nav-most-seeded", cx);
+        assert_eq!(calls.lock().unwrap().len(), 60);
+    }
+
+    #[gpui::test]
+    fn leaving_most_seeded_stops_fetching_dates(cx: &mut TestAppContext) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (view, cx) = open("", dated(&calls), cx);
+        click("nav-most-seeded", cx);
+        view.update(cx, |this, cx| {
+            this.set_sort(Sort::Updated, cx);
+            assert!(this.dates_loading);
+            this.set_view(View::Featured, cx);
+            assert!(!this.dates_loading);
+            // Most seeded opens by seeders again, for the part below.
+            this.sorts.clear();
+        });
+        settle(cx);
+        assert!(calls.lock().unwrap().is_empty());
+        // So does choosing another sort.
+        click("nav-most-seeded", cx);
+        view.update(cx, |this, cx| {
+            this.set_sort(Sort::Updated, cx);
+            this.set_sort(Sort::Name, cx);
+        });
+        settle(cx);
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_new_texts_follow_a_language_switch(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        click("nav-most-seeded", cx);
+        view.update(cx, |this, cx| this.set_language(i18n::Lang::Es, cx));
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("nav-most-seeded")"#)["label"],
+            "Más sembrados"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Más sembrados en seed.example: 3 resultados"
+        );
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("row", 0)"#)["label"],
+            "top, repositorio, 21 semillas"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("sort")"#)["label"],
+            "Ordenar por: Semillas"
+        );
+        i18n::set(i18n::Lang::En);
+    }
+
     /// Saves these results in the index file, as rad-meta would.
     fn save_outside(path: &std::path::Path, names: &[&str]) {
         let mut index = LocalIndex::load_from(path).unwrap_or_default();

@@ -252,6 +252,8 @@ icons!(
     "refresh",
     "alert",
     "check",
+    "sort",
+    "star",
     "win-minimize",
     "win-maximize",
     "win-restore",
