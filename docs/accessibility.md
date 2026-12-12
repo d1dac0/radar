@@ -33,6 +33,8 @@ Added in #128, and covered by window tests:
 - The start screen's suggestions are buttons ("Search for heartwood"): Tab reaches them, Enter or Space starts the search and puts the keyboard in the search box.
 - Esc in the search box clears it. A clear button (×) sits in the box while it has text.
 - The language list closes with Esc, which gives the keyboard back to the language button, and when focus moves out of the list. Opened with Enter, the list takes the keyboard on the language in use, and Up and Down move between the languages.
+- The sort list above the results (#149) works the same way: the sort button is named "Sort by: Seeders" and so on, says whether the list is open, and each choice is a radio menu item marked when it is in use. Esc or moving focus away closes it.
+- In Most seeded and Featured each result says its seed count ("heartwood, repository, 21 seeds"), and with Recently updated when its last commit was. The list header adds the sort when it is not the list's own order ("…: 30 results, sorted by Open issues"). When a node did not rank its answer, a status above the list says so.
 
 What the keyboard still can't do:
 
