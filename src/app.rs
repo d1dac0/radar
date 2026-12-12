@@ -1226,21 +1226,25 @@ impl Radar {
         let Some(result) = self.selected_result().cloned() else {
             return;
         };
-        // The file is read again and only this change is applied, so what
-        // rad-meta saved meanwhile is kept.
-        match LocalIndex::toggle_in_file(&self.backend.index_path, &result) {
-            Ok((index, now_saved, warning)) => {
+        // The state the user sees decides: Save saves and Remove removes,
+        // whatever another window or rad-meta wrote meanwhile. The file is
+        // read again and only this change is applied, so what they saved is
+        // kept, and a file Radar can't read is never written over.
+        let save = !self.saved.contains(&result);
+        match LocalIndex::set_in_file(&self.backend.index_path, &result, save) {
+            Ok(index) => {
                 self.saved = index;
-                match warning {
-                    Some(warning) => {
-                        log::error(&warning);
-                        self.show_toast_for(warning, INDEX_WARNING_TIME, cx)
-                    }
-                    None if now_saved => self.show_toast(t!("save.saved"), cx),
-                    None => self.show_toast(t!("save.removed"), cx),
+                if save {
+                    self.show_toast(t!("save.saved"), cx)
+                } else {
+                    self.show_toast(t!("save.removed"), cx)
                 }
             }
-            Err(error) => self.show_toast(t!("save.failed", error = format!("{error:#}")), cx),
+            Err(error) => {
+                let message = t!("save.failed", error = format!("{error:#}"));
+                log::error(&message);
+                self.show_toast_for(message, INDEX_WARNING_TIME, cx)
+            }
         }
     }
 
@@ -3847,18 +3851,58 @@ mod ui_tests {
             "{\"entries\": {\"rad:z"
         );
 
+        // Save does not write a new index over the damaged file; it says
+        // where the copy is and that the file must be fixed or removed.
+        cx.simulate_keystrokes(&command("d"));
+        assert_eq!(
+            std::fs::read_to_string(&index_path).unwrap(),
+            "{\"entries\": {\"rad:z"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "{\"entries\": {\"rad:z"
+        );
+        view.read_with(cx, |this, _| {
+            let toast = this.toast.as_ref().unwrap();
+            assert!(toast.contains(&backup.display().to_string()), "{toast}");
+            assert!(!this.saved.contains(&repo("alpha")));
+        });
+
+        // Once the user removes the damaged file, Save works.
+        std::fs::remove_file(&index_path).unwrap();
         cx.simulate_keystrokes(&command("d"));
         assert!(
             LocalIndex::load_from(&index_path)
                 .unwrap()
                 .contains(&repo("alpha"))
         );
-        assert_eq!(
-            std::fs::read_to_string(&backup).unwrap(),
-            "{\"entries\": {\"rad:z"
-        );
         std::fs::remove_file(index_path).ok();
         std::fs::remove_file(backup).ok();
+    }
+
+    #[gpui::test]
+    fn save_keeps_a_result_another_program_saved_meanwhile(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, _| assert!(!this.saved.contains(&repo("alpha"))));
+        // rad-meta saves the very result the user is about to save.
+        let mut outside = LocalIndex::default();
+        outside.set(&repo("alpha"), true);
+        outside.save_to(&index_path).unwrap();
+
+        // The window still shows it as not saved, so the key means Save.
+        cx.simulate_keystrokes(&command("d"));
+        assert!(
+            LocalIndex::load_from(&index_path)
+                .unwrap()
+                .contains(&repo("alpha"))
+        );
+        view.read_with(cx, |this, _| {
+            assert!(this.saved.contains(&repo("alpha")));
+            assert_eq!(this.toast.as_deref(), Some(t!("save.saved").as_str()));
+        });
+        std::fs::remove_file(index_path).ok();
     }
 
     #[gpui::test]
@@ -3868,7 +3912,7 @@ mod ui_tests {
         let (view, cx) = open("alpha", backend, cx);
         // rad-meta saves a repository while Radar is open.
         let mut outside = LocalIndex::default();
-        outside.toggle(&repo("outside"));
+        outside.set(&repo("outside"), true);
         outside.save_to(&index_path).unwrap();
 
         cx.simulate_keystrokes(&command("d"));

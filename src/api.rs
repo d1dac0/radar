@@ -214,13 +214,82 @@ fn valid(results: Vec<SearchResult>) -> Vec<SearchResult> {
 
 // --- Local index (file format shared with rad-meta) ---
 
-#[derive(Debug, Serialize, Deserialize, Default)]
+/// The saved index. The file is shared with rad-meta, so Radar keeps
+/// whatever it doesn't understand: entries of an unknown type or shape,
+/// unknown fields of the entries it reads, and every top-level key besides
+/// `entries` (rad-meta's `nodes` and anything newer). Only entries Radar
+/// changes are written in Radar's own shape.
+#[derive(Debug, Default, Clone)]
 pub struct LocalIndex {
+    /// The entries Radar can read, by key. Read-only outside this module:
+    /// change entries with `set`, so the file copy stays in step.
     pub entries: HashMap<String, SearchResult>,
-    /// Node records written by `rad-meta did -s`. Radar keeps them untouched.
-    #[serde(default)]
-    pub nodes: HashMap<String, serde_json::Value>,
+    /// Every entry as it is in the file, read or not, written back as it is.
+    stored: serde_json::Map<String, serde_json::Value>,
+    /// Top-level keys other than `entries`, kept untouched.
+    other: serde_json::Map<String, serde_json::Value>,
 }
+
+/// The file's shape, without reading the entries themselves.
+#[derive(Serialize, Deserialize)]
+struct IndexFile {
+    #[serde(default)]
+    entries: serde_json::Map<String, serde_json::Value>,
+    #[serde(flatten)]
+    other: serde_json::Map<String, serde_json::Value>,
+}
+
+impl From<IndexFile> for LocalIndex {
+    fn from(file: IndexFile) -> Self {
+        let entries = file
+            .entries
+            .iter()
+            .filter_map(|(key, value)| {
+                SearchResult::deserialize(value)
+                    .ok()
+                    .map(|result| (key.clone(), result))
+            })
+            .collect();
+        LocalIndex {
+            entries,
+            stored: file.entries,
+            other: file.other,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LocalIndex {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        IndexFile::deserialize(deserializer).map(Self::from)
+    }
+}
+
+impl Serialize for LocalIndex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        // The file's shape: `entries` first, then the other keys.
+        let mut map = serializer.serialize_map(Some(1 + self.other.len()))?;
+        map.serialize_entry("entries", &self.stored)?;
+        for (key, value) in &self.other {
+            if key != "entries" {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
+}
+
+/// What reading the index file found.
+enum ReadIndex {
+    /// The index, and the file's bytes as read (`None` when there is no file).
+    Read(LocalIndex, Option<Vec<u8>>),
+    /// The file as a whole could not be read; a copy is kept at this path.
+    Damaged(PathBuf),
+}
+
+/// How many times a save starts over when another program changes the file
+/// while Radar is writing it.
+const SAVE_ATTEMPTS: usize = 5;
 
 impl LocalIndex {
     pub fn path() -> PathBuf {
@@ -246,18 +315,22 @@ impl LocalIndex {
     /// went wrong.
     pub fn open(path: &Path) -> (Self, Option<String>) {
         match Self::read_or_recover(path) {
-            Ok(loaded) => loaded,
+            Ok(ReadIndex::Read(index, _)) => (index, None),
+            Ok(ReadIndex::Damaged(backup)) => (
+                Self::default(),
+                Some(t!("index.damaged", backup = backup.display())),
+            ),
             Err(error) => (Self::default(), Some(format!("{error:#}"))),
         }
     }
 
-    /// Reads the file as it is now. A damaged file is backed up and read as
-    /// empty, with a message. Fails only when the file can't be read at all.
-    fn read_or_recover(path: &Path) -> Result<(Self, Option<String>)> {
+    /// Reads the file as it is now. A file that doesn't parse as a whole is
+    /// backed up to `.bad`. Fails only when the file can't be read at all.
+    fn read_or_recover(path: &Path) -> Result<ReadIndex> {
         let contents = match fs::read(path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((Self::default(), None));
+                return Ok(ReadIndex::Read(Self::default(), None));
             }
             Err(error) => {
                 return Err(anyhow::Error::new(error).context(format!(
@@ -266,67 +339,111 @@ impl LocalIndex {
                 )));
             }
         };
+        // An empty file holds nothing to lose: read it as an empty index.
+        if contents.iter().all(u8::is_ascii_whitespace) {
+            return Ok(ReadIndex::Read(Self::default(), Some(contents)));
+        }
         match serde_json::from_slice(&contents) {
-            Ok(index) => Ok((index, None)),
-            Err(_) => {
-                let backup = back_up_damaged(path, &contents)?;
-                Ok((
-                    Self::default(),
-                    Some(format!(
-                        "Your saved index could not be read. A copy is kept at {}",
-                        backup.display()
-                    )),
-                ))
-            }
+            Ok(index) => Ok(ReadIndex::Read(index, Some(contents))),
+            Err(_) => Ok(ReadIndex::Damaged(back_up_damaged(path, &contents)?)),
         }
     }
 
-    /// Saves or unsaves one result in the file: reads the file again first,
-    /// so entries another program added since are kept, applies only this
-    /// change and writes atomically. Returns the index as written, whether
-    /// the result is saved now, and a message when the file was damaged.
-    pub fn toggle_in_file(
-        path: &Path,
-        result: &SearchResult,
-    ) -> Result<(Self, bool, Option<String>)> {
-        let (mut index, warning) = Self::read_or_recover(path)?;
-        let saved = index.toggle(result);
-        index.save_to(path)?;
-        Ok((index, saved, warning))
+    /// Makes one result saved or not saved in the file, as the user asked:
+    /// reads the file again first, so what another program wrote since is
+    /// kept, applies only this change and writes atomically. A file that
+    /// can't be read as a whole is never written over: it is backed up and
+    /// the save fails with a message saying so. Returns the index as written.
+    pub fn set_in_file(path: &Path, result: &SearchResult, saved: bool) -> Result<Self> {
+        Self::set_in_file_with(path, result, saved, &mut || {})
     }
 
-    /// Writes to a temporary file beside the index, then renames it over the
-    /// index, so a crash never leaves a half-written file.
+    /// `set_in_file`, calling `before_write` between reading the file and
+    /// writing it, so tests can play another program writing meanwhile.
+    fn set_in_file_with(
+        path: &Path,
+        result: &SearchResult,
+        saved: bool,
+        before_write: &mut dyn FnMut(),
+    ) -> Result<Self> {
+        for _ in 0..SAVE_ATTEMPTS {
+            let (mut index, read) = match Self::read_or_recover(path)? {
+                ReadIndex::Read(index, read) => (index, read),
+                ReadIndex::Damaged(backup) => anyhow::bail!(t!(
+                    "index.not_overwritten",
+                    path = path.display(),
+                    backup = backup.display()
+                )),
+            };
+            if !index.set(result, saved) {
+                return Ok(index);
+            }
+            before_write();
+            // Another program wrote the file since it was read: start over
+            // from its version, so nothing it wrote is lost.
+            if fs::read(path).ok() != read {
+                continue;
+            }
+            index.save_to(path)?;
+            return Ok(index);
+        }
+        anyhow::bail!(t!("index.busy"))
+    }
+
+    /// Writes to a temporary file with a unique name beside the index,
+    /// flushes it to disk, then renames it over the index, so a crash never
+    /// leaves a half-written file.
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        use std::io::Write;
         let contents = serde_json::to_string_pretty(self)?;
-        let temp = sibling(path, ".tmp");
-        let written = fs::write(&temp, contents)
-            .and_then(|()| fs::rename(&temp, path))
-            .with_context(|| format!("Failed to write index file: {}", path.display()));
-        if written.is_err() && temp.is_file() {
+        let temp = temp_path(path);
+        let mut created = false;
+        let written = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            created = true;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, path)
+        })()
+        .with_context(|| format!("Failed to write index file: {}", path.display()));
+        if written.is_err() && created {
             fs::remove_file(&temp).ok();
         }
         written
     }
 
+    /// Whether the file holds an entry under this result's key, readable
+    /// or not.
     pub fn contains(&self, result: &SearchResult) -> bool {
-        self.entries.contains_key(&result.index_key())
+        self.stored.contains_key(&result.index_key())
     }
 
-    /// Adds the result if it is missing, removes it if present.
-    /// Returns true when the result is saved afterwards.
-    pub fn toggle(&mut self, result: &SearchResult) -> bool {
+    /// Makes the result saved or not. An entry already in the file under
+    /// the same key is left as it is. Returns true when anything changed.
+    pub fn set(&mut self, result: &SearchResult, saved: bool) -> bool {
         let key = result.index_key();
-        if self.entries.remove(&key).is_some() {
-            false
-        } else {
+        if saved {
+            if self.stored.contains_key(&key) {
+                return false;
+            }
+            let Ok(value) = serde_json::to_value(result) else {
+                return false;
+            };
+            self.stored.insert(key.clone(), value);
             self.entries.insert(key, result.clone());
             true
+        } else {
+            self.entries.remove(&key);
+            self.stored.remove(&key).is_some()
         }
     }
 
-    /// Saved entries, newest first. Entries with unsafe identifiers stay in
-    /// the file but are not listed.
+    /// Saved entries, newest first. Entries with unsafe identifiers, and
+    /// entries Radar can't read, stay in the file but are not listed.
     pub fn sorted(&self) -> Vec<SearchResult> {
         let mut entries: Vec<SearchResult> = self
             .entries
@@ -348,6 +465,14 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(suffix);
     path.with_file_name(name)
+}
+
+/// A temporary name beside `path` that no other save uses: the process id
+/// keeps two windows apart, the counter two saves in one window.
+fn temp_path(path: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    sibling(path, &format!(".{}.{n}.tmp", std::process::id()))
 }
 
 /// Copies a damaged index to `<name>.bad` (or `.bad.1`, `.bad.2`, ... when
@@ -1133,11 +1258,14 @@ mod tests {
     fn index_keys_keep_repo_issue_and_patch_apart() {
         let mut index = LocalIndex::default();
         for result in sample() {
-            assert!(index.toggle(&result));
+            assert!(index.set(&result, true));
         }
         assert_eq!(index.entries.len(), 3);
         let repo = &sample()[0];
-        assert!(!index.toggle(repo));
+        // Saving what is saved, or removing what isn't, changes nothing.
+        assert!(!index.set(repo, true));
+        assert!(index.set(repo, false));
+        assert!(!index.set(repo, false));
         assert!(!index.contains(repo));
         assert_eq!(index.entries.len(), 2);
     }
@@ -1550,12 +1678,18 @@ mod tests {
         let backup = sibling(&path, ".bad");
         assert_eq!(fs::read_to_string(&backup).unwrap(), "{ not json");
 
-        let (written, saved, warning) = LocalIndex::toggle_in_file(&path, &sample()[0]).unwrap();
-        assert!(saved && warning.is_some());
-        assert_eq!(written.entries.len(), 1);
+        // A save does not write a new index over the damaged file: it fails
+        // and says where the copy is.
+        let error = LocalIndex::set_in_file(&path, &sample()[0], true).unwrap_err();
+        assert!(format!("{error:#}").contains(&backup.display().to_string()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
         // The same damage is not copied twice, and the copy is untouched.
         assert!(!sibling(&path, ".bad.1").exists());
         assert_eq!(fs::read_to_string(&backup).unwrap(), "{ not json");
+        // Once the user removes the file, saving works again.
+        fs::remove_file(&path).unwrap();
+        let written = LocalIndex::set_in_file(&path, &sample()[0], true).unwrap();
+        assert_eq!(written.entries.len(), 1);
         assert_eq!(LocalIndex::load_from(&path).unwrap().entries.len(), 1);
 
         // A different damaged file gets its own copy.
@@ -1573,11 +1707,10 @@ mod tests {
         let (mut mine, _) = LocalIndex::open(&path);
         // rad-meta saves the issue while Radar is open.
         let mut theirs = LocalIndex::default();
-        theirs.toggle(&results[1]);
+        theirs.set(&results[1], true);
         theirs.save_to(&path).unwrap();
-        mine.toggle(&results[2]);
-        let (written, saved, _) = LocalIndex::toggle_in_file(&path, &results[0]).unwrap();
-        assert!(saved);
+        mine.set(&results[2], true);
+        let written = LocalIndex::set_in_file(&path, &results[0], true).unwrap();
         let on_disk = LocalIndex::load_from(&path).unwrap();
         assert!(on_disk.contains(&results[0]) && on_disk.contains(&results[1]));
         // Only the one toggle is applied, not the stale in-memory copy.
@@ -1586,18 +1719,140 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    /// The names of the files in `dir`, sorted.
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn the_index_is_written_through_a_temporary_file() {
         let dir = temp_dir("atomic");
         let path = dir.join(INDEX_FILE);
-        let (_, saved, _) = LocalIndex::toggle_in_file(&path, &sample()[0]).unwrap();
-        assert!(saved);
-        let before = fs::read_to_string(&path).unwrap();
-        assert!(!sibling(&path, ".tmp").exists());
+        LocalIndex::set_in_file(&path, &sample()[0], true).unwrap();
+        LocalIndex::set_in_file(&path, &sample()[1], true).unwrap();
+        // No temporary file is left behind.
+        assert_eq!(file_names(&dir), vec![INDEX_FILE.to_string()]);
+        // Every save gets its own temporary name, so two windows never
+        // write into the same one.
+        let first = temp_path(&path);
+        let second = temp_path(&path);
+        assert_ne!(first, second);
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(&format!("{INDEX_FILE}.{}.", std::process::id())));
         // When the temporary file can't be written, the index is left whole.
-        fs::create_dir(sibling(&path, ".tmp")).unwrap();
-        assert!(LocalIndex::toggle_in_file(&path, &sample()[1]).is_err());
+        let before = fs::read_to_string(&path).unwrap();
+        let mut index = LocalIndex::load_from(&path).unwrap();
+        index.set(&sample()[2], true);
+        assert!(
+            index
+                .save_to(&dir.join("missing").join(INDEX_FILE))
+                .is_err()
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unknown_entries_fields_and_keys_are_written_back_as_they_are() {
+        let dir = temp_dir("unknown");
+        let path = dir.join(INDEX_FILE);
+        let raw = r#"{
+            "entries": {
+                "rad:zKnown": {"type":"repo","rid":"rad:zKnown","name":"known","stars":5,"tags":["a"]},
+                "rad:zNew/1": {"type":"discussion","rid":"rad:zNew","topic":"new kind"},
+                "rad:zOdd/abc": {"type":"issue","rid":"rad:zOdd","id":"abc","title":7}
+            },
+            "nodes": {"z6Mk": {"alias":"seed"}},
+            "version": 3,
+            "settings": {"theme":"dark"}
+        }"#;
+        fs::write(&path, raw).unwrap();
+        let (index, warning) = LocalIndex::open(&path);
+        assert!(warning.is_none());
+        // Only the entry Radar can read is listed.
+        assert_eq!(index.sorted().len(), 1);
+
+        LocalIndex::set_in_file(&path, &sample()[0], true).unwrap();
+        let before: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for key in ["rad:zKnown", "rad:zNew/1", "rad:zOdd/abc"] {
+            assert_eq!(after["entries"][key], before["entries"][key], "{key}");
+        }
+        for key in ["nodes", "version", "settings"] {
+            assert_eq!(after[key], before[key], "{key}");
+        }
+        assert!(after["entries"][sample()[0].index_key()].is_object());
+
+        // Removing the new entry leaves the others as they were.
+        LocalIndex::set_in_file(&path, &sample()[0], false).unwrap();
+        let removed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(removed, before);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn save_sets_the_state_asked_for_instead_of_flipping_the_file() {
+        let dir = temp_dir("set");
+        let path = dir.join(INDEX_FILE);
+        let result = &sample()[0];
+        // Radar shows the result as not saved; meanwhile rad-meta or another
+        // window saves it. Pressing Save keeps it saved.
+        let (view, _) = LocalIndex::open(&path);
+        let mut theirs = LocalIndex::default();
+        theirs.set(result, true);
+        theirs.save_to(&path).unwrap();
+        let written = LocalIndex::set_in_file(&path, result, !view.contains(result)).unwrap();
+        assert!(written.contains(result));
+        assert!(LocalIndex::load_from(&path).unwrap().contains(result));
+
+        // And the other way round: a Remove on a result already removed
+        // elsewhere leaves it removed.
+        let (view, _) = LocalIndex::open(&path);
+        fs::remove_file(&path).unwrap();
+        LocalIndex::set_in_file(&path, result, !view.contains(result)).unwrap();
+        assert!(!LocalIndex::load_from(&path).unwrap().contains(result));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_second_writer_between_read_and_write_is_not_lost() {
+        let dir = temp_dir("race");
+        let path = dir.join(INDEX_FILE);
+        let results = sample();
+        let mut writes = 0;
+        // rad-meta writes the file after Radar read it and before Radar
+        // wrote it back.
+        let written = LocalIndex::set_in_file_with(&path, &results[0], true, &mut || {
+            writes += 1;
+            if writes == 1 {
+                let mut theirs = LocalIndex::load_from(&path).unwrap();
+                theirs.set(&results[1], true);
+                theirs.save_to(&path).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(writes, 2);
+        let on_disk = LocalIndex::load_from(&path).unwrap();
+        assert!(on_disk.contains(&results[0]) && on_disk.contains(&results[1]));
+        assert!(written.contains(&results[1]));
+
+        // A file that never stops changing gives up with a message instead
+        // of writing over it.
+        let mut n = 0;
+        let error = LocalIndex::set_in_file_with(&path, &results[2], true, &mut || {
+            n += 1;
+            fs::write(&path, format!(r#"{{"entries":{{}},"n":{n}}}"#)).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(format!("{error:#}"), t!("index.busy"));
+        assert!(!LocalIndex::load_from(&path).unwrap().contains(&results[2]));
         fs::remove_dir_all(dir).ok();
     }
 
@@ -1686,9 +1941,9 @@ mod tests {
             vec!["rad:zGood", "rad:zGood/issue", "rad:zGood/patch"]
         );
         let mut index = LocalIndex::default();
-        assert!(index.toggle(&results[0]));
+        assert!(index.set(&results[0], true));
         assert!(!index.contains(&results[1]));
-        assert!(index.toggle(&results[1]));
+        assert!(index.set(&results[1], true));
         assert!(index.contains(&results[0]));
     }
 
@@ -1723,5 +1978,15 @@ mod tests {
         let index: LocalIndex = serde_json::from_str(raw).unwrap();
         let written = serde_json::to_string(&index).unwrap();
         assert!(written.contains("did:key:z6Mk"));
+        // A file without entries, or an empty one, is an empty index.
+        let index: LocalIndex = serde_json::from_str(r#"{"nodes":{}}"#).unwrap();
+        assert!(index.entries.is_empty());
+        let dir = temp_dir("empty");
+        let path = dir.join(INDEX_FILE);
+        fs::write(&path, "  \n").unwrap();
+        let (index, warning) = LocalIndex::open(&path);
+        assert!(index.entries.is_empty() && warning.is_none());
+        assert!(!sibling(&path, ".bad").exists());
+        fs::remove_dir_all(dir).ok();
     }
 }
