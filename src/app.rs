@@ -17,6 +17,7 @@ use crate::api::{self, Kind, LocalIndex, SearchResult};
 use crate::i18n::{self, t, tn};
 use crate::log;
 use crate::markdown;
+use crate::recent::{self, Recent};
 use crate::selectable_text::SelectableText;
 use crate::smooth_scroll::{self, SmoothScroll};
 use crate::text_input::{InputEvent, TextInput};
@@ -126,6 +127,10 @@ const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
 const SEARCH_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
 /// How much of the last page stays in view after Page Down or Page Up.
 const PAGE_OVERLAP: f32 = 48.;
+/// A search that only grows or shrinks the one just remembered, within this
+/// long, takes its place in the recent searches: typing "hea", then
+/// "heartwood", leaves one entry.
+const RECENT_REFINE_TIME: Duration = Duration::from_secs(30);
 
 type SearchFn = dyn Fn(&str) -> Result<Vec<SearchResult>, api::SearchError> + Send + Sync;
 type FallbackFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
@@ -153,6 +158,11 @@ pub struct Backend {
     pub welcome_path: Option<std::path::PathBuf>,
     /// Where the picked language is kept. `None` keeps it for this run only.
     pub language_path: Option<std::path::PathBuf>,
+    /// Where the recent searches are kept. `None` remembers none.
+    pub recent_path: Option<std::path::PathBuf>,
+    /// False with `RADAR_HISTORY=off`: no search is added to the list. A
+    /// list kept from before is still shown, so it can be cleared.
+    pub keep_history: bool,
     /// Repository ids the local Radicle node already has.
     pub local_repos: Arc<LocalReposFn>,
     /// Clones a repository into a folder with `rad`, until the `Cancel` is
@@ -172,6 +182,8 @@ impl Backend {
             updates_path: updates::state_path(),
             welcome_path: dirs::config_dir().map(|dir| dir.join("radar").join("welcomed")),
             language_path: i18n::setting_path(),
+            recent_path: recent::path(),
+            keep_history: !recent::turned_off_by_env(),
             local_repos: Arc::new(crate::local_node::local_repos),
             clone: crate::local_node::find_rad().map(|rad| {
                 Arc::new(
@@ -412,6 +424,16 @@ pub struct Radar {
     search_snapshot: Option<SearchSnapshot>,
     /// The next change of the box's text was made by Radar, not typed.
     skip_input_change: bool,
+    /// The recent searches the start screen offers, newest first.
+    recent: Recent,
+    /// The search last added to `recent`, and when.
+    last_recorded: Option<(String, Instant)>,
+    /// While Up steps back through the recent searches: the list as it was
+    /// when the stepping began, and which entry the search box shows.
+    recall: Option<(Vec<String>, usize)>,
+    /// The change to the recent searches' file running now; the next one
+    /// waits for it.
+    pending_recent: Option<gpui::Task<()>>,
     /// The reading pane's scroll, moved by Page Up, Page Down, Home, End
     /// and Space.
     detail_scroll: gpui::ScrollHandle,
@@ -554,6 +576,10 @@ impl Radar {
             clone_cancels: std::collections::HashMap::new(),
             search_snapshot: None,
             skip_input_change: false,
+            recent: Recent::default(),
+            last_recorded: None,
+            recall: None,
+            pending_recent: None,
             detail_scroll: gpui::ScrollHandle::new(),
             pane_end: None,
             scrolled_for: None,
@@ -576,6 +602,7 @@ impl Radar {
             this.show_toast_for(warning, INDEX_WARNING_TIME, cx);
         }
         this.check_for_update(cx);
+        this.load_recent(cx);
         this.first_run = Self::first_start(this.backend.welcome_path.as_deref());
         this.refresh_local(cx);
         this
@@ -937,6 +964,126 @@ impl Radar {
         true
     }
 
+    // --- Recent searches ---
+
+    /// Reads the recent searches off the interface thread. A search
+    /// remembered before the file is read stays on top.
+    fn load_recent(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.backend.recent_path.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move { Recent::load(&path) })
+                .await;
+            this.update(cx, |this, cx| {
+                let mine = std::mem::replace(&mut this.recent, loaded);
+                for search in mine.searches.iter().rev() {
+                    this.recent.push(search, None);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Remembers a search that returned results. One that only refines the
+    /// search just remembered takes its place. Nothing is kept with
+    /// `RADAR_HISTORY=off`.
+    fn record_search(&mut self, search: String, cx: &mut Context<Self>) {
+        if !self.backend.keep_history || self.backend.recent_path.is_none() {
+            return;
+        }
+        let replaces = self
+            .last_recorded
+            .as_ref()
+            .filter(|(last, at)| {
+                at.elapsed() < RECENT_REFINE_TIME && recent::refines(last, &search)
+            })
+            .map(|(last, _)| last.clone());
+        self.recent.push(&search, replaces.as_deref());
+        self.last_recorded = Some((search.clone(), Instant::now()));
+        self.change_recent_file(recent::Change::Push { search, replaces }, cx);
+    }
+
+    /// Forgets the recent searches and removes their file.
+    fn clear_recent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recent = Recent::default();
+        self.last_recorded = None;
+        self.recall = None;
+        self.change_recent_file(recent::Change::Clear, cx);
+        // The link goes with the list; the keyboard goes to the search box.
+        window.focus(&self.input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Changes the file off the interface thread, one change after another.
+    fn change_recent_file(&mut self, change: recent::Change, cx: &mut Context<Self>) {
+        let Some(path) = self.backend.recent_path.clone() else {
+            return;
+        };
+        let previous = self.pending_recent.take();
+        self.pending_recent = Some(cx.spawn(async move |_, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let outcome = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move { change.apply(&path) }
+                })
+                .await;
+            // The path and the failure only: never the searches.
+            if let Err(error) = outcome {
+                log::error(format!(
+                    "Could not save the recent searches to {}: {error}",
+                    path.display()
+                ));
+            }
+        }));
+    }
+
+    /// Up in the search box steps back through the recent searches: from
+    /// an empty box with nothing listed, and on from a search it brought
+    /// back while no result is selected. Returns false when Up should move
+    /// in the list instead.
+    fn recall_older(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.view != View::Search || !self.input.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        let text = self.input.read(cx).content().to_string();
+        let stepping = self.selected.is_none()
+            && self
+                .recall
+                .as_ref()
+                .is_some_and(|(list, at)| list.get(*at) == Some(&text));
+        let (list, at) = if stepping {
+            let Some((list, at)) = self.recall.take() else {
+                return false;
+            };
+            // The oldest stays put.
+            let next = (at + 1).min(list.len() - 1);
+            (list, next)
+        } else if text.trim().is_empty()
+            && self.results.is_empty()
+            && !self.recent.searches.is_empty()
+        {
+            (self.recent.searches.clone(), 0)
+        } else {
+            self.recall = None;
+            return false;
+        };
+        let search = list[at].clone();
+        self.recall = Some((list, at));
+        if search != text {
+            // The change starts the search, as typing it would.
+            self.input
+                .update(cx, |input, cx| input.set_content(&search, cx));
+        }
+        true
+    }
+
     // --- New releases ---
 
     /// Shows a newer release already known, and asks GitHub again once a day.
@@ -1157,6 +1304,9 @@ impl Radar {
                             this.open_listed(ix, cx);
                         }
                         this.elapsed = Some(started.elapsed());
+                        if this.view == View::Search && !this.results.is_empty() {
+                            this.record_search(this.results_query.clone(), cx);
+                        }
                     }
                     Err(message) => {
                         this.select_first_on_load = false;
@@ -2935,38 +3085,103 @@ impl Radar {
                         this.set_view(View::Latest(Kind::Repo), cx)
                     })),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_center()
-                    .gap_2()
-                    .pt_2()
-                    .children(SUGGESTIONS.iter().enumerate().map(|(ix, suggestion)| {
-                        let suggestion = *suggestion;
-                        div()
-                            .id(("suggestion", ix))
-                            .debug_selector(move || format!("suggestion-{ix}"))
-                            .control(Role::Button, t!("idle.suggestion", query = suggestion))
-                            .px_3()
-                            .py_1()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(theme::border())
-                            .text_xs()
-                            .text_color(theme::text_dim())
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
-                            .child(suggestion)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.input
-                                    .update(cx, |input, cx| input.set_content(suggestion, cx));
-                                // The chip goes with the start screen; the
-                                // keyboard goes to the search it started.
-                                window.focus(&this.input.focus_handle(cx), cx);
-                            }))
-                    })),
+            .children(self.render_recent_heading(cx))
+            .child(self.render_chips(cx))
+    }
+
+    /// Above the recent searches: what they are, and the link that clears
+    /// them. Nothing while there are none.
+    fn render_recent_heading(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.recent.searches.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .pt_2()
+                .text_xs()
+                .child(
+                    div()
+                        .id("recent-heading")
+                        .role(Role::Heading)
+                        .aria_level(3)
+                        .aria_label(t!("recent.heading"))
+                        .text_color(theme::text_faint())
+                        .child(t!("recent.heading")),
+                )
+                .child(
+                    div()
+                        .id("recent-clear")
+                        .debug_selector(|| "recent-clear".to_string())
+                        .control(Role::Button, t!("recent.clear_name"))
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(theme::accent())
+                        .hover(|style| style.underline())
+                        .child(t!("recent.clear"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.clear_recent(window, cx)
+                        })),
+                ),
+        )
+    }
+
+    /// The searches the start screen offers: the recent ones, newest first,
+    /// or a few fixed ones while there are none.
+    fn render_chips(&self, cx: &mut Context<Self>) -> Div {
+        let (id, chips): (&'static str, Vec<SharedString>) = if self.recent.searches.is_empty() {
+            (
+                "suggestion",
+                SUGGESTIONS
+                    .iter()
+                    .map(|s| SharedString::new_static(s))
+                    .collect(),
             )
+        } else {
+            (
+                "recent",
+                self.recent
+                    .searches
+                    .iter()
+                    .map(|s| SharedString::from(s.clone()))
+                    .collect(),
+            )
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap_2()
+            .pt_2()
+            .children(chips.into_iter().enumerate().map(|(ix, suggestion)| {
+                div()
+                    .id((id, ix))
+                    .debug_selector(move || format!("{id}-{ix}"))
+                    .control(
+                        Role::Button,
+                        t!("idle.suggestion", query = suggestion.as_ref()),
+                    )
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme::border())
+                    .text_xs()
+                    .text_color(theme::text_dim())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
+                    .child(suggestion.clone())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.input
+                            .update(cx, |input, cx| input.set_content(&suggestion, cx));
+                        // The chip goes with the start screen; the
+                        // keyboard goes to the search it started.
+                        window.focus(&this.input.focus_handle(cx), cx);
+                    }))
+            }))
     }
 
     /// Two sentences on what Radicle and Radar are, shown on the first start.
@@ -3613,7 +3828,7 @@ impl Render for Radar {
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
-                if !this.move_in_language_menu(-1, window, cx) {
+                if !this.move_in_language_menu(-1, window, cx) && !this.recall_older(window, cx) {
                     this.move_selection(-1, cx)
                 }
             }))
@@ -4434,6 +4649,8 @@ mod ui_tests {
             ))),
             welcome_path: None,
             language_path: None,
+            recent_path: None,
+            keep_history: true,
             local_repos: Arc::new(std::collections::HashSet::new),
             clone: None,
         }
@@ -7305,5 +7522,202 @@ mod ui_tests {
         cx.simulate_keystrokes("enter");
         settle(cx);
         assert_eq!(searches.load(Ordering::SeqCst), before + 1);
+    }
+
+    /// A backend that keeps recent searches in a fresh temporary folder, and
+    /// finds nothing for "nothing".
+    fn history_backend() -> (Backend, std::path::PathBuf) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let dir = std::env::temp_dir().join(format!(
+            "radar-test-recent-{}-{}",
+            std::process::id(),
+            NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
+        ));
+        let path = dir.join("recent.json");
+        backend.recent_path = Some(path.clone());
+        let search = backend.search.clone();
+        backend.search = Arc::new(move |query| {
+            if query == "nothing" {
+                Ok(Vec::new())
+            } else {
+                search(query)
+            }
+        });
+        (backend, path)
+    }
+
+    fn on_disk(path: &std::path::Path) -> Vec<String> {
+        Recent::load(path).searches
+    }
+
+    #[gpui::test]
+    fn searches_that_found_something_are_remembered_newest_first(cx: &mut TestAppContext) {
+        let (backend, path) = history_backend();
+        let (view, cx) = open("alpha", backend, cx);
+        assert_eq!(on_disk(&path), vec!["alpha"]);
+
+        // Typing on, the longer search takes the shorter one's place.
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("hea");
+        settle(cx);
+        cx.simulate_input("rtwood");
+        settle(cx);
+        assert_eq!(on_disk(&path), vec!["heartwood", "alpha"]);
+
+        // A search that finds nothing is not kept.
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("nothing");
+        settle(cx);
+        assert_eq!(on_disk(&path), vec!["heartwood", "alpha"]);
+
+        // An older search asked again moves to the top, once.
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("alpha");
+        settle(cx);
+        assert_eq!(on_disk(&path), vec!["alpha", "heartwood"]);
+
+        // A refining search made long after is a search of its own.
+        view.update(cx, |this, _| {
+            let (last, _) = this.last_recorded.clone().unwrap();
+            this.last_recorded = Some((last, Instant::now() - RECENT_REFINE_TIME * 2));
+        });
+        cx.simulate_input("bet");
+        settle(cx);
+        assert_eq!(on_disk(&path), vec!["alphabet", "alpha", "heartwood"]);
+
+        // The Latest views ask too, but are not searches the user made.
+        click("nav-repos", cx);
+        assert_eq!(on_disk(&path), vec!["alphabet", "alpha", "heartwood"]);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.recent.searches, on_disk(&path));
+        });
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[gpui::test]
+    fn the_start_screen_offers_the_recent_searches_with_a_clear_link(cx: &mut TestAppContext) {
+        let (backend, path) = history_backend();
+        let mut kept = Recent::default();
+        kept.push("one", None);
+        kept.push("two", None);
+        kept.save(&path).unwrap();
+        let (view, cx) = open("", backend, cx);
+        // The recent searches stand in for the fixed ones, newest first.
+        assert!(cx.debug_bounds("suggestion-0").is_none());
+        let tree = a11y(cx);
+        let chip = spoken(&tree, r#"NamedInteger("recent", 0)"#);
+        assert_eq!(chip["role"], "Button");
+        assert_eq!(chip["label"], "Search for two");
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("recent", 1)"#)["label"],
+            "Search for one"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("recent-clear")"#)["label"],
+            "Clear recent searches"
+        );
+
+        // A chip searches again.
+        click("recent-1", cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.input_text(cx), "one");
+            assert_eq!(this.results.len(), 3);
+        });
+        assert_eq!(on_disk(&path), vec!["one", "two"]);
+
+        // Clear, reached with the keyboard, removes the file and brings the
+        // fixed suggestions back.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        for _ in 0..30 {
+            if focus_of(&a11y(cx), "gpui_focus") == r#"Name("recent-clear")"# {
+                break;
+            }
+            cx.simulate_keystrokes("tab");
+        }
+        press_enter(cx);
+        assert!(!path.exists());
+        assert!(cx.debug_bounds("recent-0").is_none());
+        assert!(cx.debug_bounds("recent-clear").is_none());
+        assert!(cx.debug_bounds("suggestion-0").is_some());
+        assert_eq!(focus_of(&a11y(cx), "gpui_focus"), r#"Name("text-input")"#);
+        view.read_with(cx, |this, _| assert!(this.recent.searches.is_empty()));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[gpui::test]
+    fn up_in_the_empty_search_box_steps_back_through_recent_searches(cx: &mut TestAppContext) {
+        let (backend, path) = history_backend();
+        let mut kept = Recent::default();
+        for search in ["one", "two", "three"] {
+            kept.push(search, None);
+        }
+        kept.save(&path).unwrap();
+        let (view, cx) = open("", backend, cx);
+        let text = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |this, cx| this.input_text(cx))
+        };
+
+        cx.simulate_keystrokes("up");
+        settle(cx);
+        assert_eq!(text(&view, cx), "three");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.results_query, "three");
+            assert_eq!(this.selected, None);
+        });
+        // Each Up goes one further back, and the oldest stays.
+        cx.simulate_keystrokes("up");
+        assert_eq!(text(&view, cx), "two");
+        cx.simulate_keystrokes("up");
+        assert_eq!(text(&view, cx), "one");
+        cx.simulate_keystrokes("up");
+        assert_eq!(text(&view, cx), "one");
+        settle(cx);
+        // Only the searches that were answered moved up: the first, then
+        // the one the stepping stopped on.
+        assert_eq!(on_disk(&path), vec!["one", "three", "two"]);
+
+        // Down goes into the results, and Up then moves there as before.
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("down");
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
+        cx.simulate_keystrokes("up");
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(0)));
+        assert_eq!(text(&view, cx), "one");
+
+        // Typed text is left alone: Up moves in the list.
+        cx.simulate_keystrokes("escape");
+        cx.simulate_input("beta");
+        settle(cx);
+        cx.simulate_keystrokes("up");
+        assert_eq!(text(&view, cx), "beta");
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(2)));
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[gpui::test]
+    fn with_history_off_nothing_is_kept_and_nothing_deleted_until_clear(cx: &mut TestAppContext) {
+        let (mut backend, path) = history_backend();
+        backend.keep_history = false;
+        // Nothing on disk: nothing is written.
+        let (_view, cx) = open("alpha", backend.clone(), cx);
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().exists());
+
+        // A list from before stays as it was, and is offered so it can be
+        // cleared.
+        let mut kept = Recent::default();
+        kept.push("old", None);
+        kept.save(&path).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let (_view, cx) = cx.add_window_view(|window, cx| Radar::new("beta", backend, window, cx));
+        settle(cx);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(cx.debug_bounds("recent-0").is_some());
+        click("recent-clear", cx);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }
