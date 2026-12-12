@@ -12,26 +12,26 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 
 ## What it does
 
-- **Search** the Radicle network as you type.
-- **Filter** results by type: repos, issues or patches.
-- **Browse** the latest repos, issues and patches.
-- **Read** a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
-- **Read the README** of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, and links open in the browser.
-- **Copy** the RID, the web link or the `rad clone` command with one click.
-- **Open** any result on app.radicle.xyz.
-- **Select and copy** any text in the reading pane. Web addresses in it open in the browser.
-- **Keeps working when search is down** by asking a seed node instead. See [below](#when-the-search-service-is-down).
-- **Use it with the keyboard alone.** Every control is reachable with Tab. Screen readers get names, states and the text of each result and of the reading pane; see [accessibility](docs/accessibility.md).
-- **Light or dark**, following your system setting.
-- **Remembers** the window's size and position.
-- **Save** results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
-- **Says when a newer version is out**, with a link to it. The sidebar shows the version you have.
-- **Explains itself the first time**, with a short welcome and a way to browse the latest repositories.
+- Search the Radicle network as you type.
+- Filter results by type: repos, issues or patches.
+- Browse the latest repos, issues and patches.
+- Read a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
+- Read the README of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, and links open in the browser.
+- Copy the RID, the web link or the `rad clone` command with one click.
+- Open any result on app.radicle.xyz.
+- Select and copy any text in the reading pane. Web addresses in it open in the browser.
+- Keeps working when search is down by asking a seed node instead. See [below](#when-the-search-service-is-down).
+- Use it with the keyboard alone. Every control is reachable with Tab. Screen readers get names, states and the text of each result and of the reading pane; see [accessibility](docs/accessibility.md).
+- Light or dark, following your system setting.
+- Remembers the window's size and position.
+- Save results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
+- Says when a newer version is out, with a link to it. The sidebar shows the version you have.
+- Explains itself the first time, with a short welcome and a way to browse the latest repositories.
 
 If you use Radicle:
 
-- **See what you already have.** Results whose repository is already on this computer say **On this computer**. Radar only lists the names in Radicle's storage folder (`$RAD_HOME/storage`, or `~/.radicle/storage`); it runs nothing and changes nothing.
-- **Clone with rad.** If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed.
+- See what you already have. Results whose repository is already on this computer say **On this computer**. Radar only lists the names in Radicle's storage folder (`$RAD_HOME/storage`, or `~/.radicle/storage`); it doesn't run or change anything.
+- Clone with rad. If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed.
 
 ## Download
 
