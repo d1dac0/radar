@@ -78,11 +78,14 @@
   "action.saved": "Enregistré",
   "action.previous": "Résultat précédent",
   "action.next": "Résultat suivant",
+  "action.show_repository": "Afficher le dépôt",
   "row.issue": "Ticket · {id}",
   "row.patch": "Correctif · {id}",
   "spoken.repository": "dépôt",
   "spoken.issue": "ticket",
   "spoken.patch": "correctif",
+  "spoken.issue_in": "ticket dans {repo}",
+  "spoken.patch_in": "correctif dans {repo}",
   "spoken.saved": "enregistré",
   "spoken.local": "sur cet ordinateur",
   "spoken.updated": "mis à jour {when}",
@@ -140,8 +143,5 @@
   "link.disguised": "Ce lien ouvre {real}, pas {shown}",
   "language.name": "Langue : {language}",
   "language.menu": "Langues",
-  "pane.reading": "Volet de lecture",
-  "spoken.issue_in": "ticket dans {repo}",
-  "spoken.patch_in": "correctif dans {repo}",
-  "action.show_repository": "Afficher le dépôt"
+  "pane.reading": "Volet de lecture"
 }

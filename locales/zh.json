@@ -78,11 +78,14 @@
   "action.saved": "已保存",
   "action.previous": "上一个结果",
   "action.next": "下一个结果",
+  "action.show_repository": "显示仓库",
   "row.issue": "议题 · {id}",
   "row.patch": "补丁 · {id}",
   "spoken.repository": "仓库",
   "spoken.issue": "议题",
   "spoken.patch": "补丁",
+  "spoken.issue_in": "{repo} 中的议题",
+  "spoken.patch_in": "{repo} 中的补丁",
   "spoken.saved": "已保存",
   "spoken.local": "在这台电脑上",
   "spoken.updated": "更新于{when}",
@@ -140,8 +143,5 @@
   "link.disguised": "这个链接打开的是 {real}，不是 {shown}",
   "language.name": "语言：{language}",
   "language.menu": "语言",
-  "pane.reading": "阅读窗格",
-  "spoken.issue_in": "{repo} 中的议题",
-  "spoken.patch_in": "{repo} 中的补丁",
-  "action.show_repository": "显示仓库"
+  "pane.reading": "阅读窗格"
 }

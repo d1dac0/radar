@@ -78,11 +78,14 @@
   "action.saved": "Salvo",
   "action.previous": "Resultado anterior",
   "action.next": "Próximo resultado",
+  "action.show_repository": "Mostrar repositório",
   "row.issue": "Issue · {id}",
   "row.patch": "Patch · {id}",
   "spoken.repository": "repositório",
   "spoken.issue": "issue",
   "spoken.patch": "patch",
+  "spoken.issue_in": "issue em {repo}",
+  "spoken.patch_in": "patch em {repo}",
   "spoken.saved": "salvo",
   "spoken.local": "neste computador",
   "spoken.updated": "atualizado {when}",
@@ -140,8 +143,5 @@
   "link.disguised": "Este link abre {real}, não {shown}",
   "language.name": "Idioma: {language}",
   "language.menu": "Idiomas",
-  "pane.reading": "Painel de leitura",
-  "spoken.issue_in": "issue em {repo}",
-  "spoken.patch_in": "patch em {repo}",
-  "action.show_repository": "Mostrar repositório"
+  "pane.reading": "Painel de leitura"
 }
