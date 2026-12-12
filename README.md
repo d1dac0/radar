@@ -101,6 +101,7 @@ Platform notes:
 | `Ctrl C` / `Ctrl A` | Copy, or select all, in the reading pane or the search box |
 | `Enter` | Search now, without waiting for the pause |
 | `Up` / `Down` | Move through the results. With a screen reader, Tab to the list first so each result is read out. In the open language list, move between the languages. |
+| `Up` in the empty search box | Bring back your recent searches, newest first. Keep pressing `Up` for older ones; `Down` moves into the results. |
 | `Page Up` / `Page Down` | Scroll the reading pane by a page, also from the search box |
 | `Home` / `End` | Scroll the reading pane to its top or its end. In the search box they move the cursor instead. |
 | `Space` / `Shift Space` | Scroll the reading pane down or up by a page, when the pane or the results list has the keyboard |
@@ -138,6 +139,7 @@ Radar needs no configuration. These environment variables change its defaults:
 | `RADAR_LANG` | `en`, `zh`, `es`, `fr` or `pt`, in place of the language picked in Radar or the system's. | The picked language, then the system's |
 | `RAD_HOME` | Where Radicle keeps its files; Radar reads `storage` in it to mark what you already have. `rad` reads the same variable. | `~/.radicle` |
 | `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version. | On |
+| `RADAR_HISTORY` | `off` stops Radar remembering your searches. A list kept from before is still shown, so you can clear it, and is not deleted unless you click **Clear**. | On |
 | `HTTPS_PROXY`, `HTTP_PROXY` | The proxy for `https://` and for `http://` addresses, such as `http://proxy.example:3128`. `ALL_PROXY` stands in for either when it is not set. Lower-case names work too. | No proxy |
 | `NO_PROXY` | Hosts reached without the proxy, separated by commas. `example.org` also covers its subdomains; `*` covers every host. | None |
 
@@ -153,6 +155,7 @@ Radar keeps these files. "Config" and "local data" are your system's folders: on
 | `radar/updates.json` in config | When Radar last checked for a new version, and what it found. |
 | `radar/welcomed` in config | Marks that the first-start welcome was shown. |
 | `radar/language` in config | The language picked in Radar, such as `es`. |
+| `radar/recent.json` in config | Your last 10 searches that found something, newest first, shown on the start screen. **Clear** on the start screen deletes the file; `RADAR_HISTORY=off` keeps Radar from writing it. |
 | `radar/radar.log` in local data | Warnings and errors, and the reason and place of a crash. It starts again past 1 MB, keeping one older copy (`radar.log.1`). It holds no search text, so you can attach its last lines to a bug report. |
 | `radar/crashed` in local data | Left by a crash, so the next start says once that Radar closed unexpectedly and where the log is. Removed when that is shown. |
 
@@ -181,7 +184,7 @@ Everything that leaves your computer, and where it goes:
 - **One request a day to `api.github.com`**, asking for Radar's latest release. You can turn it off (see above).
 - **The user agent `radar/<version>`**, such as `radar/0.1.0`, with each of these requests. Nothing else identifies you or your computer.
 
-There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. A link whose text names one site but opens another, such as `github.com` leading elsewhere, asks first. Characters that hide or reorder text, such as a right-to-left override, are removed from names, titles, descriptions and READMEs before they are shown. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
+Your recent searches stay on this computer, in `radar/recent.json`; they are never sent anywhere. There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. A link whose text names one site but opens another, such as `github.com` leading elsewhere, asks first. Characters that hide or reorder text, such as a right-to-left override, are removed from names, titles, descriptions and READMEs before they are shown. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
 
 ## Project layout
 
@@ -194,6 +197,7 @@ There is no telemetry. READMEs load no pictures: an image shows as a link, and a
 | `src/local_node.rs` | A local Radicle install: which repositories it has, and cloning with `rad`. |
 | `src/i18n.rs` | The languages: picking one at start, and looking up each text in `locales/`. |
 | `src/updates.rs` | The daily check for a newer release. |
+| `src/recent.rs` | The recent searches the start screen offers again. |
 | `src/net.rs` | The shared HTTP connections: the proxy, the trusted certificates, and error text without addresses. |
 | `src/log.rs` | The log file of warnings and errors. |
 | `src/crash.rs` | Writes a crash to the log and tells the next start about it. |

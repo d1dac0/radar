@@ -12,6 +12,7 @@ mod log;
 mod markdown;
 mod net;
 mod old_files;
+mod recent;
 mod selectable_text;
 mod text_input;
 mod theme;
