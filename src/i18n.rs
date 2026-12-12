@@ -333,4 +333,33 @@ mod tests {
         assert_eq!(read_setting(&path).as_deref(), Some("pt"));
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
+
+    /// Words docs/glossary/fr.md and pt.md set aside, so one doesn't creep
+    /// back in beside the word the glossary picked.
+    #[test]
+    fn french_and_portuguese_follow_their_glossary() {
+        let retired = [
+            (Lang::Fr, &["correctif", "semé", "source", "réglage"][..]),
+            (Lang::Pt, &["semente", "busca", "registro"][..]),
+        ];
+        for (lang, words) in retired {
+            for (key, text) in &TABLES[lang.index()] {
+                let text = text.to_lowercase();
+                for word in words {
+                    assert!(
+                        !text.contains(word),
+                        "{} {key} says \"{word}\", which the glossary replaced",
+                        lang.code()
+                    );
+                }
+            }
+        }
+        set(Lang::Fr);
+        assert_eq!(tn!("row.seeds", 3), "3 seeds");
+        assert_eq!(t!("kind.patches"), "Patchs");
+        set(Lang::Pt);
+        assert_eq!(tn!("row.seeds", 1), "1 seed");
+        assert_eq!(t!("nav.search"), "Pesquisa");
+        set(Lang::En);
+    }
 }
