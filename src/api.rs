@@ -189,6 +189,30 @@ impl SearchResult {
         }
     }
 
+    /// The same result with hidden characters taken out of its name, title
+    /// and description. Ids, RIDs and heads are left as they are.
+    pub fn shown(self) -> Self {
+        let line = |text: Option<String>| text.map(|text| shown_line(&text));
+        let block = |text: Option<String>| text.map(|text| shown_text(&text));
+        match self {
+            SearchResult::Repo(mut repo) => {
+                repo.name = line(repo.name);
+                repo.description = block(repo.description);
+                SearchResult::Repo(repo)
+            }
+            SearchResult::Issue(mut issue) => {
+                issue.title = line(issue.title);
+                issue.description = block(issue.description);
+                SearchResult::Issue(issue)
+            }
+            SearchResult::Patch(mut patch) => {
+                patch.title = line(patch.title);
+                patch.description = block(patch.description);
+                SearchResult::Patch(patch)
+            }
+        }
+    }
+
     /// Case-insensitive match against title, description and RID.
     pub fn matches_text(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
@@ -215,9 +239,45 @@ pub fn is_hex(text: &str) -> bool {
     !text.is_empty() && text.len() <= 64 && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Keeps only results whose identifiers are safe to use.
+/// Keeps only results whose identifiers are safe to use, with their text
+/// ready to show.
 fn valid(results: Vec<SearchResult>) -> Vec<SearchResult> {
-    results.into_iter().filter(SearchResult::is_valid).collect()
+    results
+        .into_iter()
+        .filter(SearchResult::is_valid)
+        .map(SearchResult::shown)
+        .collect()
+}
+
+// --- Hidden characters ---
+
+/// Characters that change how text around them is shown without being seen
+/// themselves: the bidirectional embeddings, overrides and isolates (which
+/// can make `exe.txt` read as `txt.exe`), the direction marks, and control
+/// characters. Newline and tab are kept where text runs over several lines.
+fn is_hidden(c: char, multiline: bool) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    ) || (c.is_control() && !(multiline && (c == '\n' || c == '\t')))
+}
+
+/// Text written by others, such as a description or a README, without the
+/// hidden characters. Line breaks and tabs stay.
+pub fn shown_text(text: &str) -> String {
+    text.chars().filter(|&c| !is_hidden(c, true)).collect()
+}
+
+/// One line written by others, such as a name or a title, without the hidden
+/// characters. A line break or tab becomes a space.
+pub fn shown_line(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' => Some(' '),
+            c if is_hidden(c, false) => None,
+            c => Some(c),
+        })
+        .collect()
 }
 
 // --- Local index (file format shared with rad-meta) ---
@@ -253,9 +313,10 @@ impl From<IndexFile> for LocalIndex {
             .entries
             .iter()
             .filter_map(|(key, value)| {
+                // The file keeps what it holds; only what is shown is cleaned.
                 SearchResult::deserialize(value)
                     .ok()
-                    .map(|result| (key.clone(), result))
+                    .map(|result| (key.clone(), result.shown()))
             })
             .collect();
         LocalIndex {
@@ -1174,7 +1235,7 @@ fn parse_repo_detail(json: &str) -> Result<RepoDetail> {
             .into_iter()
             .map(|delegate| Delegate {
                 did: delegate.id,
-                alias: non_blank(delegate.alias),
+                alias: non_blank(delegate.alias.map(|alias| shown_line(&alias))),
             })
             .collect(),
         readme: None,
@@ -1190,7 +1251,10 @@ fn parse_readme(json: &str) -> Result<Option<Readme>> {
         return Ok(None);
     }
     Ok(non_blank(readme.content).map(|content| Readme {
-        name: readme.name.unwrap_or_else(|| "README".to_string()),
+        name: readme
+            .name
+            .map(|name| shown_line(&name))
+            .unwrap_or_else(|| "README".to_string()),
         content,
     }))
 }
@@ -1343,6 +1407,81 @@ mod tests {
         assert!(results[0].matches_text("protocol"));
         assert!(results[1].matches_text("  "));
         assert!(!results[2].matches_text("heartwood-nope"));
+    }
+
+    #[test]
+    fn hidden_characters_are_taken_out_of_what_is_shown() {
+        // A right-to-left override would show "evil\u{202E}fdp.exe" as
+        // "evilexe.pdf".
+        assert_eq!(shown_line("evil\u{202E}fdp.exe"), "evilfdp.exe");
+        assert_eq!(
+            shown_line("a\u{202A}b\u{202B}c\u{202C}d\u{202D}e\u{2066}f\u{2067}g\u{2068}h\u{2069}i"),
+            "abcdefghi"
+        );
+        assert_eq!(shown_line("\u{200E}x\u{200F}y\u{061C}z"), "xyz");
+        assert_eq!(
+            shown_line("bell\u{7}\u{1B}[31m\u{0}\u{85}\u{9B}"),
+            "bell[31m"
+        );
+        // One line: breaks become spaces.
+        assert_eq!(shown_line("two\nlines\tand\r\n"), "two lines and ");
+        // Several lines: breaks and tabs stay, carriage returns go.
+        assert_eq!(shown_text("one\r\ntwo\tthree\u{202E}"), "one\ntwo\tthree");
+        // Ordinary text in any script is untouched.
+        assert_eq!(shown_text("héllo 世界 مرحبا 👩‍💻"), "héllo 世界 مرحبا 👩‍💻");
+    }
+
+    #[test]
+    fn results_lose_hidden_characters_but_keep_their_ids() {
+        let json = r#"{"results":[
+            {"type":"repo","rid":"rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5","name":"heart\u202Ewood",
+             "description":"line one\u0007\nline two\u2066"},
+            {"type":"issue","rid":"rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5","id":"abc123",
+             "title":"Fix\u200F it\nnow","description":"x\u202Dy"}
+        ]}"#;
+        let results = parse_results(json).unwrap();
+        assert_eq!(results[0].title(), "heartwood");
+        assert_eq!(results[0].description(), "line one\nline two");
+        assert_eq!(results[0].rid(), "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5");
+        assert_eq!(results[1].title(), "Fix it now");
+        assert_eq!(results[1].description(), "xy");
+        assert_eq!(results[1].id(), Some("abc123"));
+
+        let seed = parse_seed_search(
+            r#"[{"rid":"rad:z3Jc","payloads":{"xyz.radicle.project":
+                {"name":"\u202Eabc","description":"d\u0000"}}}]"#,
+        )
+        .unwrap();
+        assert_eq!(seed[0].title(), "abc");
+        assert_eq!(seed[0].description(), "d");
+
+        // Entries read from the saved index are cleaned for showing, and the
+        // file keeps them as they were.
+        let index: LocalIndex = serde_json::from_str(
+            r#"{"entries":{"rad:zx":{"type":"repo","rid":"rad:zx","name":"a\u202Eb"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(index.entries["rad:zx"].title(), "ab");
+        assert!(
+            serde_json::to_string(&index)
+                .unwrap()
+                .contains("a\u{202E}b")
+        );
+    }
+
+    #[test]
+    fn delegate_names_and_the_readme_name_lose_hidden_characters() {
+        let detail = parse_repo_detail(
+            r#"{"rid":"rad:zwTx","delegates":[{"id":"did:key:z6Mkg","alias":"li\u202Ew\n"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.delegates[0].alias.as_deref(), Some("liw "));
+        assert_eq!(detail.delegates[0].did, "did:key:z6Mkg");
+        let readme =
+            parse_readme(r##"{"binary":false,"name":"READ\u202EME.md","content":"# Hi"}"##)
+                .unwrap()
+                .unwrap();
+        assert_eq!(readme.name, "README.md");
     }
 
     const SEED_SAMPLE: &str = r#"[

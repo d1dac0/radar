@@ -4292,6 +4292,7 @@ dependencies = [
  "sys-locale",
  "unicode-segmentation",
  "ureq",
+ "url",
  "urlencoding",
  "webpki-roots 1.0.12",
  "winresource",

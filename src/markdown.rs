@@ -12,8 +12,9 @@ use gpui::{
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+use crate::api::shown_text;
 use crate::i18n::t;
-use crate::selectable_text::{Link, SelectableText, find_links};
+use crate::selectable_text::{Link, SelectableText, find_links, normalised_link};
 use crate::theme;
 
 /// How a run of text inside a block is styled.
@@ -63,11 +64,14 @@ pub enum RawHtml {
     Strip,
 }
 
+/// Reads Markdown written by others. Hidden characters, such as a
+/// right-to-left override, are taken out of the text first.
 pub fn parse(source: &str, html: RawHtml) -> Vec<Block> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let source = shown_text(source);
     Reader {
-        events: Parser::new_ext(source, options),
+        events: Parser::new_ext(&source, options),
         html,
         depth: 0,
     }
@@ -76,7 +80,7 @@ pub fn parse(source: &str, html: RawHtml) -> Vec<Block> {
 
 /// Text that is not Markdown, such as a `README.txt`: shown as written.
 pub fn plain(source: &str) -> Vec<Block> {
-    vec![Block::Code(source.trim_end().to_string())]
+    vec![Block::Code(shown_text(source).trim_end().to_string())]
 }
 
 fn is_inline_tag(tag: &Tag) -> bool {
@@ -105,15 +109,6 @@ fn is_inline_end(tag: &TagEnd) -> bool {
     )
 }
 
-/// Only web and mail links open. A relative link has nowhere to go here.
-/// Schemes are compared without regard to case, as in `HTTPS://`.
-fn openable(url: &str) -> bool {
-    ["http://", "https://", "mailto:"].iter().any(|scheme| {
-        url.get(..scheme.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
-    })
-}
-
 /// How deep quotes and lists nest before the rest is kept at one level.
 /// Reading, building and laying out the blocks all recurse, so without a
 /// limit a line of a few thousand `>` overflows the stack.
@@ -131,6 +126,9 @@ struct InlineBuilder {
 
 impl InlineBuilder {
     fn push(&mut self, text: &str, code: bool) {
+        // A character reference such as `&#x202E;` turns into a hidden
+        // character only here, after the source was cleaned.
+        let text = &shown_text(text);
         if text.is_empty() {
             return;
         }
@@ -178,7 +176,9 @@ impl InlineBuilder {
                     self.push(&t!("markdown.image"), false);
                 }
                 let end = self.out.text.len();
-                if start < end && openable(&url) {
+                // Only an address that parses becomes a link, in its normal
+                // form. A relative link has nowhere to go here.
+                if let Some(url) = normalised_link(&url).filter(|_| start < end) {
                     // A linked picture: the outer link wins.
                     self.out.links.retain(|link| link.range.start < start);
                     self.out.links.push(Link {
@@ -542,6 +542,29 @@ pub fn render(nodes: &[Node]) -> Div {
 }
 
 fn render_node(node: &Node) -> AnyElement {
+    render_part(node, Seam::default())
+}
+
+/// The frame of a code block, or of one part of a long one: parts that
+/// continue each other draw as one block, without a border or gap between.
+fn code_frame(seam: Seam) -> Div {
+    div()
+        .px_3()
+        .border_l_1()
+        .border_r_1()
+        .border_color(theme::border())
+        .bg(theme::surface())
+        .font_family(theme::mono_font())
+        .text_size(px(12.5))
+        .line_height(px(19.))
+        .when(!seam.joins_previous, |el| {
+            el.pt_3().border_t_1().rounded_t_md()
+        })
+        .when(!seam.joins_next, |el| el.pb_3().border_b_1().rounded_b_md())
+}
+
+/// Draws a block, or one part of a long block as `seam` says.
+fn render_part(node: &Node, seam: Seam) -> AnyElement {
     match node {
         Node::Heading(level, text) => {
             let (size, line) = match level {
@@ -562,17 +585,7 @@ fn render_node(node: &Node) -> AnyElement {
                 .into_any_element()
         }
         Node::Paragraph(text) => div().child(text.clone()).into_any_element(),
-        Node::Code(text) => div()
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(theme::border())
-            .bg(theme::surface())
-            .font_family(theme::mono_font())
-            .text_size(px(12.5))
-            .line_height(px(19.))
-            .child(text.clone())
-            .into_any_element(),
+        Node::Code(text) => code_frame(seam).child(text.clone()).into_any_element(),
         Node::Quote(nodes) => div()
             .pl_4()
             .border_l_2()
@@ -618,17 +631,22 @@ fn render_node(node: &Node) -> AnyElement {
                     }))
             };
             div()
-                .rounded_md()
-                .border_1()
+                .border_l_1()
+                .border_r_1()
                 .border_color(theme::border())
+                .when(!seam.joins_previous, |el| el.border_t_1().rounded_t_md())
+                .when(!seam.joins_next, |el| el.border_b_1().rounded_b_md())
                 .overflow_hidden()
                 .text_size(px(13.))
                 .line_height(px(20.))
-                .child(
-                    row(head)
-                        .bg(theme::surface())
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
+                // Later parts of a long table have no head of their own.
+                .when(!head.is_empty(), |el| {
+                    el.child(
+                        row(head)
+                            .bg(theme::surface())
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                })
                 .children(rows.iter().map(row))
                 .into_any_element()
         }
@@ -645,6 +663,117 @@ fn render_node(node: &Node) -> AnyElement {
 
 /// Space between top-level blocks, as `render` leaves with `gap_3`.
 const BLOCK_GAP: f32 = 12.;
+/// Space between a list's items, as `render_part` leaves with `gap_1`.
+const ITEM_GAP: f32 = 4.;
+/// A long code block or plain-text README is drawn in parts of this many
+/// lines, or of `PART_BYTES`, whichever comes first, so only the parts near
+/// the view are laid out.
+const PART_LINES: usize = 100;
+const PART_BYTES: usize = 8_000;
+/// A long list or table is drawn in parts of this many items or rows.
+const PART_ITEMS: usize = 50;
+
+/// How one drawn part of a long block joins the parts around it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Seam {
+    /// The part before is the same block: no top edge.
+    pub joins_previous: bool,
+    /// The part after is the same block: no bottom edge, no gap.
+    pub joins_next: bool,
+}
+
+/// Splits long code blocks, lists and tables at the top level into parts
+/// drawn one after another as one block. Each part is selected on its own.
+pub fn split_long(blocks: Vec<Block>) -> (Vec<Block>, Vec<Seam>) {
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut seams = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let parts: Vec<Block> = match block {
+            Block::Code(code) => split_code(&code).into_iter().map(Block::Code).collect(),
+            Block::List { start, items } if items.len() > PART_ITEMS => {
+                let mut parts = Vec::new();
+                let mut items = items.into_iter().peekable();
+                let mut offset = 0u64;
+                while items.peek().is_some() {
+                    let part: Vec<_> = items.by_ref().take(PART_ITEMS).collect();
+                    let count = part.len() as u64;
+                    parts.push(Block::List {
+                        start: start.map(|first| first.saturating_add(offset)),
+                        items: part,
+                    });
+                    offset += count;
+                }
+                parts
+            }
+            Block::Table { head, rows } if rows.len() > PART_ITEMS => {
+                let mut parts = Vec::new();
+                let mut head = Some(head);
+                let mut rows = rows.into_iter().peekable();
+                while rows.peek().is_some() {
+                    parts.push(Block::Table {
+                        head: head.take().unwrap_or_default(),
+                        rows: rows.by_ref().take(PART_ITEMS).collect(),
+                    });
+                }
+                parts
+            }
+            other => vec![other],
+        };
+        let last = parts.len().saturating_sub(1);
+        for (ix, part) in parts.into_iter().enumerate() {
+            out.push(part);
+            seams.push(Seam {
+                joins_previous: ix > 0,
+                joins_next: ix < last,
+            });
+        }
+    }
+    (out, seams)
+}
+
+/// The text of a code block in parts of at most `PART_LINES` lines and
+/// `PART_BYTES` bytes. A line longer than that is cut at a character.
+fn split_code(code: &str) -> Vec<String> {
+    if code.len() <= PART_BYTES && code.bytes().filter(|b| *b == b'\n').count() < PART_LINES {
+        return vec![code.to_string()];
+    }
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut lines = 0;
+    for line in code.split('\n') {
+        for piece in pieces(line, PART_BYTES) {
+            if lines > 0 && (lines >= PART_LINES || part.len() + 1 + piece.len() > PART_BYTES) {
+                parts.push(std::mem::take(&mut part));
+                lines = 0;
+            }
+            if lines > 0 {
+                part.push('\n');
+            }
+            part.push_str(piece);
+            lines += 1;
+        }
+    }
+    parts.push(part);
+    parts
+}
+
+/// `line` in pieces of at most `max` bytes, cut at characters. An empty line
+/// is one empty piece.
+fn pieces(line: &str, max: usize) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = line;
+    while rest.len() > max {
+        let mut end = max;
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (piece, after) = rest.split_at(end.max(1));
+        pieces.push(piece);
+        rest = after;
+    }
+    pieces.push(rest);
+    pieces
+}
 /// How far above and below the view blocks are drawn, so a scroll shows
 /// drawn text before the next frame measures the new place.
 const OVERSCAN: f32 = 1000.;
@@ -657,6 +786,8 @@ const FIRST_VIEW: f32 = 1200.;
 /// thousands of blocks then costs about as much per frame as a short one.
 pub struct Document {
     blocks: Vec<Block>,
+    /// How each block joins its neighbours: long blocks are split in parts.
+    seams: Vec<Seam>,
     /// Built the first time a block comes near the view, then kept, so a
     /// selection survives scrolling away and back.
     nodes: Vec<Option<Node>>,
@@ -674,10 +805,14 @@ pub struct Document {
 }
 
 impl Document {
+    /// A document of `blocks`, with long code blocks, lists and tables split
+    /// so only the parts near the view are drawn.
     pub fn new(blocks: Vec<Block>) -> Self {
+        let (blocks, seams) = split_long(blocks);
         let count = blocks.len();
         Self {
             blocks,
+            seams,
             nodes: (0..count).map(|_| None).collect(),
             heights: vec![None; count],
             width: None,
@@ -699,10 +834,30 @@ impl Document {
         self.drawn.clone()
     }
 
+    #[cfg(test)]
+    pub fn seams(&self) -> &[Seam] {
+        &self.seams
+    }
+
+    /// The space below block `ix`: none after the last block, and the
+    /// block's own spacing between parts of one block.
+    fn gap_after(&self, ix: usize) -> f32 {
+        if ix + 1 >= self.blocks.len() {
+            0.
+        } else if self.seams[ix].joins_next {
+            match self.blocks[ix] {
+                Block::List { .. } => ITEM_GAP,
+                _ => 0.,
+            }
+        } else {
+            BLOCK_GAP
+        }
+    }
+
     fn height(&self, ix: usize) -> Pixels {
         self.heights[ix].unwrap_or_else(|| {
             let width = self.width.unwrap_or(px(700.));
-            px(estimate(&self.blocks[ix], f32::from(width)) + BLOCK_GAP)
+            px(estimate(&self.blocks[ix], self.seams[ix], f32::from(width)) + self.gap_after(ix))
         })
     }
 
@@ -775,7 +930,6 @@ impl Render for Document {
             .sum();
         self.drawn = range.clone();
         self.drawn_top = top;
-        let last = self.blocks.len().saturating_sub(1);
         let this = cx.entity().downgrade();
         div()
             .flex()
@@ -790,9 +944,10 @@ impl Render for Document {
                             .ok();
                     })
                     .children(range.map(|ix| {
+                        let seam = self.seams[ix];
                         div()
-                            .when(ix < last, |el| el.pb(px(BLOCK_GAP)))
-                            .children(self.nodes[ix].as_ref().map(render_node))
+                            .pb(px(self.gap_after(ix)))
+                            .children(self.nodes[ix].as_ref().map(|node| render_part(node, seam)))
                     })),
             )
             .child(div().h(bottom))
@@ -800,7 +955,7 @@ impl Render for Document {
 }
 
 /// A guess at a block's height before it is laid out, from its length.
-fn estimate(block: &Block, width: f32) -> f32 {
+fn estimate(block: &Block, seam: Seam, width: f32) -> f32 {
     let lines = |text: &str, char_width: f32| {
         let per_line = (width / char_width).max(10.);
         text.split('\n')
@@ -818,17 +973,25 @@ fn estimate(block: &Block, width: f32) -> f32 {
             8. + lines(&text.text, 9.) * line + if *level <= 2 { 5. } else { 0. }
         }
         Block::Paragraph(text) => lines(&text.text, 7.5) * 22.,
-        Block::Code(code) => 26. + lines(code, 7.5) * 19.,
+        Block::Code(code) => {
+            let edges = [seam.joins_previous, seam.joins_next]
+                .iter()
+                .filter(|joins| !**joins)
+                .count();
+            13. * edges as f32 + lines(code, 7.5) * 19.
+        }
         Block::Quote(inner) => inner
             .iter()
-            .map(|block| estimate(block, width - 16.) + BLOCK_GAP)
+            .map(|block| estimate(block, Seam::default(), width - 16.) + BLOCK_GAP)
             .sum::<f32>(),
         Block::List { items, .. } => items
             .iter()
             .flat_map(|item| item.iter())
-            .map(|block| estimate(block, width - 26.) + 4.)
+            .map(|block| estimate(block, Seam::default(), width - 26.) + 4.)
             .sum::<f32>(),
-        Block::Table { rows, .. } => 34. * (rows.len() as f32 + 1.),
+        Block::Table { head, rows } => {
+            34. * (rows.len() as f32 + f32::from(u8::from(!head.is_empty())))
+        }
         Block::Rule => 17.,
     }
 }
@@ -876,7 +1039,7 @@ mod tests {
         assert!(styled[2].1.code && styled[2].0 == "code");
         assert_eq!(body.links.len(), 1);
         assert_eq!(&body.text[body.links[0].range.clone()], "link");
-        assert_eq!(body.links[0].url, "https://example.org");
+        assert_eq!(body.links[0].url, "https://example.org/");
     }
 
     #[test]
@@ -1000,7 +1163,54 @@ mod tests {
             .iter()
             .map(|link| link.url.as_str())
             .collect();
-        assert_eq!(urls, ["HTTPS://example.org", "Mailto:me@example.org"]);
+        assert_eq!(urls, ["https://example.org/", "mailto:me@example.org"]);
+    }
+
+    #[test]
+    fn links_open_in_their_normal_form_or_not_at_all() {
+        let blocks = parse(
+            "[a](HTTPS://ExAmple.ORG:443/a/../b?q=1) [b](https://bücher.example/x y) \
+             [c](https://exa%mple.org) [d](http://[::1) [e](https:/missing-slash.example) \
+             [f](javascript:alert(1)) [g](https://)",
+            RawHtml::Strip,
+        );
+        let body = text(&blocks, 0);
+        let links: Vec<(&str, &str)> = body
+            .links
+            .iter()
+            .map(|link| (&body.text[link.range.clone()], link.url.as_str()))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("a", "https://example.org/b?q=1"),
+                ("e", "https://missing-slash.example/"),
+            ]
+        );
+        // `b` has a space, so Markdown never read it as a link at all; with
+        // the space written out it opens with the name in its `xn--` form.
+        let blocks = parse("[b](https://bücher.example/x%20y)", RawHtml::Strip);
+        assert_eq!(
+            text(&blocks, 0).links[0].url,
+            "https://xn--bcher-kva.example/x%20y"
+        );
+    }
+
+    #[test]
+    fn hidden_characters_are_taken_out_of_readmes() {
+        let blocks = parse(
+            "# Read\u{202E}me\n\nSee [gpj.exe\u{202E}](https://example.org) and &#x202E;this&#8238;\u{7}.\n\n```\ncode\u{2066} here\n```",
+            RawHtml::Strip,
+        );
+        assert!(matches!(&blocks[0], Block::Heading { text, .. } if text.text == "Readme"));
+        let body = text(&blocks, 1);
+        assert_eq!(body.text, "See gpj.exe and this.");
+        assert_eq!(&body.text[body.links[0].range.clone()], "gpj.exe");
+        assert_eq!(blocks[2], Block::Code("code here".to_string()));
+        assert_eq!(
+            plain("a\u{202D}b\r\n\tc\u{0}"),
+            vec![Block::Code("ab\n\tc".to_string())]
+        );
     }
 
     #[test]
@@ -1019,6 +1229,100 @@ mod tests {
     #[test]
     fn plain_text_is_kept_as_written() {
         assert_eq!(plain("a\n  b\n"), vec![Block::Code("a\n  b".to_string())]);
+    }
+
+    #[test]
+    fn a_long_code_block_is_split_into_parts_that_join() {
+        let code: String = (0..250).map(|n| format!("line {n}\n")).collect();
+        let (blocks, seams) = split_long(plain(&code));
+        assert_eq!(blocks.len(), 3);
+        let texts: Vec<&str> = blocks
+            .iter()
+            .map(|block| match block {
+                Block::Code(text) => text.as_str(),
+                other => panic!("expected code, got {other:?}"),
+            })
+            .collect();
+        assert!(texts[0].starts_with("line 0\n") && texts[0].ends_with("line 99"));
+        assert!(texts[2].ends_with("line 249"));
+        // Joined again, the parts are the text as written.
+        assert_eq!(texts.join("\n"), code.trim_end());
+        assert_eq!(
+            seams,
+            [
+                Seam {
+                    joins_previous: false,
+                    joins_next: true
+                },
+                Seam {
+                    joins_previous: true,
+                    joins_next: true
+                },
+                Seam {
+                    joins_previous: true,
+                    joins_next: false
+                },
+            ]
+        );
+
+        // A short one is left whole.
+        let (blocks, seams) = split_long(plain("a\nb"));
+        assert_eq!(blocks, plain("a\nb"));
+        assert_eq!(seams, [Seam::default()]);
+    }
+
+    #[test]
+    fn very_long_lines_are_cut_at_a_character() {
+        let line = "é".repeat(PART_BYTES);
+        let parts = split_code(&line);
+        assert!(parts.len() >= 2);
+        assert!(parts.iter().all(|part| part.len() <= PART_BYTES));
+        assert_eq!(parts.concat(), line);
+    }
+
+    #[test]
+    fn a_long_list_is_split_and_keeps_its_numbers() {
+        let source: String = (0..120).map(|n| format!("{}. item {n}\n", n + 3)).collect();
+        let (blocks, seams) = split_long(parse(&source, RawHtml::Strip));
+        let starts: Vec<Option<u64>> = blocks
+            .iter()
+            .map(|block| match block {
+                Block::List { start, .. } => *start,
+                other => panic!("expected a list, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(starts, [Some(3), Some(53), Some(103)]);
+        assert!(seams[0].joins_next && seams[1].joins_previous && !seams[2].joins_next);
+        let Block::List { items, .. } = &blocks[2] else {
+            unreachable!()
+        };
+        assert_eq!(items.len(), 20);
+        assert_eq!(text(&items[19], 0).text, "item 119");
+    }
+
+    #[test]
+    fn a_long_table_is_split_with_its_head_only_on_top() {
+        let mut source = "| a | b |\n|---|---|\n".to_string();
+        for n in 0..75 {
+            source.push_str(&format!("| {n} | x |\n"));
+        }
+        let (blocks, seams) = split_long(parse(&source, RawHtml::Strip));
+        assert_eq!(blocks.len(), 2);
+        let (
+            Block::Table {
+                head: first,
+                rows: top,
+            },
+            Block::Table { head: second, rows },
+        ) = (&blocks[0], &blocks[1])
+        else {
+            panic!("expected two tables")
+        };
+        assert_eq!(first.len(), 2);
+        assert!(second.is_empty());
+        assert_eq!(top.len() + rows.len(), 75);
+        assert_eq!(rows[0][0].text, "50");
+        assert!(seams[0].joins_next && seams[1].joins_previous);
     }
 }
 
@@ -1045,6 +1349,21 @@ pub mod bench {
         text
     }
 
+    /// A plain-text README such as a `README.txt` or `README`: about
+    /// 400,000 characters of lines, as `plain` reads it.
+    pub fn big_plain_readme() -> String {
+        let mut text = String::new();
+        let mut n = 0;
+        while text.len() < 399_000 {
+            n += 1;
+            text.push_str(&format!(
+                "{n:>6}  Changed the way the parser reads line {n}; see section {}.\n",
+                n % 97
+            ));
+        }
+        text
+    }
+
     struct Pane {
         document: Entity<Document>,
     }
@@ -1063,14 +1382,24 @@ pub mod bench {
     #[test]
     #[ignore = "benchmark: cargo test --release -- --ignored bench --nocapture"]
     fn bench_big_readme() {
-        let source = big_readme();
+        bench(&big_readme(), |source| parse(source, RawHtml::Strip));
+    }
+
+    /// The same for a 400,000-character plain-text README (#133), which is
+    /// one code block split into parts.
+    #[test]
+    #[ignore = "benchmark: cargo test --release -- --ignored bench --nocapture"]
+    fn bench_big_plain_readme() {
+        bench(&big_plain_readme(), plain);
+    }
+
+    fn bench(source: &str, read: impl Fn(&str) -> Vec<Block>) {
         let text_system = gpui_platform::current_platform(true).text_system();
         let mut cx =
             TestAppContext::build_with_text_system(TestDispatcher::new(0), None, text_system);
         let start = Instant::now();
-        let blocks = parse(&source, RawHtml::Strip);
+        let blocks = read(source);
         let parsed = start.elapsed();
-        let count = blocks.len();
 
         let start = Instant::now();
         let (view, cx) = cx.add_window_view(|_, cx| Pane {
@@ -1078,6 +1407,7 @@ pub mod bench {
         });
         cx.run_until_parked();
         let first = start.elapsed();
+        let count = view.read_with(cx, |pane, cx| pane.document.read(cx).blocks().len());
 
         let mut frames = Vec::new();
         for step in 0..40 {
@@ -1103,7 +1433,7 @@ pub mod bench {
             &frames[..2],
             frames.len(),
         );
-        assert!(drawn.start > 1000, "{drawn:?}");
+        assert!(drawn.start > count / 10, "{drawn:?} of {count}");
         if !cfg!(debug_assertions) {
             assert!(first.as_millis() < 100 && slowest.as_millis() < 100);
         }

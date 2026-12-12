@@ -131,7 +131,9 @@ type FallbackFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::FallbackAnsw
 type DetailFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::RepoDetail> + Send + Sync;
 type ReleaseFn = dyn Fn() -> anyhow::Result<updates::Release> + Send + Sync;
 type LocalReposFn = dyn Fn() -> std::collections::HashSet<String> + Send + Sync;
-type CloneFn = dyn Fn(&str, &std::path::Path) -> anyhow::Result<std::path::PathBuf> + Send + Sync;
+type CloneFn = dyn Fn(&str, &std::path::Path, &api::Cancel) -> anyhow::Result<std::path::PathBuf>
+    + Send
+    + Sync;
 
 /// Where Radar gets its data. The tests swap in canned answers.
 #[derive(Clone)]
@@ -152,7 +154,8 @@ pub struct Backend {
     pub language_path: Option<std::path::PathBuf>,
     /// Repository ids the local Radicle node already has.
     pub local_repos: Arc<LocalReposFn>,
-    /// Clones a repository into a folder with `rad`; `None` without `rad`.
+    /// Clones a repository into a folder with `rad`, until the `Cancel` is
+    /// set; `None` without `rad`.
     pub clone: Option<Arc<CloneFn>>,
 }
 
@@ -170,9 +173,11 @@ impl Backend {
             language_path: i18n::setting_path(),
             local_repos: Arc::new(crate::local_node::local_repos),
             clone: crate::local_node::find_rad().map(|rad| {
-                Arc::new(move |rid: &str, dir: &std::path::Path| {
-                    crate::local_node::clone(&rad, rid, dir)
-                }) as Arc<CloneFn>
+                Arc::new(
+                    move |rid: &str, dir: &std::path::Path, cancel: &api::Cancel| {
+                        crate::local_node::clone(&rad, rid, dir, cancel)
+                    },
+                ) as Arc<CloneFn>
             }),
         }
     }
@@ -353,13 +358,17 @@ pub struct Radar {
     notice_generation: u64,
     /// The reading pane's selectable title and description.
     detail_title: Entity<SelectableText>,
-    /// The description, as formatted Markdown.
+    /// The description, as formatted Markdown, drawn only near the view.
     detail_body: Vec<markdown::Node>,
     /// The README of the repository named in `readme_for`.
     readme: Vec<markdown::Node>,
     readme_for: Option<String>,
-    /// Which result those two currently hold: its key, title and description.
+    /// Which result those two currently hold: its key, title and
+    /// description, cut at `DESCRIPTION_LIMIT`.
     detail_key: Option<(String, String, String)>,
+    /// The results version and selection `detail_key` was taken from. While
+    /// they stay the same, nothing is compared or copied on a draw.
+    detail_seen: Option<(u64, Option<usize>)>,
     /// Extra repository data from the seed node, by RID.
     details: std::collections::HashMap<String, DetailState>,
     /// The RIDs in `details`, least recently selected first.
@@ -381,10 +390,17 @@ pub struct Radar {
     search_cancel: api::Cancel,
     /// Stops a detail load when the selection moves away before it ends.
     detail_cancels: std::collections::HashMap<String, api::Cancel>,
+    /// Bumped on every Save or Remove, so only the last write's answer
+    /// replaces the saved marks.
+    save_generation: u64,
+    /// The write of the index running now; the next one waits for it.
+    pending_save: Option<gpui::Task<()>>,
     /// Repository ids the local Radicle node has, marked "On this computer".
     local: std::collections::HashSet<String>,
     /// Clones started from the reading pane, by repository id.
     clones: std::collections::HashMap<String, CloneState>,
+    /// Stops a running clone: the Cancel button, or Radar quitting.
+    clone_cancels: std::collections::HashMap<String, api::Cancel>,
     /// The Search view while Saved or Latest is shown.
     search_snapshot: Option<SearchSnapshot>,
     /// The next change of the box's text was made by Radar, not typed.
@@ -409,6 +425,7 @@ pub struct Radar {
     _input_events: Subscription,
     _appearance: Subscription,
     _activation: gpui::Subscription,
+    _quit: Subscription,
 }
 
 impl Radar {
@@ -430,6 +447,11 @@ impl Radar {
             if window.is_window_active() {
                 this.refresh_local(cx);
             }
+        });
+        // No `rad clone` outlives Radar.
+        let quit = cx.on_app_quit(|this, _| {
+            this.stop_all_clones();
+            async {}
         });
         window.focus(&input.focus_handle(cx), cx);
         if !initial_query.trim().is_empty() {
@@ -498,6 +520,7 @@ impl Radar {
             readme: Vec::new(),
             readme_for: None,
             detail_key: None,
+            detail_seen: None,
             details: std::collections::HashMap::new(),
             detail_order: std::collections::VecDeque::new(),
             detail_wait: 0,
@@ -507,8 +530,11 @@ impl Radar {
             focus: cx.focus_handle(),
             search_cancel: api::Cancel::default(),
             detail_cancels: std::collections::HashMap::new(),
+            save_generation: 0,
+            pending_save: None,
             local: std::collections::HashSet::new(),
             clones: std::collections::HashMap::new(),
+            clone_cancels: std::collections::HashMap::new(),
             search_snapshot: None,
             skip_input_change: false,
             detail_scroll: gpui::ScrollHandle::new(),
@@ -522,6 +548,7 @@ impl Radar {
             _input_events: input_events,
             _appearance: appearance,
             _activation: activation,
+            _quit: quit,
         };
         if let Some(warning) = index_warning {
             log::error(&warning);
@@ -589,24 +616,31 @@ impl Radar {
             return;
         }
         self.clones.insert(rid.clone(), CloneState::Running);
+        let cancel = api::Cancel::default();
+        self.clone_cancels.insert(rid.clone(), cancel.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn({
                     let rid = rid.clone();
-                    async move { clone(&rid, &dir) }
+                    async move { clone(&rid, &dir, &cancel) }
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.clone_cancels.remove(&rid);
                 let state = match outcome {
                     Ok(path) => {
                         this.refresh_local(cx);
                         CloneState::Done(path)
                     }
+                    Err(error) if api::was_cancelled(&error) => CloneState::Cancelled,
                     Err(error) => {
                         log::error(format!("Could not clone {rid}: {error:#}"));
-                        CloneState::Failed(format!("{error:#}"))
+                        match error.downcast_ref::<crate::local_node::TimedOut>() {
+                            Some(timed_out) => CloneState::TimedOut(timed_out.0.as_secs() / 60),
+                            None => CloneState::Failed(format!("{error:#}")),
+                        }
                     }
                 };
                 this.clones.insert(rid, state);
@@ -615,6 +649,23 @@ impl Radar {
             .ok();
         })
         .detach();
+    }
+
+    /// Stops every running clone, now: Radar is quitting, and may exit
+    /// before the threads watching them wake up.
+    fn stop_all_clones(&self) {
+        for cancel in self.clone_cancels.values() {
+            cancel.cancel();
+        }
+        crate::local_node::end_all_clones();
+    }
+
+    /// Stops the clone of `rid`, if one is running. Its state turns to
+    /// `Cancelled` once `rad` has ended.
+    fn cancel_clone(&mut self, rid: &str) {
+        if let Some(cancel) = self.clone_cancels.get(rid) {
+            cancel.cancel();
+        }
     }
 
     /// The Clone button and what the last clone of `rid` did.
@@ -633,10 +684,19 @@ impl Radar {
             Some(CloneState::Failed(why)) => {
                 Some((t!("clone.failed", why = why), theme::danger(), Role::Alert))
             }
+            Some(CloneState::TimedOut(minutes)) => Some((
+                t!("clone.timed_out", minutes = minutes),
+                theme::danger(),
+                Role::Alert,
+            )),
+            Some(CloneState::Cancelled) => {
+                Some((t!("clone.cancelled"), theme::text_dim(), Role::Status))
+            }
             None => None,
         };
         let running = state == Some(&CloneState::Running);
         let rid = rid.to_string();
+        let cancel_rid = rid.clone();
         Some(
             div()
                 .flex()
@@ -647,6 +707,15 @@ impl Radar {
                         button("clone-rad", "icons/download.svg", t!("clone.button")).on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.pick_and_clone(rid.clone(), cx)
+                            }),
+                        ),
+                    )
+                })
+                .when(running, |el| {
+                    el.child(
+                        button("clone-cancel", "icons/win-close.svg", t!("clone.cancel")).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, _| {
+                                this.cancel_clone(&cancel_rid)
                             }),
                         ),
                     )
@@ -687,10 +756,11 @@ impl Radar {
         }
         self.update_placeholder(cx);
         // The description and the README hold texts of their own (a picture
-        // with no description, the note under a very long README): both are
+        // with no description, the note under a very long one): both are
         // built again on the next render. Notices and errors are worded when
         // drawn, and the rows notice the switch themselves.
         self.detail_key = None;
+        self.detail_seen = None;
         self.readme_for = None;
         cx.notify();
     }
@@ -854,31 +924,44 @@ impl Radar {
         let Some(path) = self.backend.updates_path.clone() else {
             return;
         };
-        let state = updates::UpdateState::load(&path);
-        self.update = state.newer().cloned();
-        if !state.due(updates::now()) {
-            return;
-        }
         let latest = self.backend.latest_release.clone();
+        // The file is read and written off the interface thread.
         cx.spawn(async move |this, cx| {
-            let answer = cx
-                .background_executor()
-                .spawn(async move { latest() })
+            let state = cx
+                .background_spawn({
+                    let path = path.clone();
+                    async move { updates::UpdateState::load(&path) }
+                })
                 .await;
-            let Ok(release) = answer else {
+            let due = state.due(updates::now());
+            this.update(cx, |this, cx| {
+                this.update = state.newer().cloned();
+                cx.notify();
+            })
+            .ok();
+            if !due {
+                return;
+            }
+            let state = cx
+                .background_spawn(async move {
+                    let release = latest().ok()?;
+                    let state = updates::UpdateState {
+                        checked_at: updates::now(),
+                        latest: Some(release),
+                        ..updates::UpdateState::load(&path)
+                    };
+                    if let Err(error) = state.save(&path) {
+                        log::error(format!(
+                            "Could not save the update check to {}: {error}",
+                            path.display()
+                        ));
+                    }
+                    Some(state)
+                })
+                .await;
+            let Some(state) = state else {
                 return;
             };
-            let state = updates::UpdateState {
-                checked_at: updates::now(),
-                latest: Some(release),
-                ..updates::UpdateState::load(&path)
-            };
-            if let Err(error) = state.save(&path) {
-                log::error(format!(
-                    "Could not save the update check to {}: {error}",
-                    path.display()
-                ));
-            }
             this.update(cx, |this, cx| {
                 this.update = state.newer().cloned();
                 cx.notify();
@@ -890,17 +973,20 @@ impl Radar {
 
     /// Stops the daily check for good, and hides the notice.
     fn turn_off_update_check(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = &self.backend.updates_path {
-            let state = updates::UpdateState {
-                disabled: true,
-                ..updates::UpdateState::load(path)
-            };
-            if let Err(error) = state.save(path) {
-                log::error(format!(
-                    "Could not save the update setting to {}: {error}",
-                    path.display()
-                ));
-            }
+        if let Some(path) = self.backend.updates_path.clone() {
+            cx.background_spawn(async move {
+                let state = updates::UpdateState {
+                    disabled: true,
+                    ..updates::UpdateState::load(&path)
+                };
+                if let Err(error) = state.save(&path) {
+                    log::error(format!(
+                        "Could not save the update setting to {}: {error}",
+                        path.display()
+                    ));
+                }
+            })
+            .detach();
         }
         self.update = None;
         self.show_toast(t!("update.turned_off"), cx);
@@ -915,6 +1001,7 @@ impl Radar {
     fn follow_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         theme::follow(window.appearance());
         self.detail_key = None;
+        self.detail_seen = None;
         self.readme_for = None;
         window.refresh();
         cx.notify();
@@ -1113,13 +1200,21 @@ impl Radar {
     /// Puts the selected result's title and description into the reading
     /// pane's selectable text blocks.
     fn sync_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Results are only replaced whole, so while the version and the
+        // selection stay, the pane does too.
+        let seen = (self.results_version, self.selected);
+        if self.detail_seen == Some(seen) {
+            self.sync_readme(window, cx);
+            return;
+        }
+        self.detail_seen = Some(seen);
         // Compare what the selection shows, not only its key: two results can
         // share a key and still read differently.
         let key = self.selected_result().map(|result| {
             (
                 result.index_key(),
                 result.title().to_string(),
-                result.description().to_string(),
+                cut_description(result.description()).to_string(),
             )
         });
         // Another result opens at its top.
@@ -1131,16 +1226,24 @@ impl Radar {
         }
         if key != self.detail_key {
             let (title, body) = match &key {
-                Some((_, title, body)) => (title.clone(), body.clone()),
-                None => (String::new(), String::new()),
+                Some((_, title, body)) => (title.clone(), body.as_str()),
+                None => (String::new(), ""),
             };
             self.detail_title
                 .update(cx, |text, cx| text.set_text(title, cx));
-            self.detail_body = markdown::build(
-                &markdown::parse(&body, markdown::RawHtml::AsText),
-                window,
-                cx,
-            );
+            // Like the README: only the blocks near the view are built.
+            let mut blocks = markdown::parse(body, markdown::RawHtml::AsText);
+            let whole = self
+                .selected_result()
+                .map_or(0, |result| result.description().len());
+            if body.len() < whole {
+                blocks.extend(markdown::parse(
+                    &t!("detail.description_too_long"),
+                    markdown::RawHtml::Strip,
+                ));
+            }
+            let document = cx.new(|_| markdown::Document::new(blocks));
+            self.detail_body = vec![markdown::Node::Document(document)];
             self.detail_key = key;
             self.detail_wait += 1;
             let selected_rid = match self.selected_result() {
@@ -1255,7 +1358,10 @@ impl Radar {
                     return;
                 }
                 let state = match outcome {
-                    Ok(detail) => DetailState::Ready(Arc::new(detail)),
+                    Ok(mut detail) => {
+                        keep_readme_limit(&mut detail);
+                        DetailState::Ready(Arc::new(detail))
+                    }
                     // Stopped because the selection moved on: forget it, so
                     // it loads afresh if it is selected again.
                     Err(error) if api::was_cancelled(&error) => {
@@ -1734,21 +1840,46 @@ impl Radar {
         // read again and only this change is applied, so what they saved is
         // kept, and a file Radar can't read is never written over.
         let save = !self.saved.contains(&result);
-        match LocalIndex::set_in_file(&self.backend.index_path, &result, save) {
-            Ok(index) => {
-                self.saved = index;
-                if save {
-                    self.show_toast(t!("save.saved"), cx)
-                } else {
-                    self.show_toast(t!("save.removed"), cx)
-                }
-            }
-            Err(error) => {
-                let message = t!("save.failed", error = format!("{error:#}"));
-                log::error(&message);
-                self.show_toast_for(message, INDEX_WARNING_TIME, cx)
-            }
+        // The mark flips at once; the file is written off the interface
+        // thread, and the mark goes back if that fails.
+        self.saved.set(&result, save);
+        if save {
+            self.show_toast(t!("save.saved"), cx)
+        } else {
+            self.show_toast(t!("save.removed"), cx)
         }
+        self.save_generation += 1;
+        let generation = self.save_generation;
+        let path = self.backend.index_path.clone();
+        // Writes go one after another, in the order they were asked for.
+        let previous = self.pending_save.take();
+        self.pending_save = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            let outcome = cx
+                .background_spawn({
+                    let result = result.clone();
+                    async move { LocalIndex::set_in_file(&path, &result, save) }
+                })
+                .await;
+            this.update(cx, |this, cx| match outcome {
+                // The file as it is now, with what other programs saved.
+                // A later change still being written would be undone by it.
+                Ok(index) if this.save_generation == generation => {
+                    this.saved = index;
+                    cx.notify();
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    this.saved.set(&result, !save);
+                    let message = t!("save.failed", error = format!("{error:#}"));
+                    log::error(&message);
+                    this.show_toast_for(message, INDEX_WARNING_TIME, cx)
+                }
+            })
+            .ok();
+        }));
     }
 
     fn open_selected(&mut self, cx: &mut Context<Self>) {
@@ -3521,6 +3652,10 @@ enum CloneState {
     Running,
     Done(std::path::PathBuf),
     Failed(String),
+    /// Stopped at the time limit, in minutes.
+    TimedOut(u64),
+    /// Stopped with the Cancel button.
+    Cancelled,
 }
 
 /// "On this computer": the local Radicle node has this repository.
@@ -3761,6 +3896,36 @@ fn render_skeleton() -> Div {
 
 /// A README above this size is cut, so one huge file can't stall the window.
 const README_LIMIT: usize = 400_000;
+/// A description above this many characters is cut, with a note, for the
+/// same reason. Search results carry descriptions of any length.
+const DESCRIPTION_LIMIT: usize = 20_000;
+
+/// The part of a description the reading pane shows: at most
+/// `DESCRIPTION_LIMIT` characters.
+fn cut_description(description: &str) -> &str {
+    match description.char_indices().nth(DESCRIPTION_LIMIT) {
+        Some((end, _)) => &description[..end],
+        None => description,
+    }
+}
+
+/// Cuts a README that just arrived to what can be shown, so the detail
+/// cache doesn't keep megabytes nobody sees. One character past
+/// `README_LIMIT` is kept, so `readme_blocks` still knows to say it was cut.
+fn keep_readme_limit(detail: &mut api::RepoDetail) {
+    let Some(readme) = &mut detail.readme else {
+        return;
+    };
+    if readme.content.len() <= README_LIMIT {
+        return;
+    }
+    let mut end = README_LIMIT + 1;
+    while !readme.content.is_char_boundary(end) {
+        end += 1;
+    }
+    readme.content.truncate(end);
+    readme.content.shrink_to_fit();
+}
 
 /// Turns a README into blocks: Markdown when its name says so, otherwise the
 /// text as written.
@@ -4209,7 +4374,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.clone = Some(Arc::new({
             let calls = calls.clone();
-            move |rid: &str, dir: &std::path::Path| {
+            move |rid: &str, dir: &std::path::Path, _: &api::Cancel| {
                 calls
                     .lock()
                     .unwrap()
@@ -4255,7 +4420,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.clone = Some(Arc::new({
             let ran = ran.clone();
-            move |_: &str, dir: &std::path::Path| {
+            move |_: &str, dir: &std::path::Path, _: &api::Cancel| {
                 ran.store(true, Ordering::SeqCst);
                 Ok(dir.to_path_buf())
             }
@@ -4274,7 +4439,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.clone = Some(Arc::new({
             let runs = runs.clone();
-            move |_: &str, _: &std::path::Path| {
+            move |_: &str, _: &std::path::Path, _: &api::Cancel| {
                 runs.fetch_add(1, Ordering::SeqCst);
                 anyhow::bail!("rad clone failed: no seeds found")
             }
@@ -4298,6 +4463,102 @@ mod ui_tests {
             )
         });
         assert!(cx.debug_bounds("clone-rad").is_some());
+    }
+
+    /// A stand-in for `rad clone` that ends as cancelled when it was told
+    /// to stop before it ran.
+    fn cancellable_clone() -> Arc<CloneFn> {
+        Arc::new(|_: &str, dir: &std::path::Path, cancel: &api::Cancel| {
+            if cancel.is_cancelled() {
+                return Err(anyhow::Error::new(api::Cancelled));
+            }
+            Ok(dir.to_path_buf())
+        })
+    }
+
+    #[gpui::test]
+    fn a_running_clone_can_be_cancelled(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.clone = Some(cancellable_clone());
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| {
+            this.start_clone("rad:zalpha".into(), "a".into(), cx)
+        });
+        assert!(cx.debug_bounds("clone-rad").is_none());
+        // Pressed and released before the clone gets to run.
+        let at = cx.debug_bounds("clone-cancel").unwrap().center();
+        cx.update(|window, cx| {
+            for event in [
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                }),
+            ] {
+                window.dispatch_event(event, cx);
+            }
+        });
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.clones.get("rad:zalpha"), Some(&CloneState::Cancelled));
+            assert!(this.clone_cancels.is_empty());
+        });
+        assert!(cx.debug_bounds("clone-cancel").is_none());
+        assert!(cx.debug_bounds("clone-rad").is_some());
+        let status = spoken(&a11y(cx), r#"Name("clone-status")"#);
+        assert_eq!(status["role"], "Status");
+        assert_eq!(status["label"], "Clone cancelled");
+    }
+
+    #[gpui::test]
+    fn a_clone_past_its_time_limit_says_so(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.clone = Some(Arc::new(|_: &str, _: &std::path::Path, _: &api::Cancel| {
+            Err(anyhow::Error::new(crate::local_node::TimedOut(
+                crate::local_node::CLONE_TIME_LIMIT,
+            )))
+        }));
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| {
+            this.start_clone("rad:zalpha".into(), "a".into(), cx)
+        });
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.clones.get("rad:zalpha"),
+                Some(&CloneState::TimedOut(10))
+            )
+        });
+        let status = spoken(&a11y(cx), r#"Name("clone-status")"#);
+        assert_eq!(status["role"], "Alert");
+        assert_eq!(
+            status["label"],
+            "Clone stopped: rad took longer than 10 minutes. Try again, or run rad clone in a terminal."
+        );
+    }
+
+    #[gpui::test]
+    fn quitting_stops_a_running_clone(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.clone = Some(cancellable_clone());
+        let (view, cx) = open("alpha", backend, cx);
+        let cancel = view.update(cx, |this, cx| {
+            this.start_clone("rad:zalpha".into(), "a".into(), cx);
+            this.clone_cancels["rad:zalpha"].clone()
+        });
+        assert!(!cancel.is_cancelled());
+        // What the quit handler runs. Quitting the test app part-way
+        // through a test crashes the macOS test run, so it is called here.
+        view.update(cx, |this, _| this.stop_all_clones());
+        assert!(cancel.is_cancelled());
     }
 
     #[gpui::test]
@@ -5106,8 +5367,8 @@ mod ui_tests {
         let (view, cx) = open("alpha", backend, cx);
         let built = |this: &Radar| {
             let description = match this.detail_body.first() {
-                Some(markdown::Node::Paragraph(text)) => text.entity_id(),
-                _ => panic!("the description is not a paragraph"),
+                Some(markdown::Node::Document(document)) => document.entity_id(),
+                _ => panic!("the description is not a document"),
             };
             let readme = match this.readme.first() {
                 Some(markdown::Node::Document(document)) => document.entity_id(),
@@ -5157,6 +5418,11 @@ mod ui_tests {
     }
 
     fn with_readme(content: String) -> Backend {
+        with_readme_named("README.md", content)
+    }
+
+    fn with_readme_named(name: &str, content: String) -> Backend {
+        let name = name.to_string();
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.detail = Arc::new(move |_, _| {
             Ok(api::RepoDetail {
@@ -5166,7 +5432,7 @@ mod ui_tests {
                 open_patches: 0,
                 delegates: Vec::new(),
                 readme: Some(api::Readme {
-                    name: "README.md".to_string(),
+                    name: name.clone(),
                     content: content.clone(),
                 }),
                 readme_error: None,
@@ -5199,6 +5465,162 @@ mod ui_tests {
         let drawn = view.read_with(cx, |this, cx| readme_document(this).read(cx).drawn());
         assert!(drawn.start > 100, "{drawn:?}");
         assert!(drawn.len() < 150, "{drawn:?}");
+    }
+
+    #[gpui::test]
+    fn a_plain_text_readme_draws_only_the_parts_in_view(cx: &mut TestAppContext) {
+        let (view, cx) = open(
+            "alpha",
+            with_readme_named("README", markdown::bench::big_plain_readme()),
+            cx,
+        );
+        let (drawn, parts) = view.read_with(cx, |this, cx| {
+            let document = readme_document(this).read(cx);
+            // One block of text, in parts that draw as one.
+            assert!(document.blocks().len() > 40, "{}", document.blocks().len());
+            assert!(
+                document
+                    .blocks()
+                    .iter()
+                    .all(|block| matches!(block, markdown::Block::Code(_)))
+            );
+            let seams = document.seams();
+            assert!(!seams[0].joins_previous && seams[0].joins_next);
+            assert!(!seams[seams.len() - 1].joins_next);
+            (document.drawn(), document.blocks().len())
+        });
+        assert_eq!(drawn.start, 0);
+        assert!(drawn.len() < 10, "{drawn:?} of {parts}");
+
+        let readme = cx.debug_bounds("readme").unwrap();
+        for _ in 0..5 {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: gpui::point(readme.center().x, px(400.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-4000.))),
+                ..Default::default()
+            });
+            settle(cx);
+        }
+        let drawn = view.read_with(cx, |this, cx| readme_document(this).read(cx).drawn());
+        assert!(drawn.start > 0, "{drawn:?}");
+        assert!(drawn.len() < 10, "{drawn:?}");
+    }
+
+    #[gpui::test]
+    fn the_readme_kept_in_memory_is_cut_to_what_is_shown(cx: &mut TestAppContext) {
+        let content = "é".repeat(600_000);
+        let (view, cx) = open("alpha", with_readme_named("README", content), cx);
+        view.read_with(cx, |this, cx| {
+            let rid = this.selected_result().unwrap().rid().to_string();
+            let Some(DetailState::Ready(detail)) = this.details.get(&rid) else {
+                panic!("the detail did not load");
+            };
+            let kept = &detail.readme.as_ref().unwrap().content;
+            assert!(kept.len() > README_LIMIT && kept.len() <= README_LIMIT + 4);
+            // And the pane still says the README goes on.
+            let document = readme_document(this).read(cx);
+            let Some(markdown::Block::Paragraph(note)) = document.blocks().last() else {
+                panic!("no note at the end");
+            };
+            assert!(t!("readme.too_long").contains(&note.text), "{}", note.text);
+        });
+    }
+
+    #[gpui::test]
+    fn a_long_description_is_cut_and_drawn_by_view(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        // 60,000 characters in paragraphs, as a long issue body might be.
+        let paragraph = format!("{}\n\n", "ü word ".repeat(3));
+        let description = paragraph.repeat(60_000 / paragraph.chars().count() + 1);
+        backend.search = Arc::new(move |_| {
+            let mut result = repo("alpha");
+            if let SearchResult::Repo(repo) = &mut result {
+                repo.description = Some(description.clone());
+            }
+            Ok(vec![result])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, cx| {
+            let (_, _, kept) = this.detail_key.as_ref().unwrap();
+            assert_eq!(kept.chars().count(), DESCRIPTION_LIMIT);
+            let Some(markdown::Node::Document(document)) = this.detail_body.first() else {
+                panic!("the description is not a document");
+            };
+            let document = document.read(cx);
+            let Some(markdown::Block::Paragraph(note)) = document.blocks().last() else {
+                panic!("no note at the end");
+            };
+            assert!(
+                t!("detail.description_too_long").contains(&note.text),
+                "{}",
+                note.text
+            );
+            // Only the paragraphs near the view are drawn.
+            assert!(document.drawn().len() < document.blocks().len() / 4);
+        });
+
+        // A redraw with the same selection builds nothing again.
+        let before = view.read_with(cx, |this, _| match this.detail_body.first() {
+            Some(markdown::Node::Document(document)) => document.entity_id(),
+            _ => unreachable!(),
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let after = view.read_with(cx, |this, _| match this.detail_body.first() {
+            Some(markdown::Node::Document(document)) => document.entity_id(),
+            _ => unreachable!(),
+        });
+        assert_eq!(before, after);
+    }
+
+    #[gpui::test]
+    fn saving_marks_at_once_and_writes_off_the_interface_thread(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| {
+            this.toggle_saved(cx);
+            // The mark is on before the file is written.
+            assert!(this.saved.contains(&repo("alpha")));
+            assert!(!index_path.exists());
+        });
+        cx.run_until_parked();
+        assert!(
+            LocalIndex::load_from(&index_path)
+                .unwrap()
+                .contains(&repo("alpha"))
+        );
+
+        // Two quick changes are written in order: the last one wins.
+        view.update(cx, |this, cx| {
+            this.toggle_saved(cx);
+            this.toggle_saved(cx);
+            assert!(this.saved.contains(&repo("alpha")));
+        });
+        cx.run_until_parked();
+        assert!(
+            LocalIndex::load_from(&index_path)
+                .unwrap()
+                .contains(&repo("alpha"))
+        );
+        view.read_with(cx, |this, _| assert!(this.saved.contains(&repo("alpha"))));
+        std::fs::remove_file(index_path).ok();
+    }
+
+    #[gpui::test]
+    fn turning_the_update_check_off_writes_off_the_interface_thread(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let path = backend.updates_path.clone().unwrap();
+        let (view, cx) = open("", backend, cx);
+        let written = || std::fs::read_to_string(&path).unwrap_or_default();
+        let before = written();
+        view.update(cx, |this, cx| {
+            this.turn_off_update_check(cx);
+            assert_eq!(written(), before);
+        });
+        cx.run_until_parked();
+        assert!(updates::UpdateState::load(&path).disabled);
+        std::fs::remove_file(path).ok();
     }
 
     #[gpui::test]
@@ -5354,6 +5776,34 @@ mod ui_tests {
         let note = || markdown::parse(&t!("readme.too_long"), markdown::RawHtml::Strip).pop();
         assert_eq!(last_block(&view, cx), note());
         switch_language(&view, i18n::Lang::Zh, cx);
+        assert!(note().is_some());
+        assert_eq!(last_block(&view, cx), note());
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_the_note_under_a_very_long_description(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(move |_| {
+            let mut result = repo("alpha");
+            if let SearchResult::Repo(repo) = &mut result {
+                repo.description = Some("word ".repeat(DESCRIPTION_LIMIT));
+            }
+            Ok(vec![result])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        let last_block = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |this, cx| match this.detail_body.first() {
+                Some(markdown::Node::Document(document)) => {
+                    document.read(cx).blocks().last().cloned()
+                }
+                _ => None,
+            })
+        };
+        let note =
+            || markdown::parse(&t!("detail.description_too_long"), markdown::RawHtml::Strip).pop();
+        assert_eq!(last_block(&view, cx), note());
+        switch_language(&view, i18n::Lang::Fr, cx);
         assert!(note().is_some());
         assert_eq!(last_block(&view, cx), note());
         i18n::set(i18n::Lang::En);

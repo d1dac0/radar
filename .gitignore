@@ -1,4 +1,6 @@
 /target
+# Written by `cargo about generate` for the release archives.
+/THIRD-PARTY-LICENSES
 
 # Editor and agent state
 .vscode/
