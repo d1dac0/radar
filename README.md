@@ -31,7 +31,7 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 If you use Radicle:
 
 - See what you already have. Results whose repository is already on this computer say **On this computer**. Radar only lists the names in Radicle's storage folder (`$RAD_HOME/storage`, or `~/.radicle/storage`); it doesn't run or change anything.
-- Clone with rad. If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed.
+- Clone with rad. If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed. **Cancel** stops it; so does closing Radar, and a clone still running after 10 minutes is stopped.
 
 ## Download
 
@@ -173,7 +173,7 @@ Everything that leaves your computer, and where it goes:
 - **One request a day to `api.github.com`**, asking for Radar's latest release. You can turn it off (see above).
 - **The user agent `radar/<version>`**, such as `radar/0.1.0`, with each of these requests. Nothing else identifies you or your computer.
 
-There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
+There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. A link whose text names one site but opens another, such as `github.com` leading elsewhere, asks first. Characters that hide or reorder text, such as a right-to-left override, are removed from names, titles, descriptions and READMEs before they are shown. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
 
 ## Project layout
 
