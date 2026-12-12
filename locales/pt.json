@@ -154,5 +154,9 @@
   "markdown.image": "imagem",
   "index.read_failed": "Não foi possível ler o seu índice salvo {path}",
   "index.backup_failed": "Não foi possível guardar uma cópia do índice danificado {path}",
-  "index.backup_failed_at": "Não foi possível guardar uma cópia do índice danificado em {backup}"
+  "index.backup_failed_at": "Não foi possível guardar uma cópia do índice danificado em {backup}",
+  "code.copy": "Copiar o código",
+  "code.copied": "Código copiado",
+  "code.copy_short": "Copiar",
+  "code.copied_short": "Copiado"
 }

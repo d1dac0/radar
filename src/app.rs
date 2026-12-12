@@ -41,6 +41,9 @@ actions!(
         ScrollToEnd,
         SpaceDown,
         SpaceUp,
+        TextBigger,
+        TextSmaller,
+        TextNormal,
     ]
 );
 
@@ -65,6 +68,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(command_key("k"), FocusSearch, context),
         KeyBinding::new(command_key("o"), OpenSelected, context),
         KeyBinding::new(command_key("d"), ToggleSaved, context),
+        // The reading pane's text size. Ctrl + is Ctrl Shift = on many
+        // keyboards, so Ctrl = works too.
+        KeyBinding::new(command_key("="), TextBigger, context),
+        KeyBinding::new(command_key("+"), TextBigger, context),
+        KeyBinding::new(command_key("-"), TextSmaller, context),
+        KeyBinding::new(command_key("0"), TextNormal, context),
     ]);
 }
 
@@ -158,6 +167,9 @@ pub struct Backend {
     pub welcome_path: Option<std::path::PathBuf>,
     /// Where the picked language is kept. `None` keeps it for this run only.
     pub language_path: Option<std::path::PathBuf>,
+    /// Where the reading pane's text size is kept. `None` keeps it for this
+    /// run only.
+    pub text_size_path: Option<std::path::PathBuf>,
     /// Where the recent searches are kept. `None` remembers none.
     pub recent_path: Option<std::path::PathBuf>,
     /// False with `RADAR_HISTORY=off`: no search is added to the list. A
@@ -182,6 +194,7 @@ impl Backend {
             updates_path: updates::state_path(),
             welcome_path: dirs::config_dir().map(|dir| dir.join("radar").join("welcomed")),
             language_path: i18n::setting_path(),
+            text_size_path: dirs::config_dir().map(|dir| dir.join("radar").join("text-size")),
             recent_path: recent::path(),
             keep_history: !recent::turned_off_by_env(),
             local_repos: Arc::new(crate::local_node::local_repos),
@@ -463,6 +476,8 @@ pub struct Radar {
     _appearance: Subscription,
     _activation: gpui::Subscription,
     _quit: Subscription,
+    /// The last write of the text size; the next one waits for it.
+    text_size_write: Option<gpui::Task<()>>,
 }
 
 impl Radar {
@@ -596,16 +611,73 @@ impl Radar {
             _appearance: appearance,
             _activation: activation,
             _quit: quit,
+            text_size_write: None,
         };
         if let Some(warning) = index_warning {
             log::error(&warning);
             this.show_toast_for(warning, INDEX_WARNING_TIME, cx);
         }
         this.check_for_update(cx);
+        this.load_text_size(cx);
         this.load_recent(cx);
         this.first_run = Self::first_start(this.backend.welcome_path.as_deref());
         this.refresh_local(cx);
         this
+    }
+
+    /// Reads the reading pane's text size kept from the last run, off the
+    /// interface thread.
+    fn load_text_size(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.backend.text_size_path.clone() else {
+            return;
+        };
+        let read = cx.background_spawn(async move { read_text_size(&path) });
+        cx.spawn(async move |this, cx| {
+            let Some(scale) = read.await else {
+                return;
+            };
+            this.update(cx, |_, cx| {
+                markdown::set_text_scale(scale);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Makes the reading pane's text `steps` sizes bigger or smaller, or its
+    /// normal size with `None`, and keeps it for the next start.
+    fn change_text_size(
+        &mut self,
+        steps: Option<isize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let scale = match steps {
+            Some(steps) => markdown::step_scale(markdown::text_scale(), steps),
+            None => 1.,
+        };
+        if scale == markdown::text_scale() {
+            return;
+        }
+        markdown::set_text_scale(scale);
+        if let Some(path) = self.backend.text_size_path.clone() {
+            let previous = self.text_size_write.take();
+            self.text_size_write = Some(cx.background_spawn(async move {
+                if let Some(previous) = previous {
+                    previous.await;
+                }
+                if let Err(error) = save_text_size(&path, scale) {
+                    log::error(format!(
+                        "Could not save the text size to {}: {error}",
+                        path.display()
+                    ));
+                }
+            }));
+        }
+        // Every document in the pane lays itself out again at the new size.
+        window.refresh();
+        cx.notify();
     }
 
     /// Reads which repositories the local Radicle node has, off the UI thread.
@@ -1474,7 +1546,8 @@ impl Radar {
         };
         // A long README takes a while to parse: do it off the UI thread,
         // then show it as a document that lays out only what is in view.
-        let parse = cx.background_spawn(async move { readme_blocks(&readme) });
+        let in_repo = rid.clone().unwrap_or_default();
+        let parse = cx.background_spawn(async move { readme_blocks(&readme, &in_repo) });
         cx.spawn_in(window, async move |this, cx| {
             let blocks = parse.await;
             this.update(cx, |this, cx| {
@@ -2040,8 +2113,8 @@ impl Radar {
         cx.notify();
     }
 
-    /// Whether scrolling glides just now: not when turned off, nor when the
-    /// system asks for less motion (as far as gpui reports it).
+    /// Whether scrolling glides just now: not when turned off, nor when
+    /// less motion is asked for (`motion::reduced`, set at start).
     fn smooth_on(&self, cx: &App) -> bool {
         self.smooth && !cx.reduce_motion()
     }
@@ -2600,7 +2673,7 @@ impl Radar {
         let body: AnyElement = match &self.status {
             Status::Idle => self.render_idle(cx).into_any_element(),
             // The first search has nothing to keep on screen.
-            Status::Loading if !dimmed => render_skeleton().into_any_element(),
+            Status::Loading if !dimmed => render_skeleton(cx.reduce_motion()).into_any_element(),
             Status::Failed(failure) => self.render_error(failure.text(), cx).into_any_element(),
             Status::Ready | Status::Loading if visible.is_empty() => {
                 let hint = match self.view {
@@ -3518,8 +3591,8 @@ impl Radar {
                 .gap_5()
                 .child(
                     div()
-                        .text_size(px(22.))
-                        .line_height(px(30.))
+                        .text_size(markdown::scaled(22.))
+                        .line_height(markdown::scaled(30.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(self.detail_title.clone()),
                 )
@@ -3867,6 +3940,15 @@ impl Render for Radar {
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
             .on_action(cx.listener(|this, _: &ToggleSaved, _, cx| this.toggle_saved(cx)))
+            .on_action(cx.listener(|this, _: &TextBigger, window, cx| {
+                this.change_text_size(Some(1), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TextSmaller, window, cx| {
+                this.change_text_size(Some(-1), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TextNormal, window, cx| {
+                this.change_text_size(None, window, cx)
+            }))
             .relative()
             .size_full()
             .flex()
@@ -4053,7 +4135,7 @@ impl Control for Stateful<Div> {
 /// the control, over its background: an outer shadow is painted as a filled
 /// box behind the control, which shows through any control without a
 /// background of its own and hides its label.
-fn focus_ring() -> gpui::BoxShadow {
+pub(crate) fn focus_ring() -> gpui::BoxShadow {
     gpui::BoxShadow {
         color: theme::accent(),
         offset: gpui::point(px(0.), px(0.)),
@@ -4372,15 +4454,16 @@ fn empty_state(icon_path: &'static str, title: String, hint: String) -> Stateful
         .child(div().text_xs().text_color(theme::text_dim()).child(hint))
 }
 
-/// Placeholder rows shown while a search is running.
-fn render_skeleton() -> Div {
+/// Placeholder rows shown while a search is running. They pulse, unless the
+/// system or `RADAR_REDUCE_MOTION` asks for less motion (`still`).
+fn render_skeleton(still: bool) -> Div {
     div()
         .debug_selector(|| "skeleton".to_string())
         .flex_1()
         .overflow_hidden()
         .children((0..7).map(|ix| {
             let bar = |width: f32| div().h(px(9.)).w(px(width)).rounded_sm().bg(theme::hover());
-            div()
+            let row = div()
                 .mx_2()
                 .px_2()
                 .py(px(11.))
@@ -4402,15 +4485,36 @@ fn render_skeleton() -> Div {
                         .pt(px(3.))
                         .child(bar(150. + (ix % 3) as f32 * 30.))
                         .child(bar(240. - (ix % 2) as f32 * 50.)),
-                )
-                .with_animation(
-                    ("skeleton", ix as usize),
-                    Animation::new(Duration::from_millis(1200))
-                        .repeat()
-                        .with_easing(pulsating_between(0.35, 1.0)),
-                    |row, delta| row.opacity(delta),
-                )
+                );
+            if still {
+                row.opacity(0.7).into_any_element()
+            } else {
+                row.debug_selector(move || format!("skeleton-pulse-{ix}"))
+                    .with_animation(
+                        ("skeleton", ix as usize),
+                        Animation::new(Duration::from_millis(1200))
+                            .repeat()
+                            .with_easing(pulsating_between(0.35, 1.0)),
+                        |row, delta| row.opacity(delta),
+                    )
+                    .into_any_element()
+            }
         }))
+}
+
+/// The text size kept at `path`, as a factor; none when the file is
+/// missing or unreadable.
+fn read_text_size(path: &std::path::Path) -> Option<f32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let scale: f32 = text.trim().parse().ok()?;
+    scale.is_finite().then(|| markdown::nearest_scale(scale))
+}
+
+fn save_text_size(path: &std::path::Path, scale: f32) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, format!("{scale}"))
 }
 
 /// A README above this size is cut, so one huge file can't stall the window.
@@ -4447,8 +4551,9 @@ fn keep_readme_limit(detail: &mut api::RepoDetail) {
 }
 
 /// Turns a README into blocks: Markdown when its name says so, otherwise the
-/// text as written.
-fn readme_blocks(readme: &api::Readme) -> Vec<markdown::Block> {
+/// text as written. Its relative links open the files of repository `rid`
+/// on the web.
+fn readme_blocks(readme: &api::Readme, rid: &str) -> Vec<markdown::Block> {
     let mut content = readme.content.as_str();
     let cut = content.len() > README_LIMIT;
     if cut {
@@ -4463,7 +4568,14 @@ fn readme_blocks(readme: &api::Readme) -> Vec<markdown::Block> {
         .iter()
         .any(|ending| name.ends_with(ending));
     let mut blocks = if is_markdown {
-        markdown::parse(content, markdown::RawHtml::Strip)
+        // The folder the README is in, when its name has one.
+        let mut dir: Vec<String> = readme.name.split('/').map(str::to_string).collect();
+        dir.pop();
+        let base = markdown::LinkBase {
+            root: api::app_files_url(rid),
+            dir,
+        };
+        markdown::parse_in(content, markdown::RawHtml::Strip, Some(&base))
     } else {
         markdown::plain(content)
     };
@@ -4528,11 +4640,11 @@ mod tests {
             content: "# Title\n\ntext".to_string(),
         };
         assert!(matches!(
-            readme_blocks(&readme("README.md"))[0],
+            readme_blocks(&readme("README.md"), "rad:z1")[0],
             markdown::Block::Heading { level: 1, .. }
         ));
         assert_eq!(
-            readme_blocks(&readme("README")),
+            readme_blocks(&readme("README"), "rad:z1"),
             vec![markdown::Block::Code("# Title\n\ntext".to_string())]
         );
     }
@@ -4649,6 +4761,7 @@ mod ui_tests {
             ))),
             welcome_path: None,
             language_path: None,
+            text_size_path: None,
             recent_path: None,
             keep_history: true,
             local_repos: Arc::new(std::collections::HashSet::new),
@@ -7719,5 +7832,147 @@ mod ui_tests {
         click("recent-clear", cx);
         assert!(!path.exists());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    // --- Reader tools ---
+
+    #[gpui::test]
+    fn a_relative_link_in_the_readme_opens_the_file_on_the_web(cx: &mut TestAppContext) {
+        let (_, cx) = open(
+            "alpha",
+            with_readme("[the guide](docs/guide.md) and more words".to_string()),
+            cx,
+        );
+        let text = cx.debug_bounds("md-text").unwrap();
+        cx.simulate_click(
+            gpui::point(text.left() + px(10.), text.top() + px(5.)),
+            Modifiers::default(),
+        );
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:zalpha/tree/docs/guide.md")
+        );
+    }
+
+    /// The copy buttons of the code blocks drawn, as screen readers see them.
+    fn code_copy_buttons(cx: &mut VisualTestContext) -> Vec<serde_json::Value> {
+        let tree = a11y(cx);
+        tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .filter(|node| node["element_id"] == r#"Name("code-copy")"#)
+            .map(|node| node["aria"].clone())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_code_block_copies_all_of_itself(cx: &mut TestAppContext) {
+        let (_, cx) = open(
+            "alpha",
+            with_readme("Run:\n\n```sh\ncargo run\n  --release\n```\n".to_string()),
+            cx,
+        );
+        let buttons = code_copy_buttons(cx);
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0]["role"], "Button");
+        assert_eq!(buttons[0]["label"], "Copy code");
+        click("code-copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("cargo run\n  --release")
+        );
+        // It says so for a moment, then is the copy button again.
+        assert_eq!(code_copy_buttons(cx)[0]["label"], "Code copied");
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(code_copy_buttons(cx)[0]["label"], "Copy code");
+    }
+
+    #[gpui::test]
+    fn a_long_code_block_drawn_in_parts_has_one_button_for_all_of_it(cx: &mut TestAppContext) {
+        let code: String = (0..250).map(|n| format!("line {n}\n")).collect();
+        let (view, cx) = open("alpha", with_readme(format!("```\n{code}```\n")), cx);
+        view.read_with(cx, |this, cx| {
+            let drawn = readme_document(this).read(cx).drawn();
+            assert!(drawn.len() >= 2, "{drawn:?}");
+        });
+        assert_eq!(code_copy_buttons(cx).len(), 1);
+        click("code-copy", cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(code.trim_end().to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn ctrl_plus_minus_and_zero_size_the_reading_text_and_it_is_kept(cx: &mut TestAppContext) {
+        let path = std::env::temp_dir()
+            .join(format!(
+                "radar-text-size-{}-{}",
+                std::process::id(),
+                NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
+            ))
+            .join("text-size");
+        let mut backend = with_readme("A paragraph of the README.".to_string());
+        backend.text_size_path = Some(path.clone());
+        let (_view, cx) = open("alpha", backend.clone(), cx);
+        let height = |cx: &mut VisualTestContext| cx.debug_bounds("md-text").unwrap().size.height;
+        let normal = height(cx);
+        cx.simulate_keystrokes(&command("="));
+        settle(cx);
+        assert_eq!(markdown::text_scale(), 1.1);
+        cx.simulate_keystrokes(&command("="));
+        settle(cx);
+        assert_eq!(markdown::text_scale(), 1.25);
+        assert!(height(cx) > normal, "{:?} after {normal:?}", height(cx));
+        assert_eq!(read_text_size(&path), Some(1.25));
+        cx.simulate_keystrokes(&command("-"));
+        settle(cx);
+        assert_eq!(markdown::text_scale(), 1.1);
+        cx.simulate_keystrokes(&command("0"));
+        settle(cx);
+        assert_eq!(markdown::text_scale(), 1.);
+        assert_eq!(height(cx), normal);
+        // Smaller stops at the smallest size.
+        for _ in 0..20 {
+            cx.simulate_keystrokes(&command("-"));
+        }
+        settle(cx);
+        assert_eq!(markdown::text_scale(), markdown::TEXT_SCALES[0]);
+        assert_eq!(read_text_size(&path), Some(markdown::TEXT_SCALES[0]));
+
+        // The next start reads it back.
+        markdown::set_text_scale(1.);
+        let (_, cx) = cx.add_window_view(|window, cx| Radar::new("", backend, window, cx));
+        settle(cx);
+        assert_eq!(markdown::text_scale(), markdown::TEXT_SCALES[0]);
+        markdown::set_text_scale(1.);
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[gpui::test]
+    fn less_motion_stops_the_loading_pulse_and_the_glide(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        cx.simulate_input("alpha");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("skeleton-pulse-0").is_some());
+        settle(cx);
+
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.simulate_keystrokes(&command("k"));
+        cx.simulate_input("beta");
+        view.update(cx, |this, cx| this.clear_results(cx));
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("skeleton").is_some());
+        assert!(cx.debug_bounds("skeleton-pulse-0").is_none());
+        // Scrolling does not glide either, even where it is turned on.
+        view.update(cx, |this, cx| {
+            this.smooth = true;
+            assert!(!this.smooth_on(cx));
+        });
     }
 }

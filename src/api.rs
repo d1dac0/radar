@@ -1348,6 +1348,17 @@ pub fn format_timestamp(ts: i64) -> String {
     }
 }
 
+/// How app.radicle.xyz addresses a file of a repository: the repository's
+/// address, this, then the file's path. Taken from the site's own links; not
+/// checked against the live site by a test.
+const APP_FILE_PATH: &str = "/tree/";
+
+/// The web address under which a repository's files are, ending in `/`:
+/// `docs/guide.md` there is that file.
+pub fn app_files_url(rid: &str) -> String {
+    format!("{}{APP_FILE_PATH}", app_url(rid, Kind::Repo, None))
+}
+
 pub fn app_url(rid: &str, kind: Kind, id: Option<&str>) -> String {
     let base = format!("https://app.radicle.xyz/nodes/{DEFAULT_NODE}/{rid}");
     match (kind, id) {
@@ -1388,6 +1399,10 @@ mod tests {
         );
         assert!(results[1].url().ends_with("/issues/abc123"));
         assert!(results[2].url().ends_with("/patches/def456"));
+        assert_eq!(
+            app_files_url("rad:z1"),
+            "https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z1/tree/"
+        );
     }
 
     #[test]

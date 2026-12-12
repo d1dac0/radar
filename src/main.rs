@@ -10,6 +10,7 @@ mod i18n;
 mod local_node;
 mod log;
 mod markdown;
+mod motion;
 mod net;
 mod old_files;
 mod recent;
@@ -43,6 +44,8 @@ fn main() {
         .with_assets(theme::Assets)
         .run(move |cx: &mut App| {
             i18n::init();
+            // Less motion: placeholders stop pulsing and scrolling stops gliding.
+            cx.set_reduce_motion(motion::reduced());
             text_input::bind_keys(cx);
             selectable_text::bind_keys(cx);
             app::bind_keys(cx);

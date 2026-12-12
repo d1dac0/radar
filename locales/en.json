@@ -154,5 +154,9 @@
   "markdown.image": "image",
   "index.read_failed": "Could not read your saved index {path}",
   "index.backup_failed": "Could not keep a copy of the damaged index {path}",
-  "index.backup_failed_at": "Could not keep a copy of the damaged index at {backup}"
+  "index.backup_failed_at": "Could not keep a copy of the damaged index at {backup}",
+  "code.copy": "Copy code",
+  "code.copied": "Code copied",
+  "code.copy_short": "Copy",
+  "code.copied_short": "Copied"
 }

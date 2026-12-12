@@ -33,11 +33,16 @@ Added in #128, and covered by window tests:
 - The start screen's suggestions are buttons ("Search for heartwood"): Tab reaches them, Enter or Space starts the search and puts the keyboard in the search box.
 - Esc in the search box clears it. A clear button (×) sits in the box while it has text.
 - The language list closes with Esc, which gives the keyboard back to the language button, and when focus moves out of the list. Opened with Enter, the list takes the keyboard on the language in use, and Up and Down move between the languages.
+- Ctrl + (or Ctrl =), Ctrl - and Ctrl 0 (Cmd on macOS) make the reading pane's text bigger, smaller or normal, from 80% to 200%, and Radar keeps the size. Each code block's **Copy** button is a tab stop named "Copy code", and says "Code copied" for a moment after a copy.
 
 What the keyboard still can't do:
 
 - **Follow a link inside a README or a description.** Links open with a click only; they are not tab stops.
 - **Select or copy the reading pane's text.** Its blocks of text are not tab stops, so Ctrl A and Ctrl C work in one only after a click. The pane's copy buttons (RID, link, clone command, commit, delegates) do work from the keyboard.
+
+## Motion
+
+With Windows' **Animation effects** turned off (Settings, Accessibility, Visual effects), or with `RADAR_REDUCE_MOTION=on`, the loading placeholders stand still and scrolling jumps instead of gliding. On macOS and Linux only the variable does this: gpui doesn't report those systems' setting.
 
 ## Known limits
 

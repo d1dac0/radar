@@ -154,5 +154,9 @@
   "markdown.image": "图片",
   "index.read_failed": "无法读取你保存的索引 {path}",
   "index.backup_failed": "无法保存损坏索引 {path} 的副本",
-  "index.backup_failed_at": "无法将损坏索引的副本保存到 {backup}"
+  "index.backup_failed_at": "无法将损坏索引的副本保存到 {backup}",
+  "code.copy": "复制代码",
+  "code.copied": "代码已复制",
+  "code.copy_short": "复制",
+  "code.copied_short": "已复制"
 }

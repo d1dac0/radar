@@ -154,5 +154,9 @@
   "markdown.image": "image",
   "index.read_failed": "Impossible de lire votre index enregistré {path}",
   "index.backup_failed": "Impossible de conserver une copie de l'index endommagé {path}",
-  "index.backup_failed_at": "Impossible de conserver une copie de l'index endommagé dans {backup}"
+  "index.backup_failed_at": "Impossible de conserver une copie de l'index endommagé dans {backup}",
+  "code.copy": "Copier le code",
+  "code.copied": "Code copié",
+  "code.copy_short": "Copier",
+  "code.copied_short": "Copié"
 }

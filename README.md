@@ -16,7 +16,7 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - Filter results by type: repos, issues or patches.
 - Browse the latest repos, issues and patches.
 - Read a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
-- Read the README of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, one block at a time, and links open in the browser. A very long code block, list or table, or a README that isn't Markdown, is drawn in parts of 100 lines, or 50 items or rows, so a selection there reaches one part at a time. A README is cut at 400,000 characters and a description at 20,000, with a note.
+- Read the README of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, one block at a time, and links open in the browser. Each code block has a **Copy** button that copies all of it. Relative links (`docs/guide.md`) open that file on app.radicle.xyz; pictures are not drawn, but show as a link named by their description that opens the picture. Links to a heading in the same README (`#usage`) stay plain text. A very long code block, list or table, or a README that isn't Markdown, is drawn in parts of 100 lines, or 50 items or rows, so a selection there reaches one part at a time. A README is cut at 400,000 characters and a description at 20,000, with a note.
 - Copy the RID, the web link or the `rad clone` command with one click.
 - Open any result on app.radicle.xyz.
 - Select and copy any text in the reading pane. Web addresses in it open in the browser.
@@ -107,6 +107,7 @@ Platform notes:
 | `Space` / `Shift Space` | Scroll the reading pane down or up by a page, when the pane or the results list has the keyboard |
 | `Ctrl O` | Open the selected result in the browser |
 | `Ctrl D` | Save or remove the selected result |
+| `Ctrl +` / `Ctrl =` / `Ctrl -` / `Ctrl 0` | Make the reading pane's text bigger, smaller, or its normal size again. Radar remembers the size. |
 | `Esc` | In the search box, clear it. Otherwise close the language list, or the reading pane. |
 | `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list, the start screen's suggestions, the reading pane and its buttons |
 | `Enter` or `Space` | Press the focused control |
@@ -141,6 +142,7 @@ Radar needs no configuration. These environment variables change its defaults:
 | `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version. | On |
 | `RADAR_HISTORY` | `off` stops Radar remembering your searches. A list kept from before is still shown, so you can clear it, and is not deleted unless you click **Clear**. | On |
 | `RADAR_SMOOTH_SCROLL` | `off` makes the mouse wheel and the scroll keys jump to the new place at once, instead of gliding there. | On |
+| `RADAR_REDUCE_MOTION` | `on` keeps motion to a minimum: the loading placeholders don't pulse and scrolling doesn't glide. `off` keeps the motion even when the system asks for less. | Follows Windows' **Animation effects** setting; on macOS and Linux, off |
 | `HTTPS_PROXY`, `HTTP_PROXY` | The proxy for `https://` and for `http://` addresses, such as `http://proxy.example:3128`. `ALL_PROXY` stands in for either when it is not set. Lower-case names work too. | No proxy |
 | `NO_PROXY` | Hosts reached without the proxy, separated by commas. `example.org` also covers its subdomains; `*` covers every host. | None |
 
@@ -156,6 +158,7 @@ Radar keeps these files. "Config" and "local data" are your system's folders: on
 | `radar/updates.json` in config | When Radar last checked for a new version, and what it found. |
 | `radar/welcomed` in config | Marks that the first-start welcome was shown. |
 | `radar/language` in config | The language picked in Radar, such as `es`. |
+| `radar/text-size` in config | The reading pane's text size, as a factor of the normal size, such as `1.25`. |
 | `radar/recent.json` in config | Your last 10 searches that found something, newest first, shown on the start screen. **Clear** on the start screen deletes the file; `RADAR_HISTORY=off` keeps Radar from writing it. |
 | `radar/radar.log` in local data | Warnings and errors, and the reason and place of a crash. It starts again past 1 MB, keeping one older copy (`radar.log.1`). It holds no search text, so you can attach its last lines to a bug report. |
 | `radar/crashed` in local data | Left by a crash, so the next start says once that Radar closed unexpectedly and where the log is. Removed when that is shown. |
