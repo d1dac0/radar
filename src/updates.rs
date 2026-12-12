@@ -147,11 +147,15 @@ fn parse_release(json: &str) -> Result<Release> {
 
 /// Asks GitHub for the latest release. Blocking: call it off the UI thread.
 pub fn latest_release() -> Result<Release> {
-    let body = crate::api::agent()
-        .get(LATEST_URL)
+    let body = crate::net::get(LATEST_URL)
         .set("Accept", "application/vnd.github+json")
         .call()
-        .context("Could not reach GitHub")?
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "Could not reach api.github.com: {}",
+                crate::net::reason(&error)
+            )
+        })?
         .into_string()
         .context("GitHub's answer was cut off")?;
     parse_release(&body)

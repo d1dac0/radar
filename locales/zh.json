@@ -27,6 +27,7 @@
   "index.damaged": "无法读取你保存的索引。副本保存在 {backup}",
   "index.not_overwritten": "无法读取你保存的索引 {path}，因此 Radar 不会覆盖它。副本保存在 {backup}。请修复或删除该文件，然后再保存。",
   "index.busy": "Radar 保存时，你保存的索引一直在变化。请重试。",
+  "crash.last_time": "Radar 上次意外关闭。发生了什么记录在日志中：{log}",
   "copy.done": "已复制{what}",
   "copy.name": "复制{what}",
   "copy.describe": "{label}：{value}",

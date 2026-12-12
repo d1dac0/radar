@@ -130,6 +130,10 @@ Radar needs no configuration. These environment variables change its defaults:
 | `RADAR_LANG` | `en`, `zh`, `es`, `fr` or `pt`, in place of the language picked in Radar or the system's. | The picked language, then the system's |
 | `RAD_HOME` | Where Radicle keeps its files; Radar reads `storage` in it to mark what you already have. `rad` reads the same variable. | `~/.radicle` |
 | `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version. | On |
+| `HTTPS_PROXY`, `HTTP_PROXY` | The proxy for `https://` and for `http://` addresses, such as `http://proxy.example:3128`. `ALL_PROXY` stands in for either when it is not set. Lower-case names work too. | No proxy |
+| `NO_PROXY` | Hosts reached without the proxy, separated by commas. `example.org` also covers its subdomains; `*` covers every host. | None |
+
+Behind a proxy, Radar connects the way your browser does when these variables are set. It trusts the certificates your system trusts (the Windows certificate store, the macOS keychain, or the usual certificate files on Linux, `SSL_CERT_FILE` included) as well as the ones built into Radar, so a network that inspects HTTPS with its own certificate works too. Only HTTP proxies are supported, not SOCKS.
 
 Radar keeps these files. "Config" and "local data" are your system's folders: on Windows `%APPDATA%` and `%LOCALAPPDATA%`, on macOS `~/Library/Application Support`, on Linux `~/.config` and `~/.local/share`.
 
@@ -141,7 +145,8 @@ Radar keeps these files. "Config" and "local data" are your system's folders: on
 | `radar/updates.json` in config | When Radar last checked for a new version, and what it found. |
 | `radar/welcomed` in config | Marks that the first-start welcome was shown. |
 | `radar/language` in config | The language picked in Radar, such as `es`. |
-| `radar/radar.log` in local data | Warnings and errors. It starts again past 1 MB, keeping one older copy (`radar.log.1`). Attach its last lines to a bug report. |
+| `radar/radar.log` in local data | Warnings and errors, and the reason and place of a crash. It starts again past 1 MB, keeping one older copy (`radar.log.1`). It holds no search text, so you can attach its last lines to a bug report. |
+| `radar/crashed` in local data | Left by a crash, so the next start says once that Radar closed unexpectedly and where the log is. Removed when that is shown. |
 
 Once a day Radar asks GitHub for the latest release: one request to `api.github.com`, with nothing else sent. When a newer version is out, a line in the sidebar says so; **Don't check for new versions** under that line turns the check off for good. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
 
@@ -159,6 +164,17 @@ search.radicle.xyz is the only search service for Radicle. If it does not answer
 
 The screenshot at the top of this page shows the fallback at work. Saved results work offline either way.
 
+## What Radar sends
+
+Everything that leaves your computer, and where it goes:
+
+- **What you type in the search box**, as you type, to search.radicle.xyz. While that service is down, the words go to a seed node instead (see above). The Latest views ask the same places for the newest items.
+- **The id of each repository you rest on**, to a seed node, which sends back its counts, delegate names and README.
+- **One request a day to `api.github.com`**, asking for Radar's latest release. You can turn it off (see above).
+- **The user agent `radar/<version>`**, such as `radar/0.1.0`, with each of these requests. Nothing else identifies you or your computer.
+
+There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
+
 ## Project layout
 
 | File | Purpose |
@@ -169,7 +185,9 @@ The screenshot at the top of this page shows the fallback at work. Saved results
 | `src/local_node.rs` | A local Radicle install: which repositories it has, and cloning with `rad`. |
 | `src/i18n.rs` | The languages: picking one at start, and looking up each text in `locales/`. |
 | `src/updates.rs` | The daily check for a newer release. |
+| `src/net.rs` | The shared HTTP connections: the proxy, the trusted certificates, and error text without addresses. |
 | `src/log.rs` | The log file of warnings and errors. |
+| `src/crash.rs` | Writes a crash to the log and tells the next start about it. |
 | `src/old_files.rs` | Removes files that earlier versions left behind. |
 | `src/markdown.rs` | Markdown for READMEs and descriptions: parsing and layout. |
 | `src/selectable_text.rs` | Text in the reading pane that can be selected, copied and clicked. |

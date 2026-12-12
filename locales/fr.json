@@ -27,6 +27,7 @@
   "index.damaged": "Votre index enregistré n'a pas pu être lu. Une copie est conservée dans {backup}",
   "index.not_overwritten": "Votre index enregistré {path} n'a pas pu être lu, Radar ne l'écrasera donc pas. Une copie est conservée dans {backup}. Réparez le fichier ou supprimez-le, puis enregistrez à nouveau.",
   "index.busy": "Votre index enregistré a changé plusieurs fois pendant que Radar l'enregistrait. Réessayez.",
+  "crash.last_time": "Radar s'est fermé de façon inattendue la dernière fois. Ce qui s'est passé est dans le journal : {log}",
   "copy.done": "Copié : {what}",
   "copy.name": "Copier {what}",
   "copy.describe": "{label} : {value}",

@@ -27,6 +27,7 @@
   "index.damaged": "No se pudo leer tu índice guardado. Hay una copia en {backup}",
   "index.not_overwritten": "No se pudo leer tu índice guardado {path}, así que Radar no lo sobrescribirá. Hay una copia en {backup}. Arregla el archivo o bórralo y vuelve a guardar.",
   "index.busy": "Tu índice guardado cambió varias veces mientras Radar lo guardaba. Inténtalo de nuevo.",
+  "crash.last_time": "Radar se cerró inesperadamente la última vez. Lo que pasó está en el registro: {log}",
   "copy.done": "Copiado: {what}",
   "copy.name": "Copiar {what}",
   "copy.describe": "{label}: {value}",

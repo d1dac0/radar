@@ -1619,6 +1619,12 @@ impl Radar {
         self.show_toast(t!("copy.done", what = what), cx);
     }
 
+    /// Says that Radar closed unexpectedly last time, and where the log is.
+    pub fn say_closed_unexpectedly(&mut self, log: &std::path::Path, cx: &mut Context<Self>) {
+        let message = t!("crash.last_time", log = log.display().to_string());
+        self.show_toast_for(message, INDEX_WARNING_TIME, cx);
+    }
+
     fn show_toast(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.show_toast_for(message, TOAST_TIME, cx);
     }
@@ -5551,5 +5557,74 @@ mod ui_tests {
             assert_eq!(this.results_query, "beta");
             assert_eq!(this.selected, Some(1));
         });
+    }
+
+    #[gpui::test]
+    fn a_failed_search_logs_the_host_but_never_the_search(cx: &mut TestAppContext) {
+        // A search service and a seed node on this computer where nothing
+        // listens: both fail the way an unreachable host does.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let base = format!("http://{dead}");
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new({
+            let base = base.clone();
+            move |query| api::query_at(&base, query)
+        });
+        backend.fallback = Arc::new({
+            let nodes = vec![base.clone()];
+            move |query, cancel| api::seed_search_at(&nodes, query, cancel)
+        });
+        let (view, cx) = open("confidential plans", backend, cx);
+        let port = format!(":{}", dead.port());
+        let logged: Vec<String> = log::captured()
+            .into_iter()
+            .filter(|line| line.contains("127.0.0.1"))
+            .filter(|line| line.contains(&port) || line.starts_with("Search is down"))
+            .collect();
+        assert!(
+            logged.iter().any(|line| line.starts_with("Search is down")),
+            "{logged:?}"
+        );
+        assert!(
+            logged
+                .iter()
+                .any(|line| line.starts_with("The fallback did not answer") && line.contains(&port)),
+            "{logged:?}"
+        );
+        for line in &logged {
+            assert!(
+                !line.contains("confidential") && !line.contains("q="),
+                "{line}"
+            );
+        }
+        // The interface says why, without the address either.
+        view.read_with(cx, |this, _| {
+            let Status::Failed(message) = &this.status else {
+                panic!("the search should have failed");
+            };
+            assert!(message.contains("127.0.0.1"), "{message}");
+            assert!(
+                !message.contains("confidential") && !message.contains("q="),
+                "{message}"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn after_a_crash_the_next_start_says_where_the_log_is(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        let log = std::path::Path::new("logs").join("radar.log");
+        view.update(cx, |this, cx| this.say_closed_unexpectedly(&log, cx));
+        cx.run_until_parked();
+        let shown = view.read_with(cx, |this, _| this.toast.clone()).unwrap();
+        assert!(shown.contains(&log.display().to_string()), "{shown}");
+        assert_eq!(spoken(&a11y(cx), r#"Name("toast")"#)["role"], "Alert");
+        cx.executor()
+            .advance_clock(INDEX_WARNING_TIME + Duration::from_millis(50));
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |this, _| this.toast.is_none()));
     }
 }
