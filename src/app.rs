@@ -33,6 +33,7 @@ actions!(
         FocusSearch,
         OpenSelected,
         ToggleSaved,
+        UndoRemoval,
         FocusNext,
         FocusPrevious,
         PageDown,
@@ -74,6 +75,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(command_key("+"), TextBigger, context),
         KeyBinding::new(command_key("-"), TextSmaller, context),
         KeyBinding::new(command_key("0"), TextNormal, context),
+        KeyBinding::new(command_key("z"), UndoRemoval, context),
     ]);
 }
 
@@ -110,8 +112,8 @@ fn pane_shortcuts() -> [(String, String); 4] {
 const SUGGESTIONS: [&str; 5] = ["heartwood", "radicle", "rust", "nix", "zig"];
 const DEBOUNCE: Duration = Duration::from_millis(320);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
-/// A problem with the saved index stays on screen long enough to read.
-const INDEX_WARNING_TIME: Duration = Duration::from_secs(8);
+/// The "Removed" toast stays long enough to reach its Undo button.
+const UNDO_TIME: Duration = Duration::from_secs(6);
 /// Whether Radar draws the title bar itself, in place of the system's.
 pub const CUSTOM_TITLEBAR: bool = cfg!(any(target_os = "windows", target_os = "macos"));
 const SIDEBAR_WIDTH: f32 = 236.;
@@ -247,6 +249,20 @@ impl DetailState {
     }
 }
 
+/// What a toast offers besides its message.
+#[derive(Clone)]
+enum ToastAction {
+    /// Nothing: it goes by itself.
+    None,
+    /// Saves a removed result again. `at` is where its row was in Saved.
+    Undo {
+        result: SearchResult,
+        at: Option<usize>,
+    },
+    /// A problem: it stays until it is closed.
+    Close,
+}
+
 enum Status {
     Idle,
     Loading,
@@ -361,7 +377,13 @@ pub struct Radar {
     stale: Option<SearchFailure>,
     elapsed: Option<Duration>,
     toast: Option<SharedString>,
+    /// What the toast offers besides its message.
+    toast_action: ToastAction,
     toast_generation: u64,
+    /// Holds the toast's buttons, to know when one has the keyboard.
+    toast_focus: gpui::FocusHandle,
+    /// One of the toast's buttons has the keyboard: it doesn't go yet.
+    toast_held: bool,
     /// When the search service last failed. While set, searches go straight
     /// to the seed nodes.
     search_down_at: Option<Instant>,
@@ -552,7 +574,10 @@ impl Radar {
             stale: None,
             elapsed: None,
             toast: None,
+            toast_action: ToastAction::None,
             toast_generation: 0,
+            toast_focus: cx.focus_handle(),
+            toast_held: false,
             search_down_at: None,
             probe_wait: PROBE_FIRST,
             probe_generation: 0,
@@ -615,7 +640,7 @@ impl Radar {
         };
         if let Some(warning) = index_warning {
             log::error(&warning);
-            this.show_toast_for(warning, INDEX_WARNING_TIME, cx);
+            this.show_error(warning, cx);
         }
         this.check_for_update(cx);
         this.load_text_size(cx);
@@ -1546,8 +1571,11 @@ impl Radar {
         };
         // A long README takes a while to parse: do it off the UI thread,
         // then show it as a document that lays out only what is in view.
-        let in_repo = rid.clone().unwrap_or_default();
-        let parse = cx.background_spawn(async move { readme_blocks(&readme, &in_repo) });
+        // Its relative links open the repository's files through the node
+        // the README came from.
+        let node = api::link_node(detail.node.as_deref(), None, api::first_seed_host);
+        let files = api::app_files_url(&node, rid.as_deref().unwrap_or_default());
+        let parse = cx.background_spawn(async move { readme_blocks(&readme, &files) });
         cx.spawn_in(window, async move |this, cx| {
             let blocks = parse.await;
             this.update(cx, |this, cx| {
@@ -1618,6 +1646,8 @@ impl Radar {
                 let state = match outcome {
                     Ok(mut detail) => {
                         keep_readme_limit(&mut detail);
+                        // A saved repository catches up with its node.
+                        this.refresh_saved(&rid, &detail, cx);
                         DetailState::Ready(Arc::new(detail))
                     }
                     // Stopped because the selection moved on: forget it, so
@@ -1856,6 +1886,8 @@ impl Radar {
                 self.elapsed = None;
                 self.notice = None;
                 self.active_query.clear();
+                // What rad-meta or another window saved meanwhile shows up.
+                self.reload_saved(cx);
             }
         }
         cx.notify();
@@ -2282,27 +2314,70 @@ impl Radar {
             return;
         };
         // The state the user sees decides: Save saves and Remove removes,
-        // whatever another window or rad-meta wrote meanwhile. The file is
-        // read again and only this change is applied, so what they saved is
-        // kept, and a file Radar can't read is never written over.
+        // whatever another window or rad-meta wrote meanwhile.
         let save = !self.saved.contains(&result);
-        // The mark flips at once; the file is written off the interface
-        // thread, and the mark goes back if that fails.
-        self.saved.set(&result, save);
+        // In Saved, a removed row leaves the list at once; Undo puts it back
+        // where it was.
+        let at = if !save && self.view == View::Saved {
+            self.take_saved_row(&result)
+        } else {
+            None
+        };
+        self.set_saved(result.clone(), save, at, cx);
         if save {
             self.show_toast(t!("save.saved"), cx)
         } else {
-            self.show_toast(t!("save.removed"), cx)
+            self.show_undo(t!("save.removed"), result, at, cx)
         }
+    }
+
+    /// Takes a result's row out of the Saved list, and says where it was.
+    fn take_saved_row(&mut self, result: &SearchResult) -> Option<usize> {
+        let key = result.index_key();
+        let at = self
+            .results
+            .iter()
+            .position(|shown| shown.index_key() == key)?;
+        let mut results = std::mem::take(&mut self.results);
+        results.remove(at);
+        self.set_results(results);
+        // Nothing is selected after it, so a second key press can't remove
+        // the next row by surprise.
+        self.selected = None;
+        Some(at)
+    }
+
+    /// Puts a row back in the Saved list where it was, selected.
+    fn put_back_saved_row(&mut self, result: SearchResult, at: usize) {
+        let key = result.index_key();
+        if self.results.iter().any(|shown| shown.index_key() == key) {
+            return;
+        }
+        let mut results = std::mem::take(&mut self.results);
+        let at = at.min(results.len());
+        results.insert(at, result);
+        self.set_results(results);
+        self.selected = Some(at);
+    }
+
+    /// Makes a result saved or not. The mark changes at once; the file is
+    /// read again, only this change is applied, and it is written off the
+    /// interface thread, so what another program saved is kept and a file
+    /// Radar can't read is never written over. If that fails the mark goes
+    /// back, and a row taken out of Saved (from `at`) comes back.
+    fn set_saved(
+        &mut self,
+        result: SearchResult,
+        save: bool,
+        at: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saved.set(&result, save);
+        cx.notify();
         self.save_generation += 1;
         let generation = self.save_generation;
         let path = self.backend.index_path.clone();
-        // Writes go one after another, in the order they were asked for.
-        let previous = self.pending_save.take();
-        self.pending_save = Some(cx.spawn(async move |this, cx| {
-            if let Some(previous) = previous {
-                previous.await;
-            }
+        self.after_saves(cx, async move |this, cx| {
             let outcome = cx
                 .background_spawn({
                     let result = result.clone();
@@ -2319,19 +2394,139 @@ impl Radar {
                 Ok(_) => {}
                 Err(error) => {
                     this.saved.set(&result, !save);
+                    if let (Some(at), View::Saved) = (at, this.view) {
+                        this.put_back_saved_row(result.clone(), at);
+                    }
                     let message = t!("save.failed", error = format!("{error:#}"));
                     log::error(&message);
-                    this.show_toast_for(message, INDEX_WARNING_TIME, cx)
+                    this.show_error(message, cx)
                 }
             })
             .ok();
+        });
+    }
+
+    /// Runs `job` once the reads and writes of the index asked for before
+    /// it are done. They go one after another, in the order they were asked.
+    fn after_saves(
+        &mut self,
+        cx: &mut Context<Self>,
+        job: impl AsyncFnOnce(WeakEntity<Self>, &mut AsyncApp) + 'static,
+    ) {
+        let previous = self.pending_save.take();
+        self.pending_save = Some(cx.spawn(async move |this, cx| {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            job(this, cx).await;
         }));
     }
 
-    fn open_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(result) = self.selected_result() {
-            cx.open_url(&result.url());
+    /// Reads the saved index again, off the interface thread, so what
+    /// rad-meta or another window saved shows up. A file that can't be read
+    /// leaves the list as it is and says why.
+    fn reload_saved(&mut self, cx: &mut Context<Self>) {
+        let path = self.backend.index_path.clone();
+        let generation = self.save_generation;
+        self.after_saves(cx, async move |this, cx| {
+            let (index, warning) = cx
+                .background_spawn(async move { LocalIndex::open(&path) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(warning) = warning {
+                    log::error(&warning);
+                    this.show_error(warning, cx);
+                    return;
+                }
+                // A Save or Remove made meanwhile is still being written:
+                // its own answer brings the file in.
+                if this.save_generation != generation {
+                    return;
+                }
+                this.saved = index;
+                if this.view == View::Saved {
+                    let open = this.selected_result().map(SearchResult::index_key);
+                    this.set_results(this.saved.sorted());
+                    this.selected = open.and_then(|key| {
+                        this.results
+                            .iter()
+                            .position(|result| result.index_key() == key)
+                    });
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    /// Writes what a seed node now says about a saved repository into its
+    /// entry, when that differs from what the file holds.
+    fn refresh_saved(&mut self, rid: &str, detail: &api::RepoDetail, cx: &mut Context<Self>) {
+        let fresh = api::Fresh::of(detail);
+        if fresh.is_empty() || !self.saved.is_stale(rid, &fresh) {
+            // Not saved, or nothing new.
+            return;
         }
+        let path = self.backend.index_path.clone();
+        let generation = self.save_generation;
+        let rid = rid.to_string();
+        self.after_saves(cx, async move |this, cx| {
+            let outcome = cx
+                .background_spawn({
+                    let rid = rid.clone();
+                    async move { LocalIndex::refresh_in_file(&path, &rid, &fresh) }
+                })
+                .await;
+            this.update(cx, |this, cx| match outcome {
+                Ok(index) if this.save_generation == generation => {
+                    this.saved = index;
+                    // A row in Saved shows the new name and description.
+                    if this.view == View::Saved
+                        && let Some(fresh) = this.saved.entries.get(&rid).cloned()
+                        && let Some(at) = this
+                            .results
+                            .iter()
+                            .position(|shown| shown.kind() == Kind::Repo && shown.rid() == rid)
+                    {
+                        let mut results = std::mem::take(&mut this.results);
+                        results[at] = fresh;
+                        this.set_results(results);
+                    }
+                    cx.notify();
+                }
+                Ok(_) => {}
+                // The pane still shows what the node said; only the file
+                // stays behind. Nothing the user asked for failed.
+                Err(error) => log::error(format!(
+                    "Could not bring a saved repository up to date: {error:#}"
+                )),
+            })
+            .ok();
+        });
+    }
+
+    fn open_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(url) = self.selected_link() {
+            cx.open_url(&url);
+        }
+    }
+
+    /// The selected result's page in the web app, through the node that
+    /// answered for its repository.
+    fn selected_link(&self) -> Option<String> {
+        let result = self.selected_result()?;
+        let detail_node = match self.details.get(result.rid()) {
+            Some(DetailState::Ready(detail)) => detail.node.as_deref(),
+            _ => None,
+        };
+        // The node that gave the results on screen, while they came from
+        // one.
+        let results_node = self
+            .fallback_node
+            .as_deref()
+            .filter(|_| self.notice.is_some() && self.view != View::Saved);
+        let node = api::link_node(detail_node, results_node, api::first_seed_host);
+        Some(result.url_on(&node))
     }
 
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
@@ -2342,34 +2537,92 @@ impl Radar {
     /// Says that Radar closed unexpectedly last time, and where the log is.
     pub fn say_closed_unexpectedly(&mut self, log: &std::path::Path, cx: &mut Context<Self>) {
         let message = t!("crash.last_time", log = log.display().to_string());
-        self.show_toast_for(message, INDEX_WARNING_TIME, cx);
+        self.show_error(message, cx);
     }
 
     fn show_toast(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.show_toast_for(message, TOAST_TIME, cx);
+        self.set_toast(message.into(), ToastAction::None, Some(TOAST_TIME), cx);
     }
 
-    fn show_toast_for(
+    /// A problem: it stays until it is closed, with its button or Esc.
+    fn show_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.set_toast(message.into(), ToastAction::Close, None, cx);
+    }
+
+    /// A removal, with Undo, long enough to reach it.
+    fn show_undo(
         &mut self,
         message: impl Into<SharedString>,
-        time: Duration,
+        result: SearchResult,
+        at: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_toast(
+            message.into(),
+            ToastAction::Undo { result, at },
+            Some(UNDO_TIME),
+            cx,
+        );
+    }
+
+    fn set_toast(
+        &mut self,
+        message: SharedString,
+        action: ToastAction,
+        time: Option<Duration>,
         cx: &mut Context<Self>,
     ) {
         self.toast_generation += 1;
-        let generation = self.toast_generation;
-        self.toast = Some(message.into());
+        self.toast = Some(message);
+        self.toast_action = action;
         cx.notify();
+        if let Some(time) = time {
+            self.hide_toast_after(time, cx);
+        }
+    }
+
+    /// Hides the toast after `time`, unless another took its place. While
+    /// one of its buttons has the keyboard it stays a while longer.
+    fn hide_toast_after(&mut self, time: Duration, cx: &mut Context<Self>) {
+        let generation = self.toast_generation;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(time).await;
             this.update(cx, |this, cx| {
-                if this.toast_generation == generation {
-                    this.toast = None;
-                    cx.notify();
+                if this.toast_generation != generation {
+                    return;
+                }
+                if this.toast_held {
+                    this.hide_toast_after(TOAST_TIME, cx);
+                } else {
+                    this.dismiss_toast(cx);
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_generation += 1;
+        self.toast = None;
+        self.toast_action = ToastAction::None;
+        cx.notify();
+    }
+
+    /// Saves the result the toast says was removed again, back in its place.
+    fn undo_removal(&mut self, cx: &mut Context<Self>) {
+        let ToastAction::Undo { result, at } = self.toast_action.clone() else {
+            return;
+        };
+        self.dismiss_toast(cx);
+        if self.saved.contains(&result) {
+            return;
+        }
+        self.set_saved(result.clone(), true, None, cx);
+        if let (Some(at), View::Saved) = (at, self.view) {
+            self.put_back_saved_row(result, at);
+        }
+        self.show_toast(t!("save.saved"), cx);
     }
 
     // --- Sidebar ---
@@ -3377,7 +3630,6 @@ impl Radar {
         let saved = self.saved.contains(&result);
         let local = self.is_local(&result);
         let rid = result.rid().to_string();
-        let url = result.url();
         let title = result.title().to_string();
         let kind_name = match kind {
             Kind::Repo => t!("kind.repository"),
@@ -3399,12 +3651,15 @@ impl Radar {
                 }),
             )
             .child(
-                button("copy-link", "icons/link.svg", t!("action.copy_link")).on_click({
-                    let url = url.clone();
-                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.copy(url.clone(), &t!("what.link"), cx)
-                    })
-                }),
+                button("copy-link", "icons/link.svg", t!("action.copy_link")).on_click(
+                    // The link is made on the click, through the node that
+                    // answered by then.
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(url) = this.selected_link() {
+                            this.copy(url, &t!("what.link"), cx)
+                        }
+                    }),
+                ),
             )
             .child(
                 button(
@@ -3886,6 +4141,7 @@ impl Render for Radar {
 
         self.sync_detail(window, cx);
         self.keep_pane_at_end();
+        self.toast_held = self.toast.is_some() && self.toast_focus.contains_focused(window, cx);
         self.step_glides(window, cx);
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
@@ -3908,6 +4164,11 @@ impl Render for Radar {
             .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
                 if this.language_menu {
                     this.close_language_menu(window, cx);
+                    return;
+                }
+                // A problem on screen is closed first.
+                if matches!(this.toast_action, ToastAction::Close) {
+                    this.dismiss_toast(cx);
                     return;
                 }
                 this.selected = None;
@@ -3949,6 +4210,7 @@ impl Render for Radar {
             .on_action(cx.listener(|this, _: &TextNormal, window, cx| {
                 this.change_text_size(None, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &UndoRemoval, _, cx| this.undo_removal(cx)))
             .relative()
             .size_full()
             .flex()
@@ -3977,20 +4239,62 @@ impl Render for Radar {
                         .right_0()
                         .flex()
                         .justify_center()
-                        .child(
-                            div()
-                                .id("toast")
-                                .role(Role::Alert)
-                                .aria_label(message.clone())
-                                .px_4()
-                                .py_2()
-                                .rounded_full()
-                                .bg(theme::toast())
-                                .border_1()
-                                .border_color(theme::border())
-                                .shadow_lg()
-                                .text_xs()
-                                .child(message),
+                        .child(self.render_toast(message, cx)),
+                )
+            })
+    }
+}
+
+impl Radar {
+    /// The message at the foot of the window. Screen readers announce it.
+    /// Undo and Close are buttons reached with Tab.
+    fn render_toast(&self, message: SharedString, cx: &mut Context<Self>) -> Stateful<Div> {
+        let undo = matches!(self.toast_action, ToastAction::Undo { .. });
+        let close = matches!(self.toast_action, ToastAction::Close);
+        div()
+            .id("toast")
+            .role(Role::Alert)
+            .aria_label(message.clone())
+            .track_focus(&self.toast_focus)
+            .flex()
+            .items_center()
+            .gap_2()
+            .max_w(px(640.))
+            .pl_4()
+            .pr(px(if undo || close { 6. } else { 16. }))
+            .py(px(if undo || close { 4. } else { 8. }))
+            .rounded_full()
+            .bg(theme::toast())
+            .border_1()
+            .border_color(theme::border())
+            .shadow_lg()
+            .text_xs()
+            .child(div().min_w_0().child(message))
+            .when(undo, |el| {
+                el.child(
+                    div()
+                        .id("toast-undo")
+                        .debug_selector(|| "toast-undo".to_string())
+                        .control(Role::Button, t!("toast.undo"))
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::accent())
+                        .hover(|style| style.bg(theme::hover()))
+                        .child(t!("toast.undo"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.undo_removal(cx))),
+                )
+            })
+            .when(close, |el| {
+                el.child(
+                    icon_button("toast-close", "icons/x.svg", t!("toast.close"))
+                        .size(px(24.))
+                        .rounded_full()
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_toast(cx)),
                         ),
                 )
             })
@@ -4551,9 +4855,9 @@ fn keep_readme_limit(detail: &mut api::RepoDetail) {
 }
 
 /// Turns a README into blocks: Markdown when its name says so, otherwise the
-/// text as written. Its relative links open the files of repository `rid`
-/// on the web.
-fn readme_blocks(readme: &api::Readme, rid: &str) -> Vec<markdown::Block> {
+/// text as written. Its relative links open the repository's files under
+/// the web address `files`.
+fn readme_blocks(readme: &api::Readme, files: &str) -> Vec<markdown::Block> {
     let mut content = readme.content.as_str();
     let cut = content.len() > README_LIMIT;
     if cut {
@@ -4572,7 +4876,7 @@ fn readme_blocks(readme: &api::Readme, rid: &str) -> Vec<markdown::Block> {
         let mut dir: Vec<String> = readme.name.split('/').map(str::to_string).collect();
         dir.pop();
         let base = markdown::LinkBase {
-            root: api::app_files_url(rid),
+            root: files.to_string(),
             dir,
         };
         markdown::parse_in(content, markdown::RawHtml::Strip, Some(&base))
@@ -4640,11 +4944,11 @@ mod tests {
             content: "# Title\n\ntext".to_string(),
         };
         assert!(matches!(
-            readme_blocks(&readme("README.md"), "rad:z1")[0],
+            readme_blocks(&readme("README.md"), "https://x.example/tree/")[0],
             markdown::Block::Heading { level: 1, .. }
         ));
         assert_eq!(
-            readme_blocks(&readme("README"), "rad:z1"),
+            readme_blocks(&readme("README"), "https://x.example/tree/"),
             vec![markdown::Block::Code("# Title\n\ntext".to_string())]
         );
     }
@@ -4741,6 +5045,7 @@ mod ui_tests {
                                 .to_string(),
                     }),
                     readme_error: None,
+                    ..Default::default()
                 })
             }),
             index_path: std::env::temp_dir().join(format!(
@@ -6115,6 +6420,7 @@ mod ui_tests {
                 delegates: Vec::new(),
                 readme: None,
                 readme_error: Some("The seed node returned status 503".to_string()),
+                ..Default::default()
             })
         });
         let (view, cx) = open("alpha", backend, cx);
@@ -6193,6 +6499,7 @@ mod ui_tests {
                     content: "A paragraph of the README.\n\n".repeat(120),
                 }),
                 readme_error: None,
+                ..Default::default()
             })
         });
         let (view, cx) = open("alpha", backend, cx);
@@ -6231,6 +6538,7 @@ mod ui_tests {
                     content: content.clone(),
                 }),
                 readme_error: None,
+                ..Default::default()
             })
         });
         backend
@@ -7202,9 +7510,11 @@ mod ui_tests {
         let shown = view.read_with(cx, |this, _| this.toast.clone()).unwrap();
         assert!(shown.contains(&log.display().to_string()), "{shown}");
         assert_eq!(spoken(&a11y(cx), r#"Name("toast")"#)["role"], "Alert");
-        cx.executor()
-            .advance_clock(INDEX_WARNING_TIME + Duration::from_millis(50));
+        // It stays until it is closed.
+        cx.executor().advance_clock(Duration::from_secs(60));
         cx.run_until_parked();
+        assert!(view.read_with(cx, |this, _| this.toast.is_some()));
+        click("toast-close", cx);
         assert!(view.read_with(cx, |this, _| this.toast.is_none()));
     }
 
@@ -7636,6 +7946,268 @@ mod ui_tests {
         settle(cx);
         assert_eq!(searches.load(Ordering::SeqCst), before + 1);
     }
+    /// Saves these results in the index file, as rad-meta would.
+    fn save_outside(path: &std::path::Path, names: &[&str]) {
+        let mut index = LocalIndex::load_from(path).unwrap_or_default();
+        for name in names {
+            index.set(&repo(name), true);
+        }
+        index.save_to(path).unwrap();
+    }
+
+    fn titles(view: &Entity<Radar>, cx: &mut VisualTestContext) -> Vec<String> {
+        view.read_with(cx, |this, _| {
+            this.results
+                .iter()
+                .map(|result| result.title().to_string())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    fn opening_saved_reads_the_index_again(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        save_outside(&index_path, &["beta"]);
+        let (view, cx) = open("", backend, cx);
+        click("nav-saved", cx);
+        assert_eq!(titles(&view, cx), ["beta"]);
+
+        // rad-meta saves one while Radar is open: the next visit shows it.
+        save_outside(&index_path, &["gamma"]);
+        click("nav-search", cx);
+        click("nav-saved", cx);
+        assert_eq!(titles(&view, cx), ["beta", "gamma"]);
+        view.read_with(cx, |this, _| assert!(this.saved.contains(&repo("gamma"))));
+
+        // A file damaged meanwhile leaves the list as it was and says why,
+        // until the message is closed.
+        std::fs::write(&index_path, "{\"entries\": {").unwrap();
+        click("nav-search", cx);
+        click("nav-saved", cx);
+        assert_eq!(titles(&view, cx), ["beta", "gamma"]);
+        cx.executor().advance_clock(Duration::from_secs(60));
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.toast.as_ref().unwrap().contains(".bad"));
+            assert!(matches!(this.toast_action, ToastAction::Close));
+        });
+        std::fs::remove_file(&index_path).ok();
+        std::fs::remove_file(index_path.with_file_name(format!(
+            "{}.bad",
+            index_path.file_name().unwrap().to_string_lossy()
+        )))
+        .ok();
+    }
+
+    #[gpui::test]
+    fn a_saved_repository_catches_up_with_its_node(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let detail = backend.detail.clone();
+        backend.detail = Arc::new(move |rid, cancel| {
+            let mut detail = detail(rid, cancel)?;
+            detail.name = Some(format!("{rid} now"));
+            detail.description = Some("What it is now".to_string());
+            detail.updated = Some(1_700_000_000);
+            Ok(detail)
+        });
+        let index_path = backend.index_path.clone();
+        // Saved long ago, with a field Radar doesn't know.
+        std::fs::write(
+            &index_path,
+            r#"{"entries":{"rad:zbeta":{"type":"repo","rid":"rad:zbeta","name":"alpha","description":"Old","timestamp":5,"note":"kept"}},"nodes":[]}"#,
+        )
+        .unwrap();
+        let (view, cx) = open("alpha", backend, cx);
+        click("row-1", cx);
+        let file: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&index_path).unwrap()).unwrap();
+        let entry = &file["entries"]["rad:zbeta"];
+        assert_eq!(entry["name"], "rad:zbeta now");
+        assert_eq!(entry["description"], "What it is now");
+        assert_eq!(entry["timestamp"], 1_700_000_000);
+        assert_eq!(entry["note"], "kept");
+        assert_eq!(file["nodes"], serde_json::json!([]));
+        // A repository that isn't saved is not added.
+        let before = std::fs::read(&index_path).unwrap();
+        click("row-2", cx);
+        assert_eq!(std::fs::read(&index_path).unwrap(), before);
+        // Saved shows the new name.
+        click("nav-saved", cx);
+        assert_eq!(titles(&view, cx), ["rad:zbeta now"]);
+        std::fs::remove_file(index_path).ok();
+    }
+
+    #[gpui::test]
+    fn removing_in_saved_takes_the_row_out_and_undo_puts_it_back(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        save_outside(&index_path, &["beta", "gamma", "omega"]);
+        let (view, cx) = open("", backend, cx);
+        click("nav-saved", cx);
+        click("row-1", cx);
+        click("save", cx);
+        // The row leaves at once, and nothing else is selected.
+        assert_eq!(titles(&view, cx), ["beta", "omega"]);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, None));
+        assert!(
+            !LocalIndex::load_from(&index_path)
+                .unwrap()
+                .contains(&repo("gamma"))
+        );
+        let tree = a11y(cx);
+        assert_eq!(spoken(&tree, r#"Name("toast")"#)["role"], "Alert");
+        let undo = spoken(&tree, r#"Name("toast-undo")"#);
+        assert_eq!(
+            (undo["role"].as_str(), undo["label"].as_str()),
+            (Some("Button"), Some("Undo"))
+        );
+
+        // It stays longer than a plain message, then goes.
+        cx.executor().advance_clock(TOAST_TIME * 2);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("toast-undo").is_some());
+        click("toast-undo", cx);
+        assert_eq!(titles(&view, cx), ["beta", "gamma", "omega"]);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
+        assert!(
+            LocalIndex::load_from(&index_path)
+                .unwrap()
+                .contains(&repo("gamma"))
+        );
+
+        // From the keyboard: Ctrl D removes, Ctrl Z brings it back.
+        cx.simulate_keystrokes(&command("d"));
+        settle(cx);
+        assert_eq!(titles(&view, cx), ["beta", "omega"]);
+        cx.simulate_keystrokes(&command("z"));
+        settle(cx);
+        assert_eq!(titles(&view, cx), ["beta", "gamma", "omega"]);
+
+        // Left alone, the Undo goes after a while.
+        cx.simulate_keystrokes(&command("d"));
+        settle(cx);
+        cx.executor().advance_clock(UNDO_TIME);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("toast-undo").is_none());
+        cx.simulate_keystrokes(&command("z"));
+        settle(cx);
+        assert_eq!(titles(&view, cx), ["beta", "omega"]);
+        std::fs::remove_file(index_path).ok();
+    }
+
+    #[gpui::test]
+    fn undo_stays_while_the_keyboard_is_on_it(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        let (view, cx) = open("alpha", backend, cx);
+        cx.simulate_keystrokes(&command("d"));
+        settle(cx);
+        cx.simulate_keystrokes(&command("d"));
+        settle(cx);
+        // Shift Tab from the search box reaches it.
+        for _ in 0..40 {
+            if focus_of(&a11y(cx), "gpui_focus") == r#"Name("toast-undo")"# {
+                break;
+            }
+            cx.simulate_keystrokes("shift-tab");
+        }
+        assert_eq!(focus_of(&a11y(cx), "gpui_focus"), r#"Name("toast-undo")"#);
+        cx.executor().advance_clock(UNDO_TIME * 3);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("toast-undo").is_some());
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert!(this.saved.contains(&repo("alpha"))));
+        assert!(
+            LocalIndex::load_from(&index_path)
+                .unwrap()
+                .contains(&repo("alpha"))
+        );
+        std::fs::remove_file(index_path).ok();
+    }
+
+    #[gpui::test]
+    fn a_problem_stays_until_closed_with_its_button_or_esc(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        let backup = index_path.with_file_name(format!(
+            "{}.bad",
+            index_path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&index_path, "{\"entries\": {").unwrap();
+        let (view, cx) = open("", backend, cx);
+        cx.executor().advance_clock(Duration::from_secs(60));
+        settle(cx);
+        assert!(view.read_with(cx, |this, _| this.toast.is_some()));
+        assert_eq!(
+            spoken(&a11y(cx), r#"Name("toast-close")"#)["label"],
+            "Close"
+        );
+        // Esc in the empty search box closes it.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(view.read_with(cx, |this, _| this.toast.is_none()));
+
+        // A failed save says so the same way.
+        std::fs::remove_file(&index_path).ok();
+        cx.simulate_input("alpha");
+        settle(cx);
+        click("row-0", cx);
+        std::fs::write(&index_path, "{\"entries\": {").unwrap();
+        click("save", cx);
+        cx.executor().advance_clock(Duration::from_secs(60));
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(this.toast_action, ToastAction::Close));
+            assert!(!this.saved.contains(&repo("alpha")));
+        });
+        click("toast-close", cx);
+        assert!(view.read_with(cx, |this, _| this.toast.is_none()));
+        std::fs::remove_file(index_path).ok();
+        std::fs::remove_file(backup).ok();
+    }
+
+    #[gpui::test]
+    fn web_links_go_through_the_node_that_answered(cx: &mut TestAppContext) {
+        let search_up = Arc::new(AtomicBool::new(true));
+        let mut backend = backend(&search_up);
+        let detail = backend.detail.clone();
+        backend.detail = Arc::new(move |rid, cancel| {
+            let mut detail = detail(rid, cancel)?;
+            detail.node = Some("rosa.example".to_string());
+            Ok(detail)
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        click("copy-link", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("https://app.radicle.xyz/nodes/rosa.example/rad:zalpha")
+        );
+        cx.simulate_keystrokes(&command("o"));
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://app.radicle.xyz/nodes/rosa.example/rad:zalpha")
+        );
+
+        // Results from a seed node, before their detail is in, go through it.
+        search_up.store(false, Ordering::SeqCst);
+        view.update(cx, |this, cx| {
+            this.backend.detail = Arc::new(|_, _| Err(anyhow::anyhow!("not now")));
+            this.details.clear();
+            this.retry(cx);
+        });
+        settle(cx);
+        click("row-0", cx);
+        click("copy-link", cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("https://app.radicle.xyz/nodes/seed.example/rad:zseeded")
+        );
+    }
 
     /// A backend that keeps recent searches in a fresh temporary folder, and
     /// finds nothing for "nothing".
@@ -7838,11 +8410,19 @@ mod ui_tests {
 
     #[gpui::test]
     fn a_relative_link_in_the_readme_opens_the_file_on_the_web(cx: &mut TestAppContext) {
-        let (_, cx) = open(
-            "alpha",
-            with_readme("[the guide](docs/guide.md) and more words".to_string()),
-            cx,
-        );
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        // The README came from this node, so its links go through it.
+        backend.detail = Arc::new(|_, _| {
+            Ok(api::RepoDetail {
+                readme: Some(api::Readme {
+                    name: "README.md".to_string(),
+                    content: "[the guide](docs/guide.md) and more words".to_string(),
+                }),
+                node: Some("seed.example".to_string()),
+                ..Default::default()
+            })
+        });
+        let (_, cx) = open("alpha", backend, cx);
         let text = cx.debug_bounds("md-text").unwrap();
         cx.simulate_click(
             gpui::point(text.left() + px(10.), text.top() + px(5.)),
@@ -7850,7 +8430,7 @@ mod ui_tests {
         );
         assert_eq!(
             cx.opened_url().as_deref(),
-            Some("https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:zalpha/tree/docs/guide.md")
+            Some("https://app.radicle.xyz/nodes/seed.example/rad:zalpha/tree/docs/guide.md")
         );
     }
 

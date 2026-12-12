@@ -16,7 +16,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_BASE_URL: &str = "https://search.radicle.xyz";
-const DEFAULT_NODE: &str = "iris.radicle.xyz";
 /// Same file rad-meta uses, so the CLI and the app share saved results.
 const INDEX_FILE: &str = ".rad-meta-index.json";
 
@@ -160,8 +159,9 @@ impl SearchResult {
         self.timestamp().map(format_timestamp).unwrap_or_default()
     }
 
-    pub fn url(&self) -> String {
-        app_url(self.rid(), self.kind(), self.id())
+    /// The result's page in the Radicle web app, served from `node`.
+    pub fn url_on(&self, node: &str) -> String {
+        app_url(node, self.rid(), self.kind(), self.id())
     }
 
     /// Key in the local index. Repos keep rad-meta's plain RID key. Issues and
@@ -425,12 +425,30 @@ impl LocalIndex {
         Self::set_in_file_with(path, result, saved, &mut || {})
     }
 
+    /// Brings a saved repository's name, description and date up to date in
+    /// the file, the same careful way as `set_in_file`. Only those fields of
+    /// its entry change; nothing is written when none did or when it is not
+    /// saved. Returns the index as it is now.
+    pub fn refresh_in_file(path: &Path, rid: &str, fresh: &Fresh) -> Result<Self> {
+        Self::change_in_file(path, &mut |index| index.refresh(rid, fresh), &mut || {})
+    }
+
     /// `set_in_file`, calling `before_write` between reading the file and
     /// writing it, so tests can play another program writing meanwhile.
     fn set_in_file_with(
         path: &Path,
         result: &SearchResult,
         saved: bool,
+        before_write: &mut dyn FnMut(),
+    ) -> Result<Self> {
+        Self::change_in_file(path, &mut |index| index.set(result, saved), before_write)
+    }
+
+    /// Reads the file, applies `change` and writes it if anything changed,
+    /// starting over when another program wrote it meanwhile.
+    fn change_in_file(
+        path: &Path,
+        change: &mut dyn FnMut(&mut Self) -> bool,
         before_write: &mut dyn FnMut(),
     ) -> Result<Self> {
         for _ in 0..SAVE_ATTEMPTS {
@@ -442,7 +460,7 @@ impl LocalIndex {
                     backup = backup.display()
                 )),
             };
-            if !index.set(result, saved) {
+            if !change(&mut index) {
                 return Ok(index);
             }
             before_write();
@@ -509,6 +527,61 @@ impl LocalIndex {
         }
     }
 
+    /// The fields of a saved repository's entry that `fresh` would change,
+    /// with their new values. Empty when it is not a saved repository.
+    fn stale_fields(&self, rid: &str, fresh: &Fresh) -> Vec<(&'static str, serde_json::Value)> {
+        let Some(serde_json::Value::Object(entry)) = self.stored.get(rid) else {
+            return Vec::new();
+        };
+        if entry.get("type").and_then(serde_json::Value::as_str) != Some("repo") {
+            return Vec::new();
+        }
+        [
+            ("name", fresh.name.clone().map(serde_json::Value::from)),
+            (
+                "description",
+                fresh.description.clone().map(serde_json::Value::from),
+            ),
+            ("timestamp", fresh.updated.map(serde_json::Value::from)),
+        ]
+        .into_iter()
+        .filter_map(|(field, value)| Some((field, value?)))
+        .filter(|(field, value)| entry.get(*field) != Some(value))
+        .collect()
+    }
+
+    /// True when `refresh` would change anything.
+    pub fn is_stale(&self, rid: &str, fresh: &Fresh) -> bool {
+        !self.stale_fields(rid, fresh).is_empty()
+    }
+
+    /// Writes what a seed node now says about a saved repository into its
+    /// entry: the name, description and date it gave. Other fields, and
+    /// fields Radar doesn't know, stay as they are. Returns true when
+    /// anything changed.
+    pub fn refresh(&mut self, rid: &str, fresh: &Fresh) -> bool {
+        let changes = self.stale_fields(rid, fresh);
+        let Some(serde_json::Value::Object(entry)) = self.stored.get_mut(rid) else {
+            return false;
+        };
+        if changes.is_empty() {
+            return false;
+        }
+        for (field, value) in changes {
+            entry.insert(field.to_string(), value);
+        }
+        let value = serde_json::Value::Object(entry.clone());
+        match SearchResult::deserialize(&value) {
+            Ok(result) => {
+                self.entries.insert(rid.to_string(), result.shown());
+            }
+            Err(_) => {
+                self.entries.remove(rid);
+            }
+        }
+        true
+    }
+
     /// Saved entries, newest first. Entries with unsafe identifiers, and
     /// entries Radar can't read, stay in the file but are not listed.
     pub fn sorted(&self) -> Vec<SearchResult> {
@@ -524,6 +597,29 @@ impl LocalIndex {
                 .then_with(|| a.title().cmp(b.title()))
         });
         entries
+    }
+}
+
+/// What a seed node says about a repository now, for its saved entry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fresh {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub updated: Option<i64>,
+}
+
+impl Fresh {
+    pub fn of(detail: &RepoDetail) -> Self {
+        Fresh {
+            name: detail.name.clone(),
+            description: detail.description.clone(),
+            updated: detail.updated,
+        }
+    }
+
+    /// True when the node said something to write.
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none() && self.description.is_none() && self.updated.is_none()
     }
 }
 
@@ -979,6 +1075,20 @@ struct SeedProjectMeta {
     head: Option<String>,
     issues: Option<SeedOpenCount>,
     patches: Option<SeedOpenCount>,
+    /// When the head commit was made. Newer nodes send it, in milliseconds.
+    #[serde(default, rename = "lastCommit")]
+    last_commit: Option<serde_json::Value>,
+}
+
+/// A time from a seed node as seconds since 1970. Milliseconds, as
+/// `lastCommit` is sent, are told apart by their size.
+fn seconds_from(value: Option<&serde_json::Value>) -> Option<i64> {
+    let value = value?.as_f64()?;
+    if !value.is_finite() || value <= 0. {
+        return None;
+    }
+    let seconds = if value > 1e11 { value / 1000. } else { value };
+    Some(seconds as i64)
 }
 
 /// A repository as `/repos/search` returns it: flatter, and without counts.
@@ -1194,7 +1304,7 @@ pub struct Readme {
 }
 
 /// What the reading pane shows beyond the search result.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RepoDetail {
     /// The repository's name, so an issue or patch can say where it is from.
     pub name: Option<String>,
@@ -1208,6 +1318,13 @@ pub struct RepoDetail {
     /// Why the README could not be loaded, when the request failed. Only a
     /// 404 from the seed node means there is no README.
     pub readme_error: Option<String>,
+    /// The repository's description as the node has it now, for a saved
+    /// entry to catch up with, with `name`. `None` when the node gave none.
+    pub description: Option<String>,
+    /// When the head commit was made, in seconds, when the node says.
+    pub updated: Option<i64>,
+    /// Host name of the node that answered.
+    pub node: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1221,16 +1338,19 @@ struct SeedReadme {
 fn parse_repo_detail(json: &str) -> Result<RepoDetail> {
     let repo: SeedRepo =
         serde_json::from_str(json).context("Could not read the seed node's repository")?;
-    let (name, meta) = repo
-        .payloads
-        .project
-        .map(|project| {
-            let name = project.data.name.map(|name| shown_line(&name));
-            (non_blank(name), project.meta)
-        })
-        .unwrap_or_default();
+    let (data, meta) = match repo.payloads.project {
+        Some(project) => (Some(project.data), project.meta),
+        None => (None, SeedProjectMeta::default()),
+    };
+    let (name, description) = match data {
+        Some(data) => (data.name, data.description),
+        None => (None, None),
+    };
     Ok(RepoDetail {
-        name,
+        name: non_blank(name.map(|name| shown_line(&name))),
+        description: non_blank(description.map(|text| shown_text(&text))),
+        updated: seconds_from(meta.last_commit.as_ref()),
+        node: None,
         // An unsafe head is dropped, so no README request is built from it.
         head: meta.head.filter(|head| is_hex(head)),
         seeding: repo.seeding,
@@ -1317,6 +1437,7 @@ fn repo_detail_on(
             };
             (detail.readme, detail.readme_error) = readme_outcome(response);
         }
+        detail.node = Some(host_of(node));
         Attempt::Done(detail)
     })
 }
@@ -1348,19 +1469,39 @@ pub fn format_timestamp(ts: i64) -> String {
     }
 }
 
+/// Host name of the first seed node configured, for web links to a result
+/// no node has answered for yet.
+pub fn first_seed_host() -> String {
+    host_of(seed_urls().first().map_or("", String::as_str))
+}
+
+/// Which node a web link goes through: the one that answered for this
+/// repository, else the one that gave the results on screen, else the first
+/// configured one.
+pub fn link_node(
+    detail_node: Option<&str>,
+    results_node: Option<&str>,
+    first: impl FnOnce() -> String,
+) -> String {
+    detail_node
+        .or(results_node)
+        .filter(|node| !node.is_empty())
+        .map_or_else(first, str::to_string)
+}
+
 /// How app.radicle.xyz addresses a file of a repository: the repository's
 /// address, this, then the file's path. Taken from the site's own links; not
 /// checked against the live site by a test.
 const APP_FILE_PATH: &str = "/tree/";
 
-/// The web address under which a repository's files are, ending in `/`:
-/// `docs/guide.md` there is that file.
-pub fn app_files_url(rid: &str) -> String {
-    format!("{}{APP_FILE_PATH}", app_url(rid, Kind::Repo, None))
+/// The web address under which a repository's files are, through `node`,
+/// ending in `/`: `docs/guide.md` there is that file.
+pub fn app_files_url(node: &str, rid: &str) -> String {
+    format!("{}{APP_FILE_PATH}", app_url(node, rid, Kind::Repo, None))
 }
 
-pub fn app_url(rid: &str, kind: Kind, id: Option<&str>) -> String {
-    let base = format!("https://app.radicle.xyz/nodes/{DEFAULT_NODE}/{rid}");
+pub fn app_url(node: &str, rid: &str, kind: Kind, id: Option<&str>) -> String {
+    let base = format!("https://app.radicle.xyz/nodes/{node}/{rid}");
     match (kind, id) {
         (Kind::Issue, Some(id)) => format!("{base}/issues/{id}"),
         (Kind::Patch, Some(id)) => format!("{base}/patches/{id}"),
@@ -1392,17 +1533,57 @@ mod tests {
     #[test]
     fn builds_app_urls_per_kind() {
         let results = sample();
-        assert!(
-            results[0]
-                .url()
-                .ends_with("/rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5")
-        );
-        assert!(results[1].url().ends_with("/issues/abc123"));
-        assert!(results[2].url().ends_with("/patches/def456"));
         assert_eq!(
-            app_files_url("rad:z1"),
-            "https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z1/tree/"
+            results[0].url_on("rosa.radicle.xyz"),
+            "https://app.radicle.xyz/nodes/rosa.radicle.xyz/rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"
         );
+        assert!(
+            results[1]
+                .url_on("seed.example")
+                .ends_with("/nodes/seed.example/rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5/issues/abc123")
+        );
+        assert!(results[2].url_on("x").ends_with("/patches/def456"));
+        assert_eq!(
+            app_files_url("seed.example", "rad:z1"),
+            "https://app.radicle.xyz/nodes/seed.example/rad:z1/tree/"
+        );
+    }
+
+    #[test]
+    fn a_link_goes_through_the_node_that_answered() {
+        let first = || "iris.radicle.xyz".to_string();
+        assert_eq!(
+            link_node(Some("rosa.radicle.xyz"), Some("seed.example"), first),
+            "rosa.radicle.xyz"
+        );
+        assert_eq!(link_node(None, Some("seed.example"), first), "seed.example");
+        assert_eq!(link_node(None, None, first), "iris.radicle.xyz");
+        assert_eq!(link_node(Some(""), None, first), "iris.radicle.xyz");
+    }
+
+    #[test]
+    fn the_detail_carries_the_name_description_and_date_the_node_has() {
+        let detail = parse_repo_detail(
+            r#"{"payloads":{"xyz.radicle.project":{"data":{"name":"heartwood","description":"Protocol"},
+                "meta":{"head":"d7d3","lastCommit":1700000000000}}},"delegates":[],"rid":"rad:zwTx","seeding":5}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.name.as_deref(), Some("heartwood"));
+        assert_eq!(detail.description.as_deref(), Some("Protocol"));
+        assert_eq!(detail.updated, Some(1_700_000_000));
+        // Seconds are taken as they are; no date, or a blank text, is none.
+        let detail = parse_repo_detail(
+            r#"{"payloads":{"xyz.radicle.project":{"data":{"name":"x","description":" "},
+                "meta":{"lastCommit":1700000000}}},"delegates":[],"rid":"rad:zwTx"}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.updated, Some(1_700_000_000));
+        assert_eq!(detail.description, None);
+        let detail = parse_repo_detail(
+            r#"{"payloads":{"xyz.radicle.project":{"data":{"name":"x"},"meta":{"head":"d7d3"}}},"delegates":[],"rid":"rad:zwTx"}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.updated, None);
     }
 
     #[test]
@@ -1765,6 +1946,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(node, "https://b.example");
+        assert_eq!(detail.node.as_deref(), Some("b.example"));
         assert_eq!(detail.seeding, 5);
         assert_eq!(detail.readme.map(|r| r.content).as_deref(), Some("Hello"));
         assert_eq!(
@@ -2181,6 +2363,62 @@ mod tests {
         fs::remove_file(&path).unwrap();
         LocalIndex::set_in_file(&path, result, !view.contains(result)).unwrap();
         assert!(!LocalIndex::load_from(&path).unwrap().contains(result));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_refresh_changes_only_the_name_description_and_date_of_a_saved_repo() {
+        let dir = temp_dir("refresh");
+        let path = dir.join(INDEX_FILE);
+        let rid = "rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5";
+        fs::write(
+            &path,
+            format!(
+                r#"{{"entries":{{
+                    "{rid}":{{"type":"repo","rid":"{rid}","name":"old","description":"Old","seeding":3,"timestamp":1,"note":"kept"}},
+                    "{rid}/abc":{{"type":"issue","rid":"{rid}","id":"abc","title":"An issue"}},
+                    "odd":{{"type":"gist","id":1}}
+                }},"nodes":["kept"]}}"#
+            ),
+        )
+        .unwrap();
+        let fresh = Fresh {
+            name: Some("heartwood".into()),
+            description: Some("Protocol".into()),
+            updated: Some(1_700_000_000),
+        };
+        let index = LocalIndex::refresh_in_file(&path, rid, &fresh).unwrap();
+        assert_eq!(index.entries[rid].title(), "heartwood");
+        let file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &file["entries"][rid];
+        assert_eq!(entry["name"], "heartwood");
+        assert_eq!(entry["description"], "Protocol");
+        assert_eq!(entry["timestamp"], 1_700_000_000);
+        // What Radar doesn't own stays as it was.
+        assert_eq!(entry["seeding"], 3);
+        assert_eq!(entry["note"], "kept");
+        assert_eq!(file["entries"]["odd"]["type"], "gist");
+        assert_eq!(file["entries"][format!("{rid}/abc")]["title"], "An issue");
+        assert_eq!(file["nodes"][0], "kept");
+
+        // Nothing new, or a date the node didn't give, writes nothing.
+        let before = fs::read(&path).unwrap();
+        let same = Fresh {
+            updated: None,
+            ..fresh.clone()
+        };
+        LocalIndex::refresh_in_file(&path, rid, &same).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // A repository that isn't saved, or an issue's key, is left alone.
+        LocalIndex::refresh_in_file(&path, "rad:zOther", &fresh).unwrap();
+        LocalIndex::refresh_in_file(&path, &format!("{rid}/abc"), &fresh).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // A damaged file is never written over.
+        fs::write(&path, "{\"entries\": {").unwrap();
+        assert!(LocalIndex::refresh_in_file(&path, rid, &fresh).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"entries\": {");
         fs::remove_dir_all(dir).ok();
     }
 
