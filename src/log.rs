@@ -1,6 +1,7 @@
 // A small log of warnings and errors, so there is something to look at after
 // a problem: release builds on Windows have no console. Debug builds also
-// print to the terminal. Tests write nothing to disk.
+// print to the terminal. Tests write nothing to disk: they can read what
+// was logged with `captured`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,11 +22,27 @@ pub fn error(message: impl AsRef<str>) {
     if cfg!(debug_assertions) {
         eprintln!("{message}");
     }
+    #[cfg(test)]
+    if let Ok(mut lines) = CAPTURED.lock() {
+        lines.push(message.to_string());
+    }
     #[cfg(not(test))]
     if let Some(path) = path() {
         // Nothing sensible is left to do if the log itself can't be written.
         let _ = append(&path, message, MAX_BYTES);
     }
+}
+
+#[cfg(test)]
+static CAPTURED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Every message logged so far by any test in this process.
+#[cfg(test)]
+pub fn captured() -> Vec<String> {
+    CAPTURED
+        .lock()
+        .map(|lines| lines.clone())
+        .unwrap_or_default()
 }
 
 /// Seconds since 1970, then the message on one line.
@@ -61,6 +78,12 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 /// Adds one line to the log at `path`, moving a full log aside first.
 pub fn append(path: &Path, message: &str, max_bytes: u64) -> std::io::Result<()> {
+    append_with(path, message, "", max_bytes)
+}
+
+/// Adds one dated line, then `more` as it is (each of its lines should be
+/// indented), to the log at `path`, moving a full log aside first.
+pub fn append_with(path: &Path, message: &str, more: &str, max_bytes: u64) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -73,7 +96,7 @@ pub fn append(path: &Path, message: &str, max_bytes: u64) -> std::io::Result<()>
         .create(true)
         .append(true)
         .open(path)?
-        .write_all(line(message).as_bytes())
+        .write_all((line(message) + more).as_bytes())
 }
 
 #[cfg(test)]

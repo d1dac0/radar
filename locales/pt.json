@@ -21,6 +21,7 @@
   "index.damaged": "Não foi possível ler o seu índice salvo. Uma cópia está em {backup}",
   "index.not_overwritten": "Não foi possível ler o seu índice salvo {path}, então o Radar não vai sobrescrevê-lo. Uma cópia está em {backup}. Corrija o arquivo ou remova-o e salve novamente.",
   "index.busy": "O seu índice salvo mudou várias vezes enquanto o Radar o salvava. Tente novamente.",
+  "crash.last_time": "O Radar fechou inesperadamente da última vez. O que aconteceu está no registro: {log}",
   "copy.done": "Copiado: {what}",
   "copy.name": "Copiar {what}",
   "copy.describe": "{label}: {value}",

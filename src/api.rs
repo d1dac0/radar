@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const DEFAULT_BASE_URL: &str = "https://search.radicle.xyz";
 const DEFAULT_NODE: &str = "iris.radicle.xyz";
@@ -510,23 +509,7 @@ fn back_up_damaged(path: &Path, contents: &[u8]) -> Result<PathBuf> {
 
 // --- HTTP ---
 
-/// An unreachable host gives up after this long.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// A whole request, answer included, gives up after this long.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// One HTTP agent for every request, so connections are reused instead of
-/// paying a new TCP and TLS handshake each time.
-pub(crate) fn agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .user_agent(concat!("radar/", env!("CARGO_PKG_VERSION")))
-            .timeout_connect(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-    })
-}
+// Connections, proxies and certificates are in `net`.
 
 fn base_url() -> String {
     std::env::var("RADICLE_SEARCH_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
@@ -550,7 +533,9 @@ impl std::fmt::Display for SearchError {
     }
 }
 
-fn search_error(error: ureq::Error) -> SearchError {
+/// The failure in words that name the host and the kind of failure, never
+/// the address: that holds the search text, and this ends up in the log.
+fn search_error(host: &str, error: ureq::Error) -> SearchError {
     match error {
         ureq::Error::Status(code, _) if code >= 500 => {
             SearchError::Down(anyhow::anyhow!("The search API returned status {code}"))
@@ -558,9 +543,10 @@ fn search_error(error: ureq::Error) -> SearchError {
         ureq::Error::Status(code, _) => {
             SearchError::Failed(anyhow::anyhow!("The search API returned status {code}"))
         }
-        error => SearchError::Down(
-            anyhow::Error::new(error).context("Could not reach search.radicle.xyz"),
-        ),
+        error => SearchError::Down(anyhow::anyhow!(
+            "Could not reach {host}: {}",
+            crate::net::reason(&error)
+        )),
     }
 }
 
@@ -584,11 +570,15 @@ fn parse_results(json: &str) -> Result<Vec<SearchResult>> {
 
 /// Runs one query against the search API. Blocking: call it off the UI thread.
 pub fn query(query: &str) -> Result<Vec<SearchResult>, SearchError> {
-    let url = format!("{}/api/query?q={}", base_url(), urlencoding::encode(query));
-    let body = agent()
-        .get(&url)
+    query_at(&base_url(), query)
+}
+
+/// Runs one query against the search API at `base`. Blocking.
+pub(crate) fn query_at(base: &str, query: &str) -> Result<Vec<SearchResult>, SearchError> {
+    let url = format!("{base}/api/query?q={}", urlencoding::encode(query));
+    let body = crate::net::get(&url)
         .call()
-        .map_err(search_error)?
+        .map_err(|error| search_error(crate::net::host(base), error))?
         .into_string()
         .map_err(|error| {
             SearchError::Down(
@@ -705,12 +695,14 @@ pub fn seed_urls() -> Vec<String> {
     DEFAULT_SEEDS.iter().map(|seed| seed.to_string()).collect()
 }
 
-/// Host name of a seed address, for messages.
+/// Host name of a seed address, for messages: no scheme, path or query.
 pub fn host_of(url: &str) -> String {
     url.split("://")
         .last()
         .unwrap_or(url)
-        .trim_end_matches('/')
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
         .to_string()
 }
 
@@ -750,7 +742,8 @@ type Fetcher<'a> = &'a dyn Fn(&str, &str) -> Fetch;
 
 fn fetch_seed(base: &str, path: &str) -> Fetch {
     let host = host_of(base);
-    match agent().get(&format!("{base}/api/v1/{path}")).call() {
+    // The path can hold search words: errors name the host only.
+    match crate::net::get(&format!("{base}/api/v1/{path}")).call() {
         Ok(response) => match response.into_string() {
             Ok(body) => Fetch::Body(body),
             Err(error) => Fetch::Unavailable(
@@ -764,9 +757,10 @@ fn fetch_seed(base: &str, path: &str) -> Fetch {
         Err(ureq::Error::Status(code, _)) => Fetch::Refused(anyhow::anyhow!(
             "The seed node {host} returned status {code}"
         )),
-        Err(error) => Fetch::Unavailable(
-            anyhow::Error::new(error).context(format!("Could not reach the seed node {host}")),
-        ),
+        Err(error) => Fetch::Unavailable(anyhow::anyhow!(
+            "Could not reach the seed node {host}: {}",
+            crate::net::reason(&error)
+        )),
     }
 }
 
@@ -978,6 +972,16 @@ pub struct FallbackAnswer {
 /// Blocking: call it off the UI thread.
 pub fn seed_search(query: &str, cancel: &Cancel) -> Result<FallbackAnswer> {
     with_seeds(|nodes, fetch| seed_search_on(nodes, fetch, query, cancel))
+}
+
+/// `seed_search` over the nodes given, for tests.
+#[cfg(test)]
+pub(crate) fn seed_search_at(
+    nodes: &[String],
+    query: &str,
+    cancel: &Cancel,
+) -> Result<FallbackAnswer> {
+    seed_search_on(nodes, &fetch_seed, query, cancel).map(|(answer, _)| answer)
 }
 
 /// The first page of a node's repository list.
@@ -1374,11 +1378,6 @@ mod tests {
         assert!(error.unwrap().contains("503"));
         let (readme, error) = readme_outcome(Ok(Some("<html>".to_string())));
         assert!(readme.is_none() && error.is_some());
-    }
-
-    #[test]
-    fn every_request_shares_one_agent() {
-        assert!(std::ptr::eq(agent(), agent()));
     }
 
     #[test]
@@ -1963,13 +1962,55 @@ mod tests {
         assert!(parse_results("<html>").is_err());
     }
 
+    /// An address on this computer where nothing listens.
+    fn dead_base() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    #[test]
+    fn a_failed_search_names_the_host_but_not_the_search() {
+        let error = query_at(&dead_base(), "my private words").unwrap_err();
+        assert!(matches!(error, SearchError::Down(_)));
+        let text = error.to_string();
+        assert!(text.starts_with("Could not reach 127.0.0.1: "), "{text}");
+        assert!(!text.contains("private") && !text.contains("q="), "{text}");
+    }
+
+    #[test]
+    fn a_failed_seed_request_names_the_host_but_not_the_search() {
+        let base = dead_base();
+        let Fetch::Unavailable(error) = fetch_seed(&base, "repos/search?q=my+private+words") else {
+            panic!("a closed port is unavailable");
+        };
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with("Could not reach the seed node 127.0.0.1"),
+            "{text}"
+        );
+        assert!(!text.contains("private") && !text.contains("q="), "{text}");
+    }
+
     #[test]
     fn only_server_errors_and_transport_failures_mean_down() {
         let status = |code| ureq::Error::Status(code, ureq::Response::new(code, "x", "").unwrap());
-        assert!(matches!(search_error(status(503)), SearchError::Down(_)));
-        assert!(matches!(search_error(status(500)), SearchError::Down(_)));
-        assert!(matches!(search_error(status(400)), SearchError::Failed(_)));
-        assert!(matches!(search_error(status(429)), SearchError::Failed(_)));
+        let host = "search.radicle.xyz";
+        assert!(matches!(
+            search_error(host, status(503)),
+            SearchError::Down(_)
+        ));
+        assert!(matches!(
+            search_error(host, status(500)),
+            SearchError::Down(_)
+        ));
+        assert!(matches!(
+            search_error(host, status(400)),
+            SearchError::Failed(_)
+        ));
+        assert!(matches!(
+            search_error(host, status(429)),
+            SearchError::Failed(_)
+        ));
     }
 
     #[test]
