@@ -3480,15 +3480,23 @@ impl Control for Stateful<Div> {
             .role(role)
             .aria_label(name)
             .focus_visible(|mut style| {
-                style.box_shadow = Some(vec![gpui::BoxShadow {
-                    color: theme::accent(),
-                    offset: gpui::point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(2.),
-                    inset: false,
-                }]);
+                style.box_shadow = Some(vec![focus_ring()]);
                 style
             })
+    }
+}
+
+/// The ring around the control that has the keyboard. It is drawn inside
+/// the control, over its background: an outer shadow is painted as a filled
+/// box behind the control, which shows through any control without a
+/// background of its own and hides its label.
+fn focus_ring() -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color: theme::accent(),
+        offset: gpui::point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: true,
     }
 }
 
@@ -5054,6 +5062,15 @@ mod ui_tests {
             ));
         });
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_focus_ring_is_drawn_inside_the_control() {
+        // An outer ring fills the whole control when it has no background.
+        let ring = focus_ring();
+        assert!(ring.inset);
+        assert_eq!(ring.blur_radius, px(0.));
+        assert_eq!(ring.spread_radius, px(2.));
     }
 
     #[gpui::test]
