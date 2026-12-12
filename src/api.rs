@@ -1196,6 +1196,8 @@ pub struct Readme {
 /// What the reading pane shows beyond the search result.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RepoDetail {
+    /// The repository's name, so an issue or patch can say where it is from.
+    pub name: Option<String>,
     pub head: Option<String>,
     pub seeding: u32,
     pub open_issues: u32,
@@ -1219,12 +1221,16 @@ struct SeedReadme {
 fn parse_repo_detail(json: &str) -> Result<RepoDetail> {
     let repo: SeedRepo =
         serde_json::from_str(json).context("Could not read the seed node's repository")?;
-    let meta = repo
+    let (name, meta) = repo
         .payloads
         .project
-        .map(|project| project.meta)
+        .map(|project| {
+            let name = project.data.name.map(|name| shown_line(&name));
+            (non_blank(name), project.meta)
+        })
         .unwrap_or_default();
     Ok(RepoDetail {
+        name,
         // An unsafe head is dropped, so no README request is built from it.
         head: meta.head.filter(|head| is_hex(head)),
         seeding: repo.seeding,
@@ -1477,6 +1483,11 @@ mod tests {
         .unwrap();
         assert_eq!(detail.delegates[0].alias.as_deref(), Some("liw "));
         assert_eq!(detail.delegates[0].did, "did:key:z6Mkg");
+        let named = parse_repo_detail(
+            r#"{"rid":"rad:zwTx","payloads":{"xyz.radicle.project":{"data":{"name":"heart\u202Ewood"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(named.name.as_deref(), Some("heartwood"));
         let readme =
             parse_readme(r##"{"binary":false,"name":"READ\u202EME.md","content":"# Hi"}"##)
                 .unwrap()
@@ -1539,6 +1550,7 @@ mod tests {
             (40, 77, 2)
         );
         assert_eq!(detail.head.as_deref(), Some("d7d3"));
+        assert_eq!(detail.name.as_deref(), Some("radicle-ci-broker"));
         assert_eq!(detail.delegates[0].alias.as_deref(), Some("liw"));
         assert_eq!(detail.delegates[1].alias, None);
     }
