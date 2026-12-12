@@ -1,5 +1,11 @@
 {
   "search.placeholder": "搜索 Radicle",
+  "search.filter_saved": "筛选已保存",
+  "search.filter_latest_repos": "筛选最新仓库",
+  "search.filter_latest_issues": "筛选最新议题",
+  "search.filter_latest_patches": "筛选最新补丁",
+  "search.clear": "清除搜索",
+  "search.clear_filter": "清除筛选",
   "clone.picker_prompt": "克隆到这里",
   "clone.running": "正在克隆…",
   "clone.done": "已克隆到 {path}",
@@ -82,6 +88,7 @@
   "idle.heading": "搜索 Radicle 网络",
   "idle.text": "查找仓库、议题和补丁，无需克隆任何内容。",
   "idle.browse": "浏览最新仓库",
+  "idle.suggestion": "搜索 {query}",
   "welcome.title": "欢迎使用 Radar",
   "welcome.text": "Radicle 是一个点对点的代码网络。仓库、议题和补丁存放在为它们做种的电脑上，没有中心网站。Radar 搜索这个网络，让你无需安装其他软件就能阅读和保存找到的内容。",
   "welcome.dismiss": "知道了",
@@ -128,5 +135,6 @@
   "link.confirm": "文字显示的是 {shown}\n链接实际打开 {url}",
   "link.disguised": "这个链接打开的是 {real}，不是 {shown}",
   "language.name": "语言：{language}",
-  "language.menu": "语言"
+  "language.menu": "语言",
+  "pane.reading": "阅读窗格"
 }

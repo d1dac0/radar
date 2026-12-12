@@ -25,6 +25,20 @@ The tree before the fixes held 24 elements: the window, buttons and tabs. It had
 | Names that sound alike | #116 | "Latest repos" and so on in the sidebar; "Copy RID"; each delegate's copy button names the delegate; each copy button's description is the value it copies |
 | Status messages, errors and toasts were silent | #117 | The list header is a status ("Results for "sample": 12 results", "Searching…"); empty states and the fallback notice are statuses; search errors, README failures and toasts are alerts |
 
+## Keyboard
+
+Added in #128, and covered by window tests:
+
+- Page Up, Page Down, Home, End and Space scroll the reading pane. The pane is a tab stop named "Reading pane". Space scrolls only when the pane, the results list or nothing in particular has the keyboard: in the search box it types a space, and on a button it presses the button. In the search box Home and End move the cursor; Page Up and Page Down still scroll the pane.
+- The start screen's suggestions are buttons ("Search for heartwood"): Tab reaches them, Enter or Space starts the search and puts the keyboard in the search box.
+- Esc in the search box clears it. A clear button (×) sits in the box while it has text.
+- The language list closes with Esc, which gives the keyboard back to the language button, and when focus moves out of the list. Opened with Enter, the list takes the keyboard on the language in use, and Up and Down move between the languages.
+
+What the keyboard still can't do:
+
+- **Follow a link inside a README or a description.** Links open with a click only; they are not tab stops.
+- **Select or copy the reading pane's text.** Its blocks of text are not tab stops, so Ctrl A and Ctrl C work in one only after a click. The pane's copy buttons (RID, link, clone command, commit, delegates) do work from the keyboard.
+
 ## Known limits
 
 - **Up and Down from the search box.** The selection moves, but screen readers don't announce it, because the keyboard is still in the search box. Press Tab to move to the results list; there, Up and Down announce each result.
