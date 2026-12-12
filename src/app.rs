@@ -5155,6 +5155,162 @@ mod ui_tests {
     }
 
     #[gpui::test]
+    fn a_plain_text_readme_draws_only_the_parts_in_view(cx: &mut TestAppContext) {
+        let (view, cx) = open(
+            "alpha",
+            with_readme_named("README", markdown::bench::big_plain_readme()),
+            cx,
+        );
+        let (drawn, parts) = view.read_with(cx, |this, cx| {
+            let document = readme_document(this).read(cx);
+            // One block of text, in parts that draw as one.
+            assert!(document.blocks().len() > 40, "{}", document.blocks().len());
+            assert!(
+                document
+                    .blocks()
+                    .iter()
+                    .all(|block| matches!(block, markdown::Block::Code(_)))
+            );
+            let seams = document.seams();
+            assert!(!seams[0].joins_previous && seams[0].joins_next);
+            assert!(!seams[seams.len() - 1].joins_next);
+            (document.drawn(), document.blocks().len())
+        });
+        assert_eq!(drawn.start, 0);
+        assert!(drawn.len() < 10, "{drawn:?} of {parts}");
+
+        let readme = cx.debug_bounds("readme").unwrap();
+        for _ in 0..5 {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: gpui::point(readme.center().x, px(400.)),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-4000.))),
+                ..Default::default()
+            });
+            settle(cx);
+        }
+        let drawn = view.read_with(cx, |this, cx| readme_document(this).read(cx).drawn());
+        assert!(drawn.start > 0, "{drawn:?}");
+        assert!(drawn.len() < 10, "{drawn:?}");
+    }
+
+    #[gpui::test]
+    fn the_readme_kept_in_memory_is_cut_to_what_is_shown(cx: &mut TestAppContext) {
+        let content = "é".repeat(600_000);
+        let (view, cx) = open("alpha", with_readme_named("README", content), cx);
+        view.read_with(cx, |this, cx| {
+            let rid = this.selected_result().unwrap().rid().to_string();
+            let Some(DetailState::Ready(detail)) = this.details.get(&rid) else {
+                panic!("the detail did not load");
+            };
+            let kept = &detail.readme.as_ref().unwrap().content;
+            assert!(kept.len() > README_LIMIT && kept.len() <= README_LIMIT + 4);
+            // And the pane still says the README goes on.
+            let document = readme_document(this).read(cx);
+            let Some(markdown::Block::Paragraph(note)) = document.blocks().last() else {
+                panic!("no note at the end");
+            };
+            assert!(t!("readme.too_long").contains(&note.text), "{}", note.text);
+        });
+    }
+
+    #[gpui::test]
+    fn a_long_description_is_cut_and_drawn_by_view(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        // 60,000 characters in paragraphs, as a long issue body might be.
+        let paragraph = format!("{}\n\n", "ü word ".repeat(3));
+        let description = paragraph.repeat(60_000 / paragraph.chars().count() + 1);
+        backend.search = Arc::new(move |_| {
+            let mut result = repo("alpha");
+            if let SearchResult::Repo(repo) = &mut result {
+                repo.description = Some(description.clone());
+            }
+            Ok(vec![result])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        view.read_with(cx, |this, cx| {
+            let (_, _, kept) = this.detail_key.as_ref().unwrap();
+            assert_eq!(kept.chars().count(), DESCRIPTION_LIMIT);
+            let Some(markdown::Node::Document(document)) = this.detail_body.first() else {
+                panic!("the description is not a document");
+            };
+            let document = document.read(cx);
+            let Some(markdown::Block::Paragraph(note)) = document.blocks().last() else {
+                panic!("no note at the end");
+            };
+            assert!(
+                t!("detail.description_too_long").contains(&note.text),
+                "{}",
+                note.text
+            );
+            // Only the paragraphs near the view are drawn.
+            assert!(document.drawn().len() < document.blocks().len() / 4);
+        });
+
+        // A redraw with the same selection builds nothing again.
+        let before = view.read_with(cx, |this, _| match this.detail_body.first() {
+            Some(markdown::Node::Document(document)) => document.entity_id(),
+            _ => unreachable!(),
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let after = view.read_with(cx, |this, _| match this.detail_body.first() {
+            Some(markdown::Node::Document(document)) => document.entity_id(),
+            _ => unreachable!(),
+        });
+        assert_eq!(before, after);
+    }
+
+    #[gpui::test]
+    fn saving_marks_at_once_and_writes_off_the_interface_thread(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let index_path = backend.index_path.clone();
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| {
+            this.toggle_saved(cx);
+            // The mark is on before the file is written.
+            assert!(this.saved.contains(&repo("alpha")));
+            assert!(!index_path.exists());
+        });
+        cx.run_until_parked();
+        assert!(
+            LocalIndex::load_from(&index_path)
+                .unwrap()
+                .contains(&repo("alpha"))
+        );
+
+        // Two quick changes are written in order: the last one wins.
+        view.update(cx, |this, cx| {
+            this.toggle_saved(cx);
+            this.toggle_saved(cx);
+            assert!(this.saved.contains(&repo("alpha")));
+        });
+        cx.run_until_parked();
+        assert!(
+            LocalIndex::load_from(&index_path)
+                .unwrap()
+                .contains(&repo("alpha"))
+        );
+        view.read_with(cx, |this, _| assert!(this.saved.contains(&repo("alpha"))));
+        std::fs::remove_file(index_path).ok();
+    }
+
+    #[gpui::test]
+    fn turning_the_update_check_off_writes_off_the_interface_thread(cx: &mut TestAppContext) {
+        let backend = backend(&Arc::new(AtomicBool::new(true)));
+        let path = backend.updates_path.clone().unwrap();
+        let (view, cx) = open("", backend, cx);
+        let written = || std::fs::read_to_string(&path).unwrap_or_default();
+        let before = written();
+        view.update(cx, |this, cx| {
+            this.turn_off_update_check(cx);
+            assert_eq!(written(), before);
+        });
+        cx.run_until_parked();
+        assert!(updates::UpdateState::load(&path).disabled);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[gpui::test]
     fn links_in_the_readme_still_open(cx: &mut TestAppContext) {
         let (_, cx) = open(
             "alpha",
@@ -5755,160 +5911,5 @@ mod ui_tests {
             .advance_clock(INDEX_WARNING_TIME + Duration::from_millis(50));
         cx.run_until_parked();
         assert!(view.read_with(cx, |this, _| this.toast.is_none()));
-    }
-    #[gpui::test]
-    fn a_plain_text_readme_draws_only_the_parts_in_view(cx: &mut TestAppContext) {
-        let (view, cx) = open(
-            "alpha",
-            with_readme_named("README", markdown::bench::big_plain_readme()),
-            cx,
-        );
-        let (drawn, parts) = view.read_with(cx, |this, cx| {
-            let document = readme_document(this).read(cx);
-            // One block of text, in parts that draw as one.
-            assert!(document.blocks().len() > 40, "{}", document.blocks().len());
-            assert!(
-                document
-                    .blocks()
-                    .iter()
-                    .all(|block| matches!(block, markdown::Block::Code(_)))
-            );
-            let seams = document.seams();
-            assert!(!seams[0].joins_previous && seams[0].joins_next);
-            assert!(!seams[seams.len() - 1].joins_next);
-            (document.drawn(), document.blocks().len())
-        });
-        assert_eq!(drawn.start, 0);
-        assert!(drawn.len() < 10, "{drawn:?} of {parts}");
-
-        let readme = cx.debug_bounds("readme").unwrap();
-        for _ in 0..5 {
-            cx.simulate_event(gpui::ScrollEvent {
-                position: gpui::point(readme.center().x, px(400.)),
-                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-4000.))),
-                ..Default::default()
-            });
-            settle(cx);
-        }
-        let drawn = view.read_with(cx, |this, cx| readme_document(this).read(cx).drawn());
-        assert!(drawn.start > 0, "{drawn:?}");
-        assert!(drawn.len() < 10, "{drawn:?}");
-    }
-
-    #[gpui::test]
-    fn the_readme_kept_in_memory_is_cut_to_what_is_shown(cx: &mut TestAppContext) {
-        let content = "é".repeat(600_000);
-        let (view, cx) = open("alpha", with_readme_named("README", content), cx);
-        view.read_with(cx, |this, cx| {
-            let rid = this.selected_result().unwrap().rid().to_string();
-            let Some(DetailState::Ready(detail)) = this.details.get(&rid) else {
-                panic!("the detail did not load");
-            };
-            let kept = &detail.readme.as_ref().unwrap().content;
-            assert!(kept.len() > README_LIMIT && kept.len() <= README_LIMIT + 4);
-            // And the pane still says the README goes on.
-            let document = readme_document(this).read(cx);
-            let Some(markdown::Block::Paragraph(note)) = document.blocks().last() else {
-                panic!("no note at the end");
-            };
-            assert!(t!("readme.too_long").contains(&note.text), "{}", note.text);
-        });
-    }
-
-    #[gpui::test]
-    fn a_long_description_is_cut_and_drawn_by_view(cx: &mut TestAppContext) {
-        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
-        // 60,000 characters in paragraphs, as a long issue body might be.
-        let paragraph = format!("{}\n\n", "ü word ".repeat(3));
-        let description = paragraph.repeat(60_000 / paragraph.chars().count() + 1);
-        backend.search = Arc::new(move |_| {
-            let mut result = repo("alpha");
-            if let SearchResult::Repo(repo) = &mut result {
-                repo.description = Some(description.clone());
-            }
-            Ok(vec![result])
-        });
-        let (view, cx) = open("alpha", backend, cx);
-        view.read_with(cx, |this, cx| {
-            let (_, _, kept) = this.detail_key.as_ref().unwrap();
-            assert_eq!(kept.chars().count(), DESCRIPTION_LIMIT);
-            let Some(markdown::Node::Document(document)) = this.detail_body.first() else {
-                panic!("the description is not a document");
-            };
-            let document = document.read(cx);
-            let Some(markdown::Block::Paragraph(note)) = document.blocks().last() else {
-                panic!("no note at the end");
-            };
-            assert!(
-                t!("detail.description_too_long").contains(&note.text),
-                "{}",
-                note.text
-            );
-            // Only the paragraphs near the view are drawn.
-            assert!(document.drawn().len() < document.blocks().len() / 4);
-        });
-
-        // A redraw with the same selection builds nothing again.
-        let before = view.read_with(cx, |this, _| match this.detail_body.first() {
-            Some(markdown::Node::Document(document)) => document.entity_id(),
-            _ => unreachable!(),
-        });
-        cx.update(|window, _| window.refresh());
-        cx.run_until_parked();
-        let after = view.read_with(cx, |this, _| match this.detail_body.first() {
-            Some(markdown::Node::Document(document)) => document.entity_id(),
-            _ => unreachable!(),
-        });
-        assert_eq!(before, after);
-    }
-
-    #[gpui::test]
-    fn saving_marks_at_once_and_writes_off_the_interface_thread(cx: &mut TestAppContext) {
-        let backend = backend(&Arc::new(AtomicBool::new(true)));
-        let index_path = backend.index_path.clone();
-        let (view, cx) = open("alpha", backend, cx);
-        view.update(cx, |this, cx| {
-            this.toggle_saved(cx);
-            // The mark is on before the file is written.
-            assert!(this.saved.contains(&repo("alpha")));
-            assert!(!index_path.exists());
-        });
-        cx.run_until_parked();
-        assert!(
-            LocalIndex::load_from(&index_path)
-                .unwrap()
-                .contains(&repo("alpha"))
-        );
-
-        // Two quick changes are written in order: the last one wins.
-        view.update(cx, |this, cx| {
-            this.toggle_saved(cx);
-            this.toggle_saved(cx);
-            assert!(this.saved.contains(&repo("alpha")));
-        });
-        cx.run_until_parked();
-        assert!(
-            LocalIndex::load_from(&index_path)
-                .unwrap()
-                .contains(&repo("alpha"))
-        );
-        view.read_with(cx, |this, _| assert!(this.saved.contains(&repo("alpha"))));
-        std::fs::remove_file(index_path).ok();
-    }
-
-    #[gpui::test]
-    fn turning_the_update_check_off_writes_off_the_interface_thread(cx: &mut TestAppContext) {
-        let backend = backend(&Arc::new(AtomicBool::new(true)));
-        let path = backend.updates_path.clone().unwrap();
-        let (view, cx) = open("", backend, cx);
-        let written = || std::fs::read_to_string(&path).unwrap_or_default();
-        let before = written();
-        view.update(cx, |this, cx| {
-            this.turn_off_update_check(cx);
-            assert_eq!(written(), before);
-        });
-        cx.run_until_parked();
-        assert!(updates::UpdateState::load(&path).disabled);
-        std::fs::remove_file(path).ok();
     }
 }
