@@ -9421,7 +9421,7 @@ mod ui_tests {
         view.read_with(cx, |this, _| {
             assert_eq!(
                 this.selected_link().as_deref(),
-                Some("https://app.radicle.xyz/nodes/seed.example/rad:zmiddle")
+                Some("https://radicle.network/nodes/seed.example/rad:zmiddle")
             )
         });
         click("nav-featured", cx);
@@ -9999,12 +9999,12 @@ mod ui_tests {
             cx.read_from_clipboard()
                 .and_then(|item| item.text())
                 .as_deref(),
-            Some("https://app.radicle.xyz/nodes/rosa.example/rad:zalpha")
+            Some("https://radicle.network/nodes/rosa.example/rad:zalpha")
         );
         cx.simulate_keystrokes(&command("o"));
         assert_eq!(
             cx.opened_url().as_deref(),
-            Some("https://app.radicle.xyz/nodes/rosa.example/rad:zalpha")
+            Some("https://radicle.network/nodes/rosa.example/rad:zalpha")
         );
 
         // Results from a seed node, before their detail is in, go through it.
@@ -10021,7 +10021,7 @@ mod ui_tests {
             cx.read_from_clipboard()
                 .and_then(|item| item.text())
                 .as_deref(),
-            Some("https://app.radicle.xyz/nodes/seed.example/rad:zseeded")
+            Some("https://radicle.network/nodes/seed.example/rad:zseeded")
         );
     }
 
@@ -10246,7 +10246,7 @@ mod ui_tests {
         );
         assert_eq!(
             cx.opened_url().as_deref(),
-            Some("https://app.radicle.xyz/nodes/seed.example/rad:zalpha/tree/docs/guide.md")
+            Some("https://radicle.network/nodes/seed.example/rad:zalpha/tree/docs/guide.md")
         );
     }
 

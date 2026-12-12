@@ -1377,7 +1377,7 @@ mod tests {
 
     #[test]
     fn relative_links_and_pictures_open_the_file_in_the_repository() {
-        let root = "https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z1/tree/";
+        let root = "https://radicle.network/nodes/iris.radicle.network/rad:z1/tree/";
         let base = LinkBase {
             root: root.to_string(),
             dir: Vec::new(),
