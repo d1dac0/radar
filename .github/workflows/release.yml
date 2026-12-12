@@ -1,6 +1,6 @@
 name: Release
 
-# Pushing a tag such as v0.2.0 checks that it matches the version in
+# Pushing a tag such as v0.2.1 checks that it matches the version in
 # Cargo.toml and is on main, runs the tests, builds Radar for Windows (x64),
 # macOS (Apple silicon and Intel) and Linux (x64 and Arm), starts each built
 # program once, and attaches the files, their SHA256SUMS and a build

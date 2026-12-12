@@ -44,7 +44,7 @@ If you use Radicle:
 
 ## Download
 
-Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest). The latest release is 0.2.0.
+Get the latest build from the [releases page](https://github.com/d1dac0/radar/releases/latest). The latest release is 0.2.1.
 
 | System | File | Then |
 | --- | --- | --- |
