@@ -706,23 +706,57 @@ pub fn host_of(url: &str) -> String {
         .to_string()
 }
 
-/// The node that answered last, so the next request starts there.
-static LAST_GOOD_SEED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// How long a node that failed (unreachable, a server error, a rate limit)
+/// is asked only after the others.
+pub const SEED_REST: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-/// Host name of the seed node in use: the one that answered last, or the
-/// first in the list.
-pub fn seed_host() -> String {
-    let last = LAST_GOOD_SEED.lock().ok().and_then(|last| last.clone());
-    host_of(&last.unwrap_or_else(|| seed_urls().remove(0)))
+/// Which seed nodes failed lately, and when. A node that answers, or that
+/// only lacks one repository, is not in here.
+#[derive(Default)]
+struct SeedHealth {
+    failed: std::collections::HashMap<String, std::time::Instant>,
 }
 
-/// The nodes in the order to try them: the last one that answered first.
-fn ordered(mut nodes: Vec<String>, preferred: Option<&str>) -> Vec<String> {
-    if let Some(at) = preferred.and_then(|p| nodes.iter().position(|node| node == p)) {
-        let node = nodes.remove(at);
-        nodes.insert(0, node);
+impl SeedHealth {
+    /// The nodes in the order to try them: the configured order, with nodes
+    /// that failed in the last `SEED_REST` moved to the end. They are still
+    /// asked when every other node fails.
+    fn order(&self, nodes: Vec<String>, now: std::time::Instant) -> Vec<String> {
+        let resting = |node: &String| {
+            self.failed
+                .get(node)
+                .is_some_and(|at| now.saturating_duration_since(*at) < SEED_REST)
+        };
+        let (resting, ready): (Vec<String>, Vec<String>) = nodes.into_iter().partition(resting);
+        ready.into_iter().chain(resting).collect()
     }
-    nodes
+
+    /// Records what one request to `node` came to.
+    fn record(&mut self, node: &str, fetch: &Fetch, now: std::time::Instant) {
+        match fetch {
+            Fetch::Unavailable(_) => {
+                self.failed.insert(node.to_string(), now);
+            }
+            // It answered, even if only to say it lacks this repository.
+            Fetch::Body(_) | Fetch::NotFound | Fetch::Refused(_) => {
+                self.failed.remove(node);
+            }
+        }
+    }
+}
+
+static SEED_HEALTH: std::sync::LazyLock<std::sync::Mutex<SeedHealth>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Host name of the seed node to be asked first: the first configured one
+/// that has not failed lately.
+pub fn seed_host() -> String {
+    let nodes = seed_urls();
+    let ordered = match SEED_HEALTH.lock() {
+        Ok(health) => health.order(nodes, std::time::Instant::now()),
+        Err(_) => nodes,
+    };
+    host_of(ordered.first().map_or("", String::as_str))
 }
 
 /// What one request to one seed node came to.
@@ -796,16 +830,39 @@ fn first_answer<T>(
     }
 }
 
-/// Runs `job` over the configured nodes, starting with the last one that
-/// answered, and remembers which one answered this time.
+/// Runs `job` over the configured nodes, in their order but with the ones
+/// that failed lately last, and notes which nodes fail this time.
 fn with_seeds<T>(job: impl FnOnce(&[String], Fetcher) -> Result<(T, String)>) -> Result<T> {
-    let preferred = LAST_GOOD_SEED.lock().ok().and_then(|last| last.clone());
-    let nodes = ordered(seed_urls(), preferred.as_deref());
-    let (value, node) = job(&nodes, &fetch_seed)?;
-    if let Ok(mut last) = LAST_GOOD_SEED.lock() {
-        *last = Some(node);
-    }
-    Ok(value)
+    with_seeds_at(
+        &SEED_HEALTH,
+        seed_urls(),
+        &fetch_seed,
+        &std::time::Instant::now,
+        job,
+    )
+}
+
+/// `with_seeds` with the health record, the nodes, the fetcher and the clock
+/// passed in, so tests need neither the network nor real time.
+fn with_seeds_at<T>(
+    health: &std::sync::Mutex<SeedHealth>,
+    nodes: Vec<String>,
+    fetch: Fetcher,
+    now: &dyn Fn() -> std::time::Instant,
+    job: impl FnOnce(&[String], Fetcher) -> Result<(T, String)>,
+) -> Result<T> {
+    let nodes = match health.lock() {
+        Ok(health) => health.order(nodes, now()),
+        Err(_) => nodes,
+    };
+    let noting = |node: &str, path: &str| {
+        let answer = fetch(node, path);
+        if let Ok(mut health) = health.lock() {
+            health.record(node, &answer, now());
+        }
+        answer
+    };
+    job(&nodes, &noting).map(|(value, _)| value)
 }
 
 #[derive(Deserialize)]
@@ -1597,12 +1654,111 @@ mod tests {
         assert_eq!(fake.asked(), ["https://a.example repos/rad:zwTx"]);
     }
 
+    /// Runs one seed search through `with_seeds_at` at the time `now`.
+    fn search_at(
+        health: &std::sync::Mutex<SeedHealth>,
+        fake: &FakeSeeds,
+        now: std::time::Instant,
+    ) -> Result<FallbackAnswer> {
+        with_seeds_at(
+            health,
+            nodes(),
+            &|n, p| fake.fetch(n, p),
+            &|| now,
+            |nodes, fetch| seed_search_on(nodes, fetch, "heartwood", &Cancel::default()),
+        )
+    }
+
     #[test]
-    fn the_last_node_that_answered_is_tried_first() {
-        let order = ordered(nodes(), Some("https://b.example"));
-        assert_eq!(order, ["https://b.example", "https://a.example"]);
-        assert_eq!(ordered(nodes(), Some("https://gone.example")), nodes());
-        assert_eq!(ordered(nodes(), None), nodes());
+    fn a_node_without_one_repository_keeps_its_place() {
+        fn repo_body() -> Fetch {
+            Fetch::Body(
+                r#"{"payloads":{"xyz.radicle.project":{"data":{"name":"x"},"meta":{}}},"delegates":[],"rid":"rad:zwTx","seeding":5}"#
+                    .to_string(),
+            )
+        }
+        let health = std::sync::Mutex::new(SeedHealth::default());
+        let start = std::time::Instant::now();
+        // a.example lacks this repository (404); b.example has it.
+        let fake = FakeSeeds::new(vec![
+            ("https://a.example", "repos/search", search_body),
+            ("https://b.example", "repos/search", search_body),
+            ("https://b.example", "repos/rad:zwTx", repo_body),
+        ]);
+        let detail = with_seeds_at(
+            &health,
+            nodes(),
+            &|n, p| fake.fetch(n, p),
+            &|| start,
+            |nodes, fetch| repo_detail_on(nodes, fetch, "rad:zwTx", &Cancel::default()),
+        )
+        .unwrap();
+        assert_eq!(detail.seeding, 5);
+
+        // The next search still goes to a.example first.
+        let answer = search_at(&health, &fake, start).unwrap();
+        assert_eq!(answer.node, "a.example");
+        assert!(
+            fake.asked()
+                .last()
+                .unwrap()
+                .starts_with("https://a.example")
+        );
+    }
+
+    #[test]
+    fn a_failed_node_rests_then_returns_to_its_place() {
+        let health = std::sync::Mutex::new(SeedHealth::default());
+        let start = std::time::Instant::now();
+        let a_up = std::sync::atomic::AtomicBool::new(false);
+        let asked = std::sync::Mutex::new(Vec::new());
+        let fetch = |node: &str, _: &str| {
+            asked.lock().unwrap().push(node.to_string());
+            if node == "https://b.example" || a_up.load(std::sync::atomic::Ordering::SeqCst) {
+                search_body()
+            } else {
+                down()
+            }
+        };
+        let search = |now| {
+            asked.lock().unwrap().clear();
+            let answer = with_seeds_at(&health, nodes(), &fetch, &|| now, |nodes, fetch| {
+                seed_search_on(nodes, fetch, "heartwood", &Cancel::default())
+            })
+            .unwrap();
+            (answer.node, asked.lock().unwrap().clone())
+        };
+
+        // a.example is down: b.example answers.
+        let (node, asked_now) = search(start);
+        assert_eq!(node, "b.example");
+        assert_eq!(asked_now, ["https://a.example", "https://b.example"]);
+
+        // For a few minutes a.example is not asked first. It is back up, but
+        // that is only found out once its rest is over.
+        a_up.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (node, asked_now) = search(start + std::time::Duration::from_secs(60));
+        assert_eq!(node, "b.example");
+        assert_eq!(asked_now, ["https://b.example"]);
+
+        // After the rest it is asked first again, in its configured place.
+        let (node, asked_now) = search(start + SEED_REST + std::time::Duration::from_secs(1));
+        assert_eq!(node, "a.example");
+        assert_eq!(asked_now, ["https://a.example"]);
+    }
+
+    #[test]
+    fn a_resting_node_is_still_asked_when_every_other_fails() {
+        let mut health = SeedHealth::default();
+        let start = std::time::Instant::now();
+        health.record("https://a.example", &down(), start);
+        assert_eq!(
+            health.order(nodes(), start),
+            ["https://b.example", "https://a.example"]
+        );
+        // A node that only lacked a repository is not moved.
+        health.record("https://a.example", &Fetch::NotFound, start);
+        assert_eq!(health.order(nodes(), start), nodes());
     }
 
     #[test]
