@@ -10,7 +10,7 @@ categories = ["gui"]
 
 [dependencies]
 anyhow = "1.0"
-dirs = "6.0"
+dirs = "7.0"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
 pulldown-cmark = { version = "0.13", default-features = false }
