@@ -16,7 +16,7 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - Filter results by type: repos, issues or patches.
 - Browse the latest repos, issues and patches.
 - Read a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
-- Read the README of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, and links open in the browser.
+- Read the README of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, one block at a time, and links open in the browser. A very long code block, list or table, or a README that isn't Markdown, is drawn in parts of 100 lines, or 50 items or rows, so a selection there reaches one part at a time. A README is cut at 400,000 characters and a description at 20,000, with a note.
 - Copy the RID, the web link or the `rad clone` command with one click.
 - Open any result on app.radicle.xyz.
 - Select and copy any text in the reading pane. Web addresses in it open in the browser.
@@ -155,13 +155,13 @@ Once a day Radar asks GitHub for the latest release: one request to `api.github.
 
 search.radicle.xyz is the only search service for Radicle. If it does not answer, Radar falls back to a seed node:
 
-- It tries the seed nodes in order. If one is unreachable, overloaded or doesn't have the repository you opened, the next one answers, and Radar starts with the one that answered last time. The notice names the node that answered.
+- It tries the seed nodes in order. If one is unreachable, overloaded or doesn't have the repository you opened, the next one answers. A node that was unreachable or overloaded is asked last for the next five minutes, then goes back to its place in the list; a node that only lacks one repository keeps its place. The notice names the node that answered.
 - A node too old to search is still used: Radar filters the first page of its repository list.
 - It sends your search to the node, which usually answers with the matching repositories in about a second. Nothing is downloaded ahead of time.
 - The node matches on repository names, so it finds fewer results than the search service does.
 - A notice above the results says so. It shrinks to one line after eight seconds, and you can hide it.
 - The fallback covers repositories only, so the Issues and Patches tabs and the Latest issues and Latest patches views are hidden until search is back.
-- Radar goes back to the search service by itself after two minutes, or when you click **Try search again**.
+- While the service is down, every search goes straight to the seed nodes, so none waits for the service. Radar asks the service again in the background after 2 minutes, then 4, 8 and 16, and every 16 minutes after that. When it answers, Radar goes back to it by itself and asks again for the results on screen. **Try search again** asks it at once.
 
 The screenshot at the top of this page shows the fallback at work. Saved results work offline either way.
 

@@ -118,6 +118,7 @@
   "readme.failed": "Could not load the README.",
   "readme.failed_spoken": "Could not load the README. {reason}",
   "readme.too_long": "*This README is very long. Open the repository to read the rest.*",
+  "detail.description_too_long": "*This description is very long. Open it on the web to read the rest.*",
   "hint.move": "move",
   "hint.open": "open",
   "hint.save": "save",
