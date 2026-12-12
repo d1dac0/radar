@@ -1306,6 +1306,8 @@ pub struct Readme {
 /// What the reading pane shows beyond the search result.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RepoDetail {
+    /// The repository's name, so an issue or patch can say where it is from.
+    pub name: Option<String>,
     pub head: Option<String>,
     pub seeding: u32,
     pub open_issues: u32,
@@ -1316,9 +1318,8 @@ pub struct RepoDetail {
     /// Why the README could not be loaded, when the request failed. Only a
     /// 404 from the seed node means there is no README.
     pub readme_error: Option<String>,
-    /// The repository's name and description as the node has them now, for
-    /// a saved entry to catch up with. `None` when the node gave none.
-    pub name: Option<String>,
+    /// The repository's description as the node has it now, for a saved
+    /// entry to catch up with, with `name`. `None` when the node gave none.
     pub description: Option<String>,
     /// When the head commit was made, in seconds, when the node says.
     pub updated: Option<i64>,
@@ -1346,8 +1347,8 @@ fn parse_repo_detail(json: &str) -> Result<RepoDetail> {
         None => (None, None),
     };
     Ok(RepoDetail {
-        name: non_blank(name),
-        description: non_blank(description),
+        name: non_blank(name.map(|name| shown_line(&name))),
+        description: non_blank(description.map(|text| shown_text(&text))),
         updated: seconds_from(meta.last_commit.as_ref()),
         node: None,
         // An unsafe head is dropped, so no README request is built from it.
@@ -1663,6 +1664,11 @@ mod tests {
         .unwrap();
         assert_eq!(detail.delegates[0].alias.as_deref(), Some("liw "));
         assert_eq!(detail.delegates[0].did, "did:key:z6Mkg");
+        let named = parse_repo_detail(
+            r#"{"rid":"rad:zwTx","payloads":{"xyz.radicle.project":{"data":{"name":"heart\u202Ewood"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(named.name.as_deref(), Some("heartwood"));
         let readme =
             parse_readme(r##"{"binary":false,"name":"READ\u202EME.md","content":"# Hi"}"##)
                 .unwrap()
@@ -1725,6 +1731,7 @@ mod tests {
             (40, 77, 2)
         );
         assert_eq!(detail.head.as_deref(), Some("d7d3"));
+        assert_eq!(detail.name.as_deref(), Some("radicle-ci-broker"));
         assert_eq!(detail.delegates[0].alias.as_deref(), Some("liw"));
         assert_eq!(detail.delegates[1].alias, None);
     }
