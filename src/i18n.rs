@@ -202,6 +202,14 @@ pub fn save_setting(path: &Path, lang: Lang) -> std::io::Result<()> {
     std::fs::write(path, lang.code())
 }
 
+/// The language `RADAR_LANG` names, which wins over the one picked in Radar
+/// at each start.
+pub fn env_lang() -> Option<Lang> {
+    std::env::var("RADAR_LANG")
+        .ok()
+        .and_then(|tag| Lang::from_tag(&tag))
+}
+
 /// Sets the language Radar starts in.
 pub fn init() {
     let env = std::env::var("RADAR_LANG").ok();
