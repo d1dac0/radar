@@ -1,0 +1,20 @@
+# `cargo about generate` writes THIRD-PARTY-LICENSES for each release archive
+# from this file and about.hbs. Keep `accepted` the same as the allow list in
+# deny.toml.
+
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "CC0-1.0",
+]
+
+# Only what ends up in the program: tools used while building it are left out.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

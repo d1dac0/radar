@@ -12,7 +12,8 @@ use gpui::{
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
-use crate::selectable_text::{Link, SelectableText, find_links};
+use crate::api::shown_text;
+use crate::selectable_text::{Link, SelectableText, find_links, normalised_link};
 use crate::theme;
 
 /// How a run of text inside a block is styled.
@@ -62,11 +63,14 @@ pub enum RawHtml {
     Strip,
 }
 
+/// Reads Markdown written by others. Hidden characters, such as a
+/// right-to-left override, are taken out of the text first.
 pub fn parse(source: &str, html: RawHtml) -> Vec<Block> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let source = shown_text(source);
     Reader {
-        events: Parser::new_ext(source, options),
+        events: Parser::new_ext(&source, options),
         html,
         depth: 0,
     }
@@ -75,7 +79,7 @@ pub fn parse(source: &str, html: RawHtml) -> Vec<Block> {
 
 /// Text that is not Markdown, such as a `README.txt`: shown as written.
 pub fn plain(source: &str) -> Vec<Block> {
-    vec![Block::Code(source.trim_end().to_string())]
+    vec![Block::Code(shown_text(source).trim_end().to_string())]
 }
 
 fn is_inline_tag(tag: &Tag) -> bool {
@@ -104,15 +108,6 @@ fn is_inline_end(tag: &TagEnd) -> bool {
     )
 }
 
-/// Only web and mail links open. A relative link has nowhere to go here.
-/// Schemes are compared without regard to case, as in `HTTPS://`.
-fn openable(url: &str) -> bool {
-    ["http://", "https://", "mailto:"].iter().any(|scheme| {
-        url.get(..scheme.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
-    })
-}
-
 /// How deep quotes and lists nest before the rest is kept at one level.
 /// Reading, building and laying out the blocks all recurse, so without a
 /// limit a line of a few thousand `>` overflows the stack.
@@ -130,6 +125,9 @@ struct InlineBuilder {
 
 impl InlineBuilder {
     fn push(&mut self, text: &str, code: bool) {
+        // A character reference such as `&#x202E;` turns into a hidden
+        // character only here, after the source was cleaned.
+        let text = &shown_text(text);
         if text.is_empty() {
             return;
         }
@@ -177,7 +175,9 @@ impl InlineBuilder {
                     self.push("image", false);
                 }
                 let end = self.out.text.len();
-                if start < end && openable(&url) {
+                // Only an address that parses becomes a link, in its normal
+                // form. A relative link has nowhere to go here.
+                if let Some(url) = normalised_link(&url).filter(|_| start < end) {
                     // A linked picture: the outer link wins.
                     self.out.links.retain(|link| link.range.start < start);
                     self.out.links.push(Link {
@@ -1038,7 +1038,7 @@ mod tests {
         assert!(styled[2].1.code && styled[2].0 == "code");
         assert_eq!(body.links.len(), 1);
         assert_eq!(&body.text[body.links[0].range.clone()], "link");
-        assert_eq!(body.links[0].url, "https://example.org");
+        assert_eq!(body.links[0].url, "https://example.org/");
     }
 
     #[test]
@@ -1162,7 +1162,54 @@ mod tests {
             .iter()
             .map(|link| link.url.as_str())
             .collect();
-        assert_eq!(urls, ["HTTPS://example.org", "Mailto:me@example.org"]);
+        assert_eq!(urls, ["https://example.org/", "mailto:me@example.org"]);
+    }
+
+    #[test]
+    fn links_open_in_their_normal_form_or_not_at_all() {
+        let blocks = parse(
+            "[a](HTTPS://ExAmple.ORG:443/a/../b?q=1) [b](https://bücher.example/x y) \
+             [c](https://exa%mple.org) [d](http://[::1) [e](https:/missing-slash.example) \
+             [f](javascript:alert(1)) [g](https://)",
+            RawHtml::Strip,
+        );
+        let body = text(&blocks, 0);
+        let links: Vec<(&str, &str)> = body
+            .links
+            .iter()
+            .map(|link| (&body.text[link.range.clone()], link.url.as_str()))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("a", "https://example.org/b?q=1"),
+                ("e", "https://missing-slash.example/"),
+            ]
+        );
+        // `b` has a space, so Markdown never read it as a link at all; with
+        // the space written out it opens with the name in its `xn--` form.
+        let blocks = parse("[b](https://bücher.example/x%20y)", RawHtml::Strip);
+        assert_eq!(
+            text(&blocks, 0).links[0].url,
+            "https://xn--bcher-kva.example/x%20y"
+        );
+    }
+
+    #[test]
+    fn hidden_characters_are_taken_out_of_readmes() {
+        let blocks = parse(
+            "# Read\u{202E}me\n\nSee [gpj.exe\u{202E}](https://example.org) and &#x202E;this&#8238;\u{7}.\n\n```\ncode\u{2066} here\n```",
+            RawHtml::Strip,
+        );
+        assert!(matches!(&blocks[0], Block::Heading { text, .. } if text.text == "Readme"));
+        let body = text(&blocks, 1);
+        assert_eq!(body.text, "See gpj.exe and this.");
+        assert_eq!(&body.text[body.links[0].range.clone()], "gpj.exe");
+        assert_eq!(blocks[2], Block::Code("code here".to_string()));
+        assert_eq!(
+            plain("a\u{202D}b\r\n\tc\u{0}"),
+            vec![Block::Code("ab\n\tc".to_string())]
+        );
     }
 
     #[test]

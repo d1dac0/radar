@@ -31,7 +31,7 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 If you use Radicle:
 
 - See what you already have. Results whose repository is already on this computer say **On this computer**. Radar only lists the names in Radicle's storage folder (`$RAD_HOME/storage`, or `~/.radicle/storage`); it doesn't run or change anything.
-- Clone with rad. If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed.
+- Clone with rad. If the `rad` command is installed, **Clone with rad…** in the reading pane asks for a folder and runs `rad clone` there, then says where the copy went or why it failed. **Cancel** stops it; so does closing Radar, and a clone still running after 10 minutes is stopped.
 
 ## Download
 
@@ -40,7 +40,7 @@ Get the latest build from the [releases page](https://github.com/d1dac0/radar/re
 | System | File | Then |
 | --- | --- | --- |
 | Windows | `radar-windows-x64.zip` | Unzip and run `radar.exe`. |
-| macOS (Apple silicon) | `radar-macos-arm64.zip` | Unzip and open `Radar.app`. It is not signed, so the first time right-click it and choose **Open**. |
+| macOS (Apple silicon) | `radar-macos-arm64.zip` | Unzip and open `Radar.app` in the `radar` folder. It is not signed, so the first time right-click it and choose **Open**. |
 | macOS (Intel) | `radar-macos-x64.zip` | As above. |
 | Linux (x64) | `radar-linux-x64.tar.gz` | Unpack and run `./radar`. `radar.desktop` and `radar.png` are there for a menu entry. |
 | Linux (Arm, 64-bit) | `radar-linux-arm64.tar.gz` | As above. |
@@ -60,6 +60,14 @@ Get-FileHash radar-windows-x64.zip -Algorithm SHA256
 shasum -a 256 -c SHA256SUMS --ignore-missing   # macOS
 sha256sum -c SHA256SUMS --ignore-missing       # Linux
 ```
+
+To check that a download was built from this repository by its release workflow, and not only that it is intact, use the [GitHub CLI](https://cli.github.com) (from the release after 0.1.0 on):
+
+```sh
+gh attestation verify radar-windows-x64.zip -R d1dac0/radar
+```
+
+Each archive also holds `THIRD-PARTY-LICENSES`: the licences of the open source crates built into that file. `radar --version` prints the version you have.
 
 ## Build and run
 
@@ -173,13 +181,14 @@ Everything that leaves your computer, and where it goes:
 - **One request a day to `api.github.com`**, asking for Radar's latest release. You can turn it off (see above).
 - **The user agent `radar/<version>`**, such as `radar/0.1.0`, with each of these requests. Nothing else identifies you or your computer.
 
-There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
+There is no telemetry. READMEs load no pictures: an image shows as a link, and a link opens in your browser only when you click it. A link whose text names one site but opens another, such as `github.com` leading elsewhere, asks first. Characters that hide or reorder text, such as a right-to-left override, are removed from names, titles, descriptions and READMEs before they are shown. **Clone with rad** runs `rad`, which talks to the Radicle network itself. The log stays on your computer and never holds what you searched for: a failed request is logged with the host and the kind of failure only.
 
 ## Project layout
 
 | File | Purpose |
 | --- | --- |
 | `src/main.rs` | Starts the app and opens the window. |
+| `src/cli.rs` | Answers `--version` and `--help` without opening a window. |
 | `src/app.rs` | The window: title bar, sidebar, result list and reading pane. |
 | `src/api.rs` | API types, the query call and the local index, ported from rad-meta. Also the seed node calls: fallback search and repository detail, trying each node in turn. |
 | `src/local_node.rs` | A local Radicle install: which repositories it has, and cloning with `rad`. |
@@ -199,6 +208,7 @@ There is no telemetry. READMEs load no pictures: an image shows as a link, and a
 | `dev/` | The sample search server, the screenshot script and the screen reader tree script. |
 | `docs/` | Screenshots, the accessibility report, decisions (signing, `rad`), the dependency policy and past audits. |
 | `.github/workflows/` | The checks and the release build. |
+| `deny.toml`, `about.toml`, `about.hbs` | The licences Radar accepts from its crates, and the template for `THIRD-PARTY-LICENSES`. |
 
 Run the tests with `cargo test`. They include tests that drive the whole window with simulated clicks and keys, against canned answers. Other tests read the accessibility tree the way a screen reader does. Four tests talk to the real services (search, seed nodes, GitHub releases) and are skipped by default; run them with `cargo test -- --ignored`.
 

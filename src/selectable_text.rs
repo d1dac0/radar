@@ -181,19 +181,22 @@ impl SelectableText {
         let Some(link) = self.links.get(ix) else {
             return;
         };
+        // Only an address that parses opens, and in its normal form.
+        let Some(url) = normalised_link(&link.url) else {
+            return;
+        };
         let shown = &self.text[link.range.clone()];
-        let Some(warning) = disguised_link(shown, &link.url) else {
-            cx.open_url(&link.url);
+        let Some(warning) = disguised_link(shown, &url) else {
+            cx.open_url(&url);
             return;
         };
         let answer = window.prompt(
             PromptLevel::Warning,
             &warning,
-            Some(&t!("link.confirm", shown = shown, url = link.url)),
+            Some(&t!("link.confirm", shown = shown, url = url)),
             &[t!("action.open").as_str(), t!("action.cancel").as_str()],
             cx,
         );
-        let url = link.url.clone();
         cx.spawn(async move |_, cx| {
             if answer.await == Ok(0) {
                 cx.update(|cx| cx.open_url(&url));
@@ -503,23 +506,58 @@ fn with_selection(runs: &[Run], selection: Range<usize>) -> Vec<Run> {
 }
 
 /// The site an address points at: lower case, without `www.`, a port or a
-/// user name.
+/// user name, and in the form the address resolves to (`ExAmple.org.` is
+/// `example.org`, a name in another script is its `xn--` form).
 fn host_of(url: &str) -> Option<String> {
-    let rest = &url[url.find("://")? + 3..];
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit('@').next()?;
-    let host = host.split(':').next()?.trim_end_matches('.');
-    let host = host.to_ascii_lowercase();
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
     (!host.is_empty()).then_some(host)
 }
 
-/// A warning when a link's text is itself an address, on another site than
-/// the link opens: `[https://github.com/x](https://evil.example)`.
+/// A link's text that reads as a site, though it is not an address Radar
+/// would turn into a link by itself: `github.com`, `GitHub.com/x`, or a name
+/// written in letters of another script, such as a Cyrillic `і` in `gіthub`.
+fn as_site(text: &str) -> Option<String> {
+    if text.contains(['@', ' ']) || text.contains("://") {
+        return None;
+    }
+    let host = text.split(['/', '?', '#', ':']).next()?;
+    let labels: Vec<&str> = host.split('.').collect();
+    let valid = labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+        && labels
+            .last()
+            .is_some_and(|tld| KNOWN_TLDS.contains(&tld.to_lowercase().as_str()));
+    valid.then(|| format!("https://{text}"))
+}
+
+/// A warning when a link's text is itself an address or a site name, on
+/// another site than the link opens: `[github.com](https://evil.example)`.
 fn disguised_link(shown: &str, url: &str) -> Option<String> {
-    let shown_host = host_of(&as_url(shown.trim())?)?;
+    let shown = trim_end(shown.trim());
+    let shown_host = host_of(&as_url(shown).or_else(|| as_site(shown))?)?;
     let real_host = host_of(url)?;
     (shown_host != real_host).then(|| t!("link.disguised", real = real_host, shown = shown_host))
+}
+
+/// The address a link opens, parsed and written out in its normal form:
+/// `HTTPS://Example.org` becomes `https://example.org/`. Only web and mail
+/// addresses open; anything else, or an address that doesn't parse, gives
+/// `None`.
+pub fn normalised_link(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let opens = match parsed.scheme() {
+        "http" | "https" => parsed.host_str().is_some_and(|host| !host.is_empty()),
+        "mailto" => !parsed.path().is_empty(),
+        _ => false,
+    };
+    opens.then(|| parsed.into())
 }
 
 fn floor_char_boundary(text: &str, mut index: usize) -> usize {
@@ -567,7 +605,7 @@ pub fn find_links(text: &str) -> Vec<Link> {
         let token = piece.trim_end();
         let start_trim = token.len() - token.trim_start_matches(['(', '<', '[', '"', '\'']).len();
         let core = trim_end(&token[start_trim..]);
-        if let Some(url) = as_url(core) {
+        if let Some(url) = as_url(core).and_then(|url| normalised_link(&url)) {
             let start = offset + start_trim;
             links.push(Link {
                 range: start..start + core.len(),
@@ -652,11 +690,11 @@ mod tests {
         );
         assert_eq!(
             urls("Home: https://interplane.io. See (http://a.example/x)!"),
-            vec!["https://interplane.io", "http://a.example/x"]
+            vec!["https://interplane.io/", "http://a.example/x"]
         );
         assert_eq!(
             urls("visit www.example.org today"),
-            vec!["https://www.example.org"]
+            vec!["https://www.example.org/"]
         );
     }
 
@@ -691,6 +729,54 @@ mod tests {
         );
         // Words that are not an address are fine too.
         assert_eq!(disguised_link("the docs", "https://evil.example"), None);
+        assert_eq!(disguised_link("Cargo.toml", "https://evil.example"), None);
+    }
+
+    #[test]
+    fn a_link_whose_text_is_a_bare_site_name_is_flagged() {
+        assert_eq!(
+            disguised_link("github.com", "https://evil.example/login").as_deref(),
+            Some("This link opens evil.example, not github.com")
+        );
+        assert_eq!(
+            disguised_link(" GitHub.com/radicle ", "https://evil.example").as_deref(),
+            Some("This link opens evil.example, not github.com")
+        );
+        // The same site is fine, whatever its case or a trailing dot.
+        assert_eq!(disguised_link("github.com", "https://GITHUB.com./x"), None);
+        assert_eq!(
+            disguised_link("www.github.com.", "https://github.com"),
+            None
+        );
+        // A look-alike letter from another script is another site.
+        assert_eq!(
+            disguised_link("g\u{0456}thub.com", "https://github.com").as_deref(),
+            Some("This link opens github.com, not xn--gthub-n2e.com")
+        );
+    }
+
+    #[test]
+    fn only_addresses_that_parse_are_opened_in_their_normal_form() {
+        assert_eq!(
+            normalised_link(" HTTPS://Example.ORG:443/a/./b ").as_deref(),
+            Some("https://example.org/a/b")
+        );
+        assert_eq!(
+            normalised_link("mailto:me@example.org").as_deref(),
+            Some("mailto:me@example.org")
+        );
+        for bad in [
+            "https://",
+            "https://exa mple.org",
+            "http://[::1",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "mailto:",
+            "docs/guide.md",
+            "https://evil\u{202E}.example",
+        ] {
+            assert_eq!(normalised_link(bad), None, "{bad}");
+        }
         // A user name before the host does not hide the real host.
         assert_eq!(
             host_of("https://github.com@evil.example/x").as_deref(),
@@ -910,6 +996,47 @@ mod ui_tests {
         });
         cx.run_until_parked();
         (view, cx)
+    }
+
+    #[gpui::test]
+    fn a_link_that_does_not_parse_does_not_open(cx: &mut TestAppContext) {
+        let (_, cx) = open_rich("broken", "https://exa mple.org", cx);
+        let bounds = cx.debug_bounds("block").unwrap();
+        cx.simulate_click(
+            gpui::point(bounds.left() + px(10.), bounds.top() + px(5.)),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
+        assert!(!cx.has_pending_prompt());
+    }
+
+    #[gpui::test]
+    fn a_link_opens_in_its_normal_form(cx: &mut TestAppContext) {
+        let (_, cx) = open_rich("the site", "HTTPS://Example.org", cx);
+        let bounds = cx.debug_bounds("block").unwrap();
+        cx.simulate_click(
+            gpui::point(bounds.left() + px(10.), bounds.top() + px(5.)),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.org/"));
+    }
+
+    #[gpui::test]
+    fn a_link_named_after_another_site_asks_before_opening(cx: &mut TestAppContext) {
+        let (_, cx) = open_rich("github.com", "https://evil.example/login", cx);
+        let bounds = cx.debug_bounds("block").unwrap();
+        cx.simulate_click(
+            gpui::point(bounds.left() + px(10.), bounds.top() + px(5.)),
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(cx.opened_url(), None);
     }
 
     #[gpui::test]
