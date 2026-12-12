@@ -136,5 +136,13 @@
   "link.disguised": "This link opens {real}, not {shown}",
   "language.name": "Language: {language}",
   "language.menu": "Languages",
-  "pane.reading": "Reading pane"
+  "pane.reading": "Reading pane",
+  "notice.badge": "FALLBACK",
+  "what.id": "ID",
+  "result.unnamed": "(unnamed)",
+  "result.untitled": "(untitled)",
+  "markdown.image": "image",
+  "index.read_failed": "Could not read your saved index {path}",
+  "index.backup_failed": "Could not keep a copy of the damaged index {path}",
+  "index.backup_failed_at": "Could not keep a copy of the damaged index at {backup}"
 }

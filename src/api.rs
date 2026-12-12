@@ -124,9 +124,18 @@ impl SearchResult {
 
     pub fn title(&self) -> &str {
         match self {
-            SearchResult::Repo(r) => r.name.as_deref().unwrap_or("(unnamed)"),
-            SearchResult::Issue(i) => i.title.as_deref().unwrap_or("(untitled)"),
-            SearchResult::Patch(p) => p.title.as_deref().unwrap_or("(untitled)"),
+            SearchResult::Repo(r) => r
+                .name
+                .as_deref()
+                .unwrap_or_else(|| crate::i18n::text_static("result.unnamed")),
+            SearchResult::Issue(i) => i
+                .title
+                .as_deref()
+                .unwrap_or_else(|| crate::i18n::text_static("result.untitled")),
+            SearchResult::Patch(p) => p
+                .title
+                .as_deref()
+                .unwrap_or_else(|| crate::i18n::text_static("result.untitled")),
         }
     }
 
@@ -332,10 +341,8 @@ impl LocalIndex {
                 return Ok(ReadIndex::Read(Self::default(), None));
             }
             Err(error) => {
-                return Err(anyhow::Error::new(error).context(format!(
-                    "Could not read your saved index {}",
-                    path.display()
-                )));
+                return Err(anyhow::Error::new(error)
+                    .context(t!("index.read_failed", path = path.display())));
             }
         };
         // An empty file holds nothing to lose: read it as an empty index.
@@ -490,21 +497,14 @@ fn back_up_damaged(path: &Path, contents: &[u8]) -> Result<PathBuf> {
             Ok(existing) if existing == contents => return Ok(backup),
             Ok(_) => continue,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::write(&backup, contents).with_context(|| {
-                    format!(
-                        "Could not keep a copy of the damaged index at {}",
-                        backup.display()
-                    )
-                })?;
+                fs::write(&backup, contents)
+                    .with_context(|| t!("index.backup_failed_at", backup = backup.display()))?;
                 return Ok(backup);
             }
             Err(_) => continue,
         }
     }
-    anyhow::bail!(
-        "Could not keep a copy of the damaged index {}",
-        path.display()
-    )
+    anyhow::bail!(t!("index.backup_failed", path = path.display()))
 }
 
 // --- HTTP ---
@@ -513,6 +513,11 @@ fn back_up_damaged(path: &Path, contents: &[u8]) -> Result<PathBuf> {
 
 fn base_url() -> String {
     std::env::var("RADICLE_SEARCH_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.to_string())
+}
+
+/// Host name of the search service in use, as the sidebar names it.
+pub fn search_host() -> String {
+    host_of(&base_url())
 }
 
 /// Why a search failed. Only `Down` means the service is out.
@@ -1664,6 +1669,43 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_read_is_reported_in_the_language_in_use() {
+        let dir = temp_dir("unreadable");
+        // A folder where the file should be can't be read as one.
+        let path = dir.join(INDEX_FILE);
+        fs::create_dir_all(&path).unwrap();
+        crate::i18n::set(crate::i18n::Lang::Es);
+        let (_, warning) = LocalIndex::open(&path);
+        let warning = warning.expect("a warning");
+        assert!(
+            warning.starts_with(&t!("index.read_failed", path = path.display())),
+            "{warning}"
+        );
+        assert!(warning.starts_with("No se pudo leer"), "{warning}");
+        crate::i18n::set(crate::i18n::Lang::En);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn missing_names_and_titles_follow_the_language() {
+        let unnamed = SearchResult::Repo(RepoResult {
+            rid: "rad:zx".to_string(),
+            name: None,
+            description: None,
+            delegates: None,
+            head: None,
+            seeding: None,
+            patches: None,
+            issues: None,
+            timestamp: None,
+        });
+        assert_eq!(unnamed.title(), "(unnamed)");
+        crate::i18n::set(crate::i18n::Lang::Fr);
+        assert_eq!(unnamed.title(), "(sans nom)");
+        crate::i18n::set(crate::i18n::Lang::En);
     }
 
     #[test]
