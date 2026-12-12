@@ -3642,7 +3642,16 @@ impl Radar {
                             .min_h(px(22.))
                             .text_xs()
                             .child(div().w(px(150.)).flex_shrink_0().child(key_hint(keys)))
-                            .child(div().flex_1().text_color(theme::text_dim()).child(what))
+                            // `min_w_0` lets a long description wrap inside
+                            // the panel instead of running past its edge.
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("settings-shortcut-what-{ix}"))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(theme::text_dim())
+                                    .child(what),
+                            )
                     }),
             );
         let title = t!("settings.title");
@@ -7358,6 +7367,30 @@ mod ui_tests {
             row.right(),
             list.right()
         );
+    }
+
+    #[gpui::test]
+    fn a_long_shortcut_description_stays_inside_the_settings(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        for lang in i18n::Lang::ALL {
+            switch_language(&view, lang, cx);
+            click("settings-button", cx);
+            let panel = cx.debug_bounds("settings").unwrap();
+            for ix in 0..shortcuts().len() {
+                let what = cx
+                    .debug_bounds(Box::leak(
+                        format!("settings-shortcut-what-{ix}").into_boxed_str(),
+                    ))
+                    .unwrap();
+                assert!(
+                    what.right() <= panel.right(),
+                    "{lang:?}: shortcut {ix} ends at {:?}, the panel at {:?}",
+                    what.right(),
+                    panel.right()
+                );
+            }
+            cx.simulate_keystrokes("escape");
+        }
     }
 
     #[gpui::test]
