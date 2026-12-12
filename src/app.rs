@@ -2307,6 +2307,9 @@ impl Radar {
             // While the list has the keyboard, the selected row is what
             // screen readers announce as Up and Down move.
             .when(selected, |el| el.aria_active_descendant())
+            // The list lays each row out by itself: without a set width a
+            // row is as wide as its text and runs past the pane's edge.
+            .w_full()
             .px_2()
             .py(px(9.))
             .flex()
@@ -4698,6 +4701,24 @@ mod ui_tests {
             ));
         });
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
+    fn a_row_with_long_text_stays_inside_the_list(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|_| {
+            let long = "a very long repository name that cannot fit in one row ".repeat(6);
+            Ok(vec![repo(long.trim())])
+        });
+        let (_view, cx) = open("alpha", backend, cx);
+        let list = cx.debug_bounds("results").unwrap();
+        let row = cx.debug_bounds("row-0").unwrap();
+        assert!(
+            row.right() <= list.right(),
+            "the row ends at {:?}, the list at {:?}",
+            row.right(),
+            list.right()
+        );
     }
 
     #[gpui::test]
