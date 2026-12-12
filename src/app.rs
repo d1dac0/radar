@@ -18,6 +18,7 @@ use crate::i18n::{self, t, tn};
 use crate::log;
 use crate::markdown;
 use crate::selectable_text::SelectableText;
+use crate::smooth_scroll::{self, SmoothScroll};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
 use crate::updates;
@@ -225,7 +226,58 @@ enum Status {
     Idle,
     Loading,
     Ready,
-    Failed(String),
+    Failed(SearchFailure),
+}
+
+/// Why a search failed. Kept as what happened, and worded when drawn, so a
+/// language switch rewords it.
+#[derive(Clone, Debug)]
+enum SearchFailure {
+    /// The service answered but could not take this search: its own words.
+    Refused(String),
+    /// The service is down and the fallback lists repositories only. `down`
+    /// is the service's error; `None` when it was not asked again.
+    ReposOnly { down: Option<String>, seed: String },
+    /// The service is down and the fallback did not answer either.
+    NoAnswer {
+        down: Option<String>,
+        detail: String,
+    },
+}
+
+impl SearchFailure {
+    fn text(&self) -> String {
+        let down =
+            |down: &Option<String>| down.clone().unwrap_or_else(|| t!("fallback.unreachable"));
+        match self {
+            SearchFailure::Refused(error) => error.clone(),
+            SearchFailure::ReposOnly { down: error, seed } => {
+                t!("fallback.repos_only", error = down(error), seed = seed)
+            }
+            SearchFailure::NoAnswer {
+                down: error,
+                detail,
+            } => t!("fallback.no_answer", error = down(error), detail = detail),
+        }
+    }
+}
+
+/// Where the results on screen came from when search was down. Worded when
+/// drawn, like `SearchFailure`.
+#[derive(Clone, Debug)]
+struct FallbackNotice {
+    node: String,
+    /// How many results are shown when the node had more.
+    capped: Option<usize>,
+}
+
+impl FallbackNotice {
+    fn text(&self) -> String {
+        match self.capped {
+            Some(n) => t!("fallback.notice_capped", node = self.node, n = n),
+            None => t!("fallback.notice", node = self.node),
+        }
+    }
 }
 
 /// The Search view as it was left for Saved or Latest, put back on return.
@@ -238,9 +290,9 @@ struct SearchSnapshot {
     filter: Option<Kind>,
     active_query: String,
     results_query: String,
-    stale: Option<SharedString>,
+    stale: Option<SearchFailure>,
     elapsed: Option<Duration>,
-    notice: Option<SharedString>,
+    notice: Option<FallbackNotice>,
     fallback_node: Option<String>,
     /// The list's own scroll handle, so it comes back where it was.
     scroll: UniformListScrollHandle,
@@ -281,7 +333,7 @@ pub struct Radar {
     /// The search the results on screen answered.
     results_query: String,
     /// Why the last search failed, while the earlier results stay on screen.
-    stale: Option<SharedString>,
+    stale: Option<SearchFailure>,
     elapsed: Option<Duration>,
     toast: Option<SharedString>,
     toast_generation: u64,
@@ -294,7 +346,7 @@ pub struct Radar {
     /// planned probe does nothing.
     probe_generation: u64,
     /// Shown above the results when they come from the fallback.
-    notice: Option<SharedString>,
+    notice: Option<FallbackNotice>,
     /// Host name of the seed node that gave the results on screen.
     fallback_node: Option<String>,
     scroll: UniformListScrollHandle,
@@ -368,6 +420,14 @@ pub struct Radar {
     pane_end: Option<gpui::Pixels>,
     /// The result the pane's scroll belongs to.
     scrolled_for: Option<String>,
+    /// Whether the wheel and the scroll keys glide (`RADAR_SMOOTH_SCROLL`).
+    smooth: bool,
+    /// The reading pane's glide and the results list's.
+    pane_smooth: SmoothScroll,
+    list_smooth: SmoothScroll,
+    /// Where the pane and the list were when the last wheel or touchpad
+    /// event came, before gpui's own handlers moved them.
+    wheel_from: Rc<std::cell::Cell<(gpui::Pixels, gpui::Pixels)>>,
     /// The reading pane itself, a tab stop, so Space can scroll it.
     detail_focus: gpui::FocusHandle,
     /// The results list, where Space scrolls the reading pane too.
@@ -497,6 +557,10 @@ impl Radar {
             detail_scroll: gpui::ScrollHandle::new(),
             pane_end: None,
             scrolled_for: None,
+            smooth: smooth_scroll::enabled(),
+            pane_smooth: SmoothScroll::default(),
+            list_smooth: SmoothScroll::default(),
+            wheel_from: Rc::default(),
             detail_focus: tab_stop(cx),
             list_focus: tab_stop(cx),
             language_button,
@@ -712,6 +776,13 @@ impl Radar {
             ));
         }
         self.update_placeholder(cx);
+        // The description and the README hold texts of their own (a picture
+        // with no description, the note under a very long one): both are
+        // built again on the next render. Notices and errors are worded when
+        // drawn, and the rows notice the switch themselves.
+        self.detail_key = None;
+        self.detail_seen = None;
+        self.readme_for = None;
         cx.notify();
     }
 
@@ -1103,7 +1174,7 @@ impl Radar {
                             this.status = Status::Failed(message);
                         } else {
                             // Keep what was on screen and say what went wrong.
-                            this.stale = Some(message.into());
+                            this.stale = Some(message);
                             this.status = Status::Ready;
                         }
                     }
@@ -1179,6 +1250,7 @@ impl Radar {
         let open = key.as_ref().map(|(index_key, _, _)| index_key.clone());
         if open != self.scrolled_for {
             self.detail_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.pane_smooth.stop();
             self.pane_end = None;
             self.scrolled_for = open;
         }
@@ -1435,7 +1507,7 @@ impl Radar {
         query: String,
         generation: u64,
         cx: &mut AsyncApp,
-    ) -> Option<Result<(Vec<SearchResult>, Option<SharedString>), String>> {
+    ) -> Option<Result<(Vec<SearchResult>, Option<FallbackNotice>), SearchFailure>> {
         let current = |this: &WeakEntity<Self>, cx: &mut AsyncApp| {
             this.read_with(cx, |this, _| this.generation == generation)
                 .unwrap_or(false)
@@ -1450,7 +1522,7 @@ impl Radar {
                 )
             })
             .ok()?;
-        let mut search_error = t!("fallback.unreachable");
+        let mut search_error = None;
         if !skip_search {
             let search_query = query.clone();
             let outcome = cx
@@ -1474,11 +1546,12 @@ impl Radar {
                 Err(api::SearchError::Failed(error)) => {
                     this.update(cx, |this, cx| this.set_search_down(false, cx))
                         .ok();
-                    return Some(Err(format!("{error:#}")));
+                    return Some(Err(SearchFailure::Refused(format!("{error:#}"))));
                 }
                 Err(api::SearchError::Down(error)) => {
-                    search_error = format!("{error:#}");
-                    log::error(format!("Search is down: {search_error}"));
+                    let error = format!("{error:#}");
+                    log::error(format!("Search is down: {error}"));
+                    search_error = Some(error);
                     this.update(cx, |this, cx| this.set_search_down(true, cx))
                         .ok();
                 }
@@ -1487,11 +1560,10 @@ impl Radar {
 
         let seed = api::seed_host();
         if !api::fallback_can_answer(&query) {
-            return Some(Err(t!(
-                "fallback.repos_only",
-                error = search_error,
-                seed = seed
-            )));
+            return Some(Err(SearchFailure::ReposOnly {
+                down: search_error,
+                seed,
+            }));
         }
 
         let answer = match cx
@@ -1507,27 +1579,20 @@ impl Radar {
             Err(_) if !current(this, cx) => return None,
             Err(error) => {
                 log::error(format!("The fallback did not answer: {error:#}"));
-                return Some(Err(t!(
-                    "fallback.no_answer",
-                    error = search_error,
-                    detail = format!("{error:#}")
-                )));
+                return Some(Err(SearchFailure::NoAnswer {
+                    down: search_error,
+                    detail: format!("{error:#}"),
+                }));
             }
         };
 
         this.update(cx, |this, _| this.fallback_node = Some(answer.node.clone()))
             .ok();
-        let notice = if answer.more {
-            t!(
-                "fallback.notice_capped",
-                node = answer.node,
-                n = answer.results.len()
-            )
-        } else {
-            t!("fallback.notice", node = answer.node)
+        let notice = FallbackNotice {
+            node: answer.node,
+            capped: answer.more.then_some(answer.results.len()),
         };
-        let results = answer.results;
-        Some(Ok((results, Some(notice.into()))))
+        Some(Ok((answer.results, Some(notice))))
     }
 
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
@@ -1592,7 +1657,10 @@ impl Radar {
             elapsed: self.elapsed,
             notice: self.notice.clone(),
             fallback_node: self.fallback_node.clone(),
-            scroll: std::mem::replace(&mut self.scroll, UniformListScrollHandle::new()),
+            scroll: {
+                self.list_smooth.stop();
+                std::mem::replace(&mut self.scroll, UniformListScrollHandle::new())
+            },
             taken: Instant::now(),
         })
     }
@@ -1666,6 +1734,7 @@ impl Radar {
             })
             .collect();
         self.results_version += 1;
+        self.list_smooth.stop();
         self.rows.clear();
         self.listing.replace(None);
     }
@@ -1815,8 +1884,97 @@ impl Radar {
             None => 0,
         };
         self.selected = Some(visible[next]);
-        self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        if !self.reveal_smoothly(next, visible.len(), cx) {
+            self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        }
         cx.notify();
+    }
+
+    /// Whether scrolling glides just now: not when turned off, nor when the
+    /// system asks for less motion (as far as gpui reports it).
+    fn smooth_on(&self, cx: &App) -> bool {
+        self.smooth && !cx.reduce_motion()
+    }
+
+    /// Glides the list to bring row `ix` of `count` into view, the way
+    /// `scroll_to_item` would jump it there. False when it can't: gliding
+    /// is off, or the list has not been laid out yet.
+    fn reveal_smoothly(&mut self, ix: usize, count: usize, cx: &mut Context<Self>) -> bool {
+        if !self.smooth_on(cx) || count == 0 {
+            return false;
+        }
+        let (handle, size) = {
+            let state = self.scroll.0.borrow();
+            (state.base_handle.clone(), state.last_item_size)
+        };
+        let Some(size) = size.filter(|size| size.contents.height > px(0.)) else {
+            return false;
+        };
+        let row = size.contents.height / count as f32;
+        let at = handle.offset().y;
+        let from = self.list_smooth.target().unwrap_or(at);
+        let to = smooth_scroll::reveal(from, ix, count, row, size.item.height);
+        if to != from {
+            let lowest = -handle.max_offset().y;
+            let now = cx.background_executor().now();
+            self.list_smooth.glide(at, to, lowest, now);
+        }
+        true
+    }
+
+    /// A wheel or touchpad event over the list (`list`) or the pane, after
+    /// gpui's own handler has moved it: a wheel notch glides instead.
+    fn wheel(&mut self, list: bool, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
+        // A touchpad sends exact distances, and follows the fingers as it is.
+        let notch = !event.delta.precise() && self.smooth_on(cx);
+        let now = cx.background_executor().now();
+        let (pane_from, list_from) = self.wheel_from.get();
+        let started = if list {
+            let handle = self.scroll.0.borrow().base_handle.clone();
+            self.list_smooth.on_wheel(&handle, list_from, notch, now)
+        } else {
+            self.pane_smooth
+                .on_wheel(&self.detail_scroll, pane_from, notch, now)
+        };
+        if started {
+            cx.notify();
+        }
+    }
+
+    /// Notes where the pane and the list are when a wheel or touchpad event
+    /// comes, before gpui's own handlers move them (this runs first, in the
+    /// capture phase), so a notch can be taken back and glided instead.
+    fn wheel_watch(&self) -> impl IntoElement {
+        let pane = self.detail_scroll.clone();
+        let list = self.scroll.0.borrow().base_handle.clone();
+        let from = self.wheel_from.clone();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, _| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        from.set((pane.offset().y, list.offset().y));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// Moves the gliding views on a frame, and asks for the next frame only
+    /// while one still moves.
+    fn step_glides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pane_smooth.is_moving() && !self.list_smooth.is_moving() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let list = self.scroll.0.borrow().base_handle.clone();
+        let pane = self.pane_smooth.step_handle(&self.detail_scroll, now);
+        let list = self.list_smooth.step_handle(&list, now);
+        if pane || list {
+            window.request_animation_frame();
+        }
     }
 
     /// Moves the reading pane by a page, or to its top or end.
@@ -1828,14 +1986,21 @@ impl Radar {
         let offset = handle.offset();
         let most = handle.max_offset().y.max(px(0.));
         let page = (handle.bounds().size.height - px(PAGE_OVERLAP)).max(px(PAGE_OVERLAP));
+        // Pages in a row add up while the pane glides.
+        let from = self.pane_smooth.target().unwrap_or(offset.y);
         let y = match how {
-            PaneScroll::PageDown => offset.y - page,
-            PaneScroll::PageUp => offset.y + page,
+            PaneScroll::PageDown => from - page,
+            PaneScroll::PageUp => from + page,
             PaneScroll::Top => px(0.),
             PaneScroll::End => -most,
         }
         .clamp(-most, px(0.));
-        handle.set_offset(gpui::point(offset.x, y));
+        if self.smooth_on(cx) {
+            let now = cx.background_executor().now();
+            self.pane_smooth.glide(offset.y, y, -most, now);
+        } else {
+            handle.set_offset(gpui::point(offset.x, y));
+        }
         self.pane_end = matches!(how, PaneScroll::End).then_some(y);
         cx.notify();
     }
@@ -1846,6 +2011,15 @@ impl Radar {
         let Some(at) = self.pane_end else {
             return;
         };
+        if self.pane_smooth.target() == Some(at) {
+            // Still gliding to the end, which may have moved on.
+            let end = -self.detail_scroll.max_offset().y.max(px(0.));
+            if end != at {
+                self.pane_smooth.retarget(end);
+                self.pane_end = Some(end);
+            }
+            return;
+        }
         let offset = self.detail_scroll.offset();
         if offset.y != at {
             // Scrolled by the wheel or a key since.
@@ -2129,7 +2303,13 @@ impl Radar {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .child(div().text_xs().child("search.radicle.xyz"))
+                    .child(
+                        div()
+                            .id("service")
+                            .says(api::search_host())
+                            .text_xs()
+                            .child(api::search_host()),
+                    )
                     .child(
                         div()
                             .debug_selector(|| "version".to_string())
@@ -2271,7 +2451,7 @@ impl Radar {
             Status::Idle => self.render_idle(cx).into_any_element(),
             // The first search has nothing to keep on screen.
             Status::Loading if !dimmed => render_skeleton().into_any_element(),
-            Status::Failed(message) => self.render_error(message.clone(), cx).into_any_element(),
+            Status::Failed(failure) => self.render_error(failure.text(), cx).into_any_element(),
             Status::Ready | Status::Loading if visible.is_empty() => {
                 let hint = match self.view {
                     View::Saved if self.saved.entries.is_empty() => t!("empty.saved"),
@@ -2320,6 +2500,7 @@ impl Radar {
                     .flex_1()
                     .px_2()
                     .track_scroll(&self.scroll)
+                    .on_scroll(cx.listener(|this, event, _, cx| this.wheel(true, event, cx)))
                 })
                 .into_any_element(),
         };
@@ -2385,7 +2566,7 @@ impl Radar {
                                     .cursor_pointer()
                                     .text_color(theme::kind_color(Kind::Issue))
                                     .hover(|style| style.text_color(theme::text()))
-                                    .child("FALLBACK")
+                                    .child(t!("notice.badge"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.set_notice_mode(NoticeMode::Compact, cx)
                                     })),
@@ -2435,9 +2616,13 @@ impl Radar {
             } else {
                 t!("stale.reload_failed")
             };
+            let error = error.text();
             return Some(
                 frame()
+                    .id("stale-notice")
                     .debug_selector(|| "stale-notice".to_string())
+                    .role(Role::Status)
+                    .aria_label(format!("{what} {error}"))
                     .py_2()
                     .bg(danger.opacity(0.1))
                     .border_color(danger.opacity(0.3))
@@ -2450,7 +2635,7 @@ impl Radar {
                             .flex_col()
                             .gap_1()
                             .child(what)
-                            .child(div().text_color(theme::text_faint()).child(error.clone()))
+                            .child(div().text_color(theme::text_faint()).child(error))
                             .child(div().flex().child(
                                 link("retry-stale", t!("action.try_again")).on_click(
                                     cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)),
@@ -2463,7 +2648,7 @@ impl Radar {
 
         match &self.status {
             Status::Ready => {
-                let notice = self.notice.clone()?;
+                let notice = self.notice.as_ref()?.text();
                 match self.notice_mode {
                     NoticeMode::Hidden => None,
                     NoticeMode::Compact => Some(
@@ -3086,7 +3271,7 @@ impl Radar {
                             t!("what.patch_id")
                         },
                         id.to_string(),
-                        "ID",
+                        t!("what.id"),
                         cx,
                     ));
                 }
@@ -3108,6 +3293,7 @@ impl Radar {
                 .track_focus(&self.detail_focus)
                 .control(Role::Region, t!("pane.reading"))
                 .track_scroll(&self.detail_scroll)
+                .on_scroll(cx.listener(|this, event, _, cx| this.wheel(false, event, cx)))
                 .flex_1()
                 .overflow_y_scroll()
                 .px(px(36.))
@@ -3140,7 +3326,7 @@ impl Radar {
                                         local.then(|| t!("spoken.local")),
                                         Some(rid.clone()),
                                         (!result.updated().is_empty())
-                                            .then(|| format!("updated {}", result.updated())),
+                                            .then(|| t!("spoken.updated", when = result.updated())),
                                     ]
                                     .into_iter()
                                     .flatten()
@@ -3412,6 +3598,7 @@ impl Render for Radar {
 
         self.sync_detail(window, cx);
         self.keep_pane_at_end();
+        self.step_glides(window, cx);
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
@@ -3419,6 +3606,7 @@ impl Render for Radar {
         div()
             .key_context("Radar")
             .track_focus(&self.focus)
+            .child(self.wheel_watch())
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
                 if !this.move_in_language_menu(1, window, cx) {
                     this.move_selection(1, cx)
@@ -3640,15 +3828,23 @@ impl Control for Stateful<Div> {
             .role(role)
             .aria_label(name)
             .focus_visible(|mut style| {
-                style.box_shadow = Some(vec![gpui::BoxShadow {
-                    color: theme::accent(),
-                    offset: gpui::point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(2.),
-                    inset: false,
-                }]);
+                style.box_shadow = Some(vec![focus_ring()]);
                 style
             })
+    }
+}
+
+/// The ring around the control that has the keyboard. It is drawn inside
+/// the control, over its background: an outer shadow is painted as a filled
+/// box behind the control, which shows through any control without a
+/// background of its own and hides its label.
+fn focus_ring() -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color: theme::accent(),
+        offset: gpui::point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: true,
     }
 }
 
@@ -5029,7 +5225,9 @@ mod ui_tests {
         });
         let (view, cx) = open("alpha", backend, cx);
         view.read_with(cx, |this, _| {
-            assert!(matches!(&this.status, Status::Failed(message) if message.contains("400")));
+            assert!(
+                matches!(&this.status, Status::Failed(failure) if failure.text().contains("400"))
+            );
             assert!(this.search_down_at.is_none());
             assert!(this.notice.is_none());
             assert_eq!(this.listable_kinds().len(), 3);
@@ -5052,7 +5250,7 @@ mod ui_tests {
         let (view, cx) = open("alpha", backend, cx);
         view.read_with(cx, |this, _| {
             assert_eq!(this.results.len(), 1);
-            let notice = this.notice.as_ref().expect("a fallback notice");
+            let notice = this.notice.as_ref().expect("a fallback notice").text();
             assert!(notice.contains("second.example"), "{notice}");
             assert_eq!(this.fallback_node.as_deref(), Some("second.example"));
         });
@@ -5225,6 +5423,15 @@ mod ui_tests {
             ));
         });
         assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_focus_ring_is_drawn_inside_the_control() {
+        // An outer ring fills the whole control when it has no background.
+        let ring = focus_ring();
+        assert!(ring.inset);
+        assert_eq!(ring.blur_radius, px(0.));
+        assert_eq!(ring.spread_radius, px(2.));
     }
 
     #[gpui::test]
@@ -5927,6 +6134,192 @@ mod ui_tests {
         assert!(cx.debug_bounds("stale-notice").is_none());
     }
 
+    /// What a screen reader hears for `element`.
+    fn label_of(element: &str, cx: &mut VisualTestContext) -> String {
+        spoken(&a11y(cx), element)["label"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn switch_language(view: &Entity<Radar>, lang: i18n::Lang, cx: &mut VisualTestContext) {
+        view.update(cx, |this, cx| this.set_language(lang, cx));
+        settle(cx);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_the_fallback_notice_on_screen(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(false))), cx);
+        let notice = r#"Name("notice-full")"#;
+        let english = t!("fallback.notice", node = "seed.example");
+        assert_eq!(label_of(notice, cx), english);
+        switch_language(&view, i18n::Lang::Es, cx);
+        let spanish = t!("fallback.notice", node = "seed.example");
+        assert_ne!(spanish, english);
+        assert_eq!(label_of(notice, cx), spanish);
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_a_failed_search(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(false)));
+        backend.fallback = Arc::new(|_, _| anyhow::bail!("Could not reach the seed node"));
+        let (view, cx) = open("alpha", backend, cx);
+        let error = r#"Name("search-error")"#;
+        let said = || {
+            t!(
+                "error.spoken",
+                message = t!(
+                    "fallback.no_answer",
+                    error = "Could not reach the search service",
+                    detail = "Could not reach the seed node"
+                )
+            )
+        };
+        assert_eq!(label_of(error, cx), said());
+        switch_language(&view, i18n::Lang::Fr, cx);
+        assert!(label_of(error, cx).starts_with("La recherche n"));
+        assert_eq!(label_of(error, cx), said());
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_the_earlier_results_line(cx: &mut TestAppContext) {
+        let online = Arc::new(AtomicBool::new(true));
+        let mut backend = backend(&online);
+        backend.fallback = Arc::new(|_, _| anyhow::bail!("Could not reach the seed node"));
+        let (view, cx) = open("alpha", backend, cx);
+        online.store(false, Ordering::SeqCst);
+        cx.simulate_keystrokes(&command("k"));
+        cx.simulate_input("beta");
+        settle(cx);
+        let stale = r#"Name("stale-notice")"#;
+        let said = || {
+            format!(
+                "{} {}",
+                t!("stale.search_failed", query = "beta"),
+                t!(
+                    "fallback.no_answer",
+                    error = "Could not reach the search service",
+                    detail = "Could not reach the seed node"
+                )
+            )
+        };
+        assert_eq!(label_of(stale, cx), said());
+        switch_language(&view, i18n::Lang::Pt, cx);
+        assert!(label_of(stale, cx).starts_with("A busca"));
+        assert_eq!(label_of(stale, cx), said());
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_the_note_under_a_very_long_readme(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let detail = backend.detail.clone();
+        backend.detail = Arc::new(move |rid, cancel| {
+            let mut detail = detail(rid, cancel)?;
+            detail.readme = Some(api::Readme {
+                name: "README".to_string(),
+                content: "word ".repeat(README_LIMIT / 5 + 10),
+            });
+            Ok(detail)
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        let last_block = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |this, cx| match this.readme.first() {
+                Some(markdown::Node::Document(document)) => {
+                    document.read(cx).blocks().last().cloned()
+                }
+                _ => None,
+            })
+        };
+        let note = || markdown::parse(&t!("readme.too_long"), markdown::RawHtml::Strip).pop();
+        assert_eq!(last_block(&view, cx), note());
+        switch_language(&view, i18n::Lang::Zh, cx);
+        assert!(note().is_some());
+        assert_eq!(last_block(&view, cx), note());
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_the_note_under_a_very_long_description(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(move |_| {
+            let mut result = repo("alpha");
+            if let SearchResult::Repo(repo) = &mut result {
+                repo.description = Some("word ".repeat(DESCRIPTION_LIMIT));
+            }
+            Ok(vec![result])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        let last_block = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |this, cx| match this.detail_body.first() {
+                Some(markdown::Node::Document(document)) => {
+                    document.read(cx).blocks().last().cloned()
+                }
+                _ => None,
+            })
+        };
+        let note =
+            || markdown::parse(&t!("detail.description_too_long"), markdown::RawHtml::Strip).pop();
+        assert_eq!(last_block(&view, cx), note());
+        switch_language(&view, i18n::Lang::Fr, cx);
+        assert!(note().is_some());
+        assert_eq!(last_block(&view, cx), note());
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn missing_titles_and_pictures_follow_the_language(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|_| {
+            // The open one has a title, so only its picture can change.
+            let issue = |id: &str, title: Option<&str>| {
+                SearchResult::Issue(api::IssueResult {
+                    rid: "rad:zalpha".to_string(),
+                    id: Some(id.to_string()),
+                    title: title.map(str::to_string),
+                    description: Some("![](https://example.org/a.png)".to_string()),
+                    timestamp: None,
+                })
+            };
+            Ok(vec![issue("abc1", Some("Broken")), issue("abc2", None)])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        let texts = |cx: &mut VisualTestContext| -> Vec<String> {
+            let tree = a11y(cx);
+            tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .filter_map(|node| node["aria"]["label"].as_str().map(str::to_string))
+                .collect()
+        };
+        let before = texts(cx);
+        assert!(
+            before.iter().any(|label| label.starts_with("(untitled), ")),
+            "{before:?}"
+        );
+        assert!(before.contains(&"image".to_string()), "{before:?}");
+        switch_language(&view, i18n::Lang::Es, cx);
+        let after = texts(cx);
+        assert!(
+            after
+                .iter()
+                .any(|label| label.starts_with("(sin título), ")),
+            "{after:?}"
+        );
+        assert!(after.contains(&"imagen".to_string()), "{after:?}");
+        assert!(!after.contains(&"image".to_string()), "{after:?}");
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn the_sidebar_names_the_search_service_in_use(cx: &mut TestAppContext) {
+        let (_view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        assert_eq!(label_of(r#"Name("service")"#, cx), api::search_host());
+    }
+
     #[gpui::test]
     fn the_first_failed_search_shows_the_full_error(cx: &mut TestAppContext) {
         let mut backend = backend(&Arc::new(AtomicBool::new(false)));
@@ -6458,9 +6851,10 @@ mod ui_tests {
         }
         // The interface says why, without the address either.
         view.read_with(cx, |this, _| {
-            let Status::Failed(message) = &this.status else {
+            let Status::Failed(failure) = &this.status else {
                 panic!("the search should have failed");
             };
+            let message = failure.text();
             assert!(message.contains("127.0.0.1"), "{message}");
             assert!(
                 !message.contains("confidential") && !message.contains("q="),
@@ -6483,6 +6877,265 @@ mod ui_tests {
         cx.run_until_parked();
         assert!(view.read_with(cx, |this, _| this.toast.is_none()));
     }
+
+    /// Turns gliding on, as it is outside tests.
+    fn glide_on(view: &Entity<Radar>, cx: &mut VisualTestContext) {
+        view.update(cx, |this, _| this.smooth = true);
+    }
+
+    /// Draws the next frame 16 ms on, as the screen would. Gives how many
+    /// frame requests it answered: none when nothing moves.
+    fn next_frame(cx: &mut VisualTestContext) -> usize {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let asked = cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        asked
+    }
+
+    /// Nothing glides, and after what the last draw left, no frame is
+    /// asked for.
+    fn at_rest(view: &Entity<Radar>, cx: &mut VisualTestContext) {
+        view.read_with(cx, |this, _| {
+            assert!(!this.pane_smooth.is_moving() && !this.list_smooth.is_moving());
+        });
+        next_frame(cx);
+        assert_eq!(next_frame(cx), 0, "a frame asked for at rest");
+    }
+
+    /// Draws frames until nothing moves, with each frame's offset; checks
+    /// that at rest no more frames are asked for.
+    fn glide_to_rest(
+        view: &Entity<Radar>,
+        cx: &mut VisualTestContext,
+        offset: impl Fn(&Entity<Radar>, &mut VisualTestContext) -> Pixels,
+    ) -> Vec<Pixels> {
+        let mut seen = Vec::new();
+        let moving = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |this, _| {
+                this.pane_smooth.is_moving() || this.list_smooth.is_moving()
+            })
+        };
+        for _ in 0..60 {
+            if !moving(view, cx) {
+                let rest = offset(view, cx);
+                at_rest(view, cx);
+                assert_eq!(offset(view, cx), rest);
+                return seen;
+            }
+            next_frame(cx);
+            seen.push(offset(view, cx));
+        }
+        panic!("still moving after 60 frames: {seen:?}");
+    }
+
+    fn list_offset(view: &Entity<Radar>, cx: &mut VisualTestContext) -> Pixels {
+        view.read_with(cx, |this, _| this.scroll.0.borrow().base_handle.offset().y)
+    }
+
+    /// Turns the mouse wheel by `lines` (negative is down) over `name`.
+    fn wheel(name: &'static str, lines: f32, cx: &mut VisualTestContext) {
+        let position = cx.debug_bounds(name).unwrap().center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., lines)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    fn long_readme() -> Backend {
+        with_readme("A paragraph of the README.\n\n".repeat(120))
+    }
+
+    /// From one offset to the next, always the same way and never still.
+    fn steady(seen: &[Pixels]) -> bool {
+        seen.windows(2).all(|pair| pair[1] < pair[0])
+    }
+
+    #[gpui::test]
+    fn a_wheel_notch_glides_the_pane_to_where_the_jump_would_go(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        // Turned off, as with RADAR_SMOOTH_SCROLL=off: one jump, no frames.
+        wheel("detail", -3., cx);
+        let jump = pane_offset(&view, cx);
+        assert!(jump < px(0.), "{jump:?}");
+        at_rest(&view, cx);
+
+        view.update(cx, |this, _| {
+            this.detail_scroll.set_offset(gpui::point(px(0.), px(0.)))
+        });
+        settle(cx);
+        glide_on(&view, cx);
+        wheel("detail", -3., cx);
+        assert_eq!(pane_offset(&view, cx), px(0.), "jumped at once");
+        let seen = glide_to_rest(&view, cx, pane_offset);
+        assert!(seen.len() >= 6, "{seen:?}");
+        assert!(steady(&seen), "{seen:?}");
+        assert_eq!(seen.last(), Some(&jump));
+    }
+
+    #[gpui::test]
+    fn wheel_notches_in_a_row_add_up_and_stop_at_the_ends(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        // How far one notch jumps with gliding off.
+        wheel("detail", -3., cx);
+        let notch = -pane_offset(&view, cx);
+        wheel("detail", 3., cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        glide_on(&view, cx);
+        // At the top, a notch up goes nowhere and asks for no frames.
+        wheel("detail", 3., cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        at_rest(&view, cx);
+
+        // Three notches, each before the last has ended.
+        let mut seen = vec![px(0.)];
+        for _ in 0..3 {
+            wheel("detail", -3., cx);
+            assert_eq!(Some(&pane_offset(&view, cx)), seen.last(), "jumped");
+            next_frame(cx);
+            seen.push(pane_offset(&view, cx));
+        }
+        seen.extend(glide_to_rest(&view, cx, pane_offset));
+        assert!(steady(&seen), "{seen:?}");
+        assert_eq!(seen.last(), Some(&(-notch * 3.)));
+
+        // At the end, a notch down goes nowhere either.
+        focus_pane(&view, cx);
+        view.update(cx, |this, _| this.smooth = false);
+        // The README is laid out as it comes into view, so its end can move
+        // on once reached.
+        for _ in 0..5 {
+            cx.simulate_keystrokes("end");
+            settle(cx);
+        }
+        glide_on(&view, cx);
+        let end = pane_end(&view, cx);
+        assert_eq!(pane_offset(&view, cx), end);
+        wheel("detail", -3., cx);
+        assert_eq!(pane_offset(&view, cx), end);
+        at_rest(&view, cx);
+        assert_eq!(pane_offset(&view, cx), end);
+    }
+
+    #[gpui::test]
+    fn a_touchpad_moves_the_pane_at_once(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        glide_on(&view, cx);
+        let position = cx.debug_bounds("detail").unwrap().center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-37.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert_eq!(pane_offset(&view, cx), px(-37.));
+        at_rest(&view, cx);
+        assert_eq!(pane_offset(&view, cx), px(-37.));
+    }
+
+    #[gpui::test]
+    fn the_scroll_keys_glide_the_pane(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        let page = cx.debug_bounds("detail").unwrap().size.height - px(PAGE_OVERLAP);
+        glide_on(&view, cx);
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        let seen = glide_to_rest(&view, cx, pane_offset);
+        assert!(seen.len() >= 6 && steady(&seen), "{seen:?}");
+        assert_eq!(seen.last(), Some(&-page));
+
+        // Two pages in a row go two pages on.
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        next_frame(cx);
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        glide_to_rest(&view, cx, pane_offset);
+        assert_eq!(pane_offset(&view, cx), -page * 3.);
+
+        // End, Home and Space on the pane glide too.
+        focus_pane(&view, cx);
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert_eq!(pane_offset(&view, cx), -page * 3.);
+        glide_to_rest(&view, cx, pane_offset);
+        assert_eq!(pane_offset(&view, cx), pane_end(&view, cx));
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        glide_to_rest(&view, cx, pane_offset);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        glide_to_rest(&view, cx, pane_offset);
+        assert_eq!(pane_offset(&view, cx), -page);
+    }
+
+    #[gpui::test]
+    fn another_result_opens_at_the_top_with_no_motion_left(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", long_readme(), cx);
+        glide_on(&view, cx);
+        wheel("detail", -3., cx);
+        wheel("detail", -3., cx);
+        next_frame(cx);
+        assert!(pane_offset(&view, cx) < px(0.));
+        cx.simulate_keystrokes("down");
+        settle(cx);
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        at_rest(&view, cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+    }
+
+    #[gpui::test]
+    fn the_result_list_glides_with_the_wheel_and_the_arrows(cx: &mut TestAppContext) {
+        let (backend, _) = counting(200, &Arc::new(AtomicBool::new(true)));
+        let (view, cx) = open("alpha", backend, cx);
+        wheel("results", -3., cx);
+        let notch = -list_offset(&view, cx);
+        assert!(notch > px(0.));
+        wheel("results", 3., cx);
+        assert_eq!(list_offset(&view, cx), px(0.));
+        glide_on(&view, cx);
+        wheel("results", -3., cx);
+        assert_eq!(list_offset(&view, cx), px(0.), "jumped at once");
+        let seen = glide_to_rest(&view, cx, list_offset);
+        assert!(seen.len() >= 6 && steady(&seen), "{seen:?}");
+        assert_eq!(seen.last(), Some(&-notch));
+        wheel("results", 3., cx);
+        glide_to_rest(&view, cx, list_offset);
+        assert_eq!(list_offset(&view, cx), px(0.));
+
+        // Down past the bottom of the view glides the list along.
+        focus_list(&view, cx);
+        let mut moved = Vec::new();
+        for _ in 0..40 {
+            cx.simulate_keystrokes("down");
+            cx.run_until_parked();
+            moved.extend(glide_to_rest(&view, cx, list_offset));
+        }
+        assert!(moved.len() > 6 && steady(&moved), "{moved:?}");
+        // The selected row ends in view: gpui's own jump to it has nothing to do.
+        let (offset, selected) = view.read_with(cx, |this, _| {
+            (this.scroll.0.borrow().base_handle.offset().y, this.selected)
+        });
+        assert_eq!(selected, Some(40));
+        view.update(cx, |this, _| {
+            this.scroll.scroll_to_item(40, ScrollStrategy::Nearest)
+        });
+        settle(cx);
+        assert_eq!(list_offset(&view, cx), offset);
+        // Up past the top of the view glides it back.
+        for _ in 0..40 {
+            cx.simulate_keystrokes("up");
+            cx.run_until_parked();
+            glide_to_rest(&view, cx, list_offset);
+        }
+        assert_eq!(list_offset(&view, cx), px(0.));
+    }
+
     /// A backend whose search service is up while `search_up` is true, with
     /// the searches and the fallback's answers counted.
     fn counted_outage(

@@ -124,6 +124,16 @@ pub fn text(key: &str) -> String {
         .unwrap_or_else(|| key.to_string())
 }
 
+/// `text`, borrowed from the compiled-in tables, for places that hand out a
+/// `&str` with no owner of their own.
+pub fn text_static(key: &'static str) -> &'static str {
+    let tables: &'static [HashMap<String, String>] = &TABLES;
+    tables[current().index()]
+        .get(key)
+        .or_else(|| tables[Lang::En.index()].get(key))
+        .map_or(key, String::as_str)
+}
+
 /// The form of `key` for the number `n`: `key.one` or `key.other`.
 pub fn text_n(key: &str, n: u64) -> String {
     let form = if current().is_one(n) { "one" } else { "other" };
@@ -244,6 +254,7 @@ mod tests {
         let sources = [
             include_str!("app.rs"),
             include_str!("api.rs"),
+            include_str!("markdown.rs"),
             include_str!("selectable_text.rs"),
             include_str!("main.rs"),
         ];
