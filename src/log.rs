@@ -16,7 +16,8 @@ pub fn path() -> Option<PathBuf> {
     dirs::data_local_dir().map(|dir| dir.join("radar").join("radar.log"))
 }
 
-/// Records a warning or error.
+/// Records a warning or error. The line is written by a thread of its own,
+/// so the interface never waits for the disk.
 pub fn error(message: impl AsRef<str>) {
     let message = message.as_ref();
     if cfg!(debug_assertions) {
@@ -27,9 +28,50 @@ pub fn error(message: impl AsRef<str>) {
         lines.push(message.to_string());
     }
     #[cfg(not(test))]
-    if let Some(path) = path() {
-        // Nothing sensible is left to do if the log itself can't be written.
-        let _ = append(&path, message, MAX_BYTES);
+    {
+        static WRITER: std::sync::OnceLock<Option<Writer>> = std::sync::OnceLock::new();
+        let writer = WRITER.get_or_init(|| {
+            let path = path()?;
+            // Nothing sensible is left to do if the log itself can't be
+            // written.
+            Writer::start(move |line| {
+                let _ = append(&path, line, MAX_BYTES);
+            })
+        });
+        if let Some(writer) = writer {
+            writer.send(message);
+        }
+    }
+}
+
+/// Hands lines to a thread that writes them, in order, one at a time.
+pub struct Writer {
+    lines: std::sync::Mutex<std::sync::mpsc::Sender<String>>,
+}
+
+impl Writer {
+    /// Starts the thread, which calls `write` for each line. `None` if the
+    /// thread can't be started.
+    pub fn start(mut write: impl FnMut(&str) + Send + 'static) -> Option<Self> {
+        let (lines, queue) = std::sync::mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("log".into())
+            .spawn(move || {
+                for line in queue {
+                    write(&line);
+                }
+            })
+            .ok()?;
+        Some(Writer {
+            lines: std::sync::Mutex::new(lines),
+        })
+    }
+
+    /// Queues a line and returns at once.
+    pub fn send(&self, line: &str) {
+        if let Ok(lines) = self.lines.lock() {
+            let _ = lines.send(line.to_string());
+        }
     }
 }
 
@@ -144,6 +186,31 @@ mod tests {
         );
         assert!(std::fs::metadata(&path).unwrap().len() < 200);
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn lines_are_written_by_another_thread_in_order() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (written, read) = std::sync::mpsc::channel::<String>();
+        let writer = Writer::start(move |line| {
+            // The disk is slow: the first write waits to be let through.
+            if line == "first" {
+                wait.recv().unwrap();
+            }
+            written.send(line.to_string()).unwrap();
+        })
+        .unwrap();
+        // Sending returns while the write is still held up.
+        writer.send("first");
+        writer.send("second");
+        assert!(
+            read.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        release.send(()).unwrap();
+        let timeout = std::time::Duration::from_secs(5);
+        assert_eq!(read.recv_timeout(timeout).unwrap(), "first");
+        assert_eq!(read.recv_timeout(timeout).unwrap(), "second");
     }
 
     #[test]

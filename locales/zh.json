@@ -118,6 +118,7 @@
   "readme.failed": "无法加载 README。",
   "readme.failed_spoken": "无法加载 README。{reason}",
   "readme.too_long": "*这个 README 很长。打开仓库阅读其余部分。*",
+  "detail.description_too_long": "*这段描述很长。在网页上打开以阅读其余部分。*",
   "hint.move": "移动",
   "hint.open": "打开",
   "hint.save": "保存",
