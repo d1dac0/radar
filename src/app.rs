@@ -372,6 +372,12 @@ pub struct Radar {
     detail_seen: Option<(u64, Option<usize>)>,
     /// Extra repository data from the seed node, by RID.
     details: std::collections::HashMap<String, DetailState>,
+    /// The names of the repositories in `results`, by RID, so an issue or
+    /// patch from one of them is named without asking the seed node.
+    repo_names: std::collections::HashMap<String, String>,
+    /// "Show repository" searched for one: when that search's answer (by its
+    /// generation) has it, it is opened.
+    open_on_answer: Option<(u64, String)>,
     /// The RIDs in `details`, least recently selected first.
     detail_order: std::collections::VecDeque<String>,
     /// Bumped on every selection change, so a pending detail load for a row
@@ -531,6 +537,8 @@ impl Radar {
             detail_key: None,
             detail_seen: None,
             details: std::collections::HashMap::new(),
+            repo_names: std::collections::HashMap::new(),
+            open_on_answer: None,
             detail_order: std::collections::VecDeque::new(),
             detail_wait: 0,
             update: None,
@@ -1140,6 +1148,14 @@ impl Radar {
                         {
                             this.selected = Some(0);
                         }
+                        if let Some((_, rid)) =
+                            this.open_on_answer.take_if(|(asked, _)| *asked == generation)
+                            && let Some(ix) = this.results.iter().position(|result| {
+                                matches!(result, SearchResult::Repo(repo) if repo.rid == rid)
+                            })
+                        {
+                            this.open_listed(ix, cx);
+                        }
                         this.elapsed = Some(started.elapsed());
                     }
                     Err(message) => {
@@ -1262,6 +1278,11 @@ impl Radar {
             self.detail_wait += 1;
             let selected_rid = match self.selected_result() {
                 Some(SearchResult::Repo(repo)) => Some(repo.rid.clone()),
+                // An issue or patch needs its repository's name, from the
+                // same call, unless the list already names it.
+                Some(result) if !self.repo_names.contains_key(result.rid()) => {
+                    Some(result.rid().to_string())
+                }
                 _ => None,
             };
             // Loads for repositories no longer selected are told to stop.
@@ -1387,7 +1408,11 @@ impl Radar {
                         DetailState::Failed(format!("{error:#}"))
                     }
                 };
+                let named = matches!(&state, DetailState::Ready(detail) if detail.name.is_some());
                 this.details.insert(rid.clone(), state);
+                if named {
+                    this.forget_rows_of(&rid);
+                }
                 // A README shown for this repository is built again.
                 if this.readme_for.as_ref() == Some(&rid) {
                     this.readme_for = None;
@@ -1700,6 +1725,14 @@ impl Radar {
     /// Replaces the results, and drops what was worked out from the old ones.
     fn set_results(&mut self, results: Vec<SearchResult>) {
         self.results = results;
+        self.repo_names = self
+            .results
+            .iter()
+            .filter_map(|result| match result {
+                SearchResult::Repo(repo) => Some((repo.rid.clone(), repo.name.clone()?)),
+                _ => None,
+            })
+            .collect();
         self.results_version += 1;
         self.list_smooth.stop();
         self.rows.clear();
@@ -1763,9 +1796,76 @@ impl Radar {
         if self.rows.len() != self.results.len() {
             self.rows.resize(self.results.len(), None);
         }
-        self.rows[ix]
-            .get_or_insert_with(|| Rc::new(RowText::new(&self.results[ix])))
-            .clone()
+        if let Some(row) = &self.rows[ix] {
+            return row.clone();
+        }
+        let result = &self.results[ix];
+        let repo = match result {
+            SearchResult::Repo(_) => None,
+            _ => self.repo_name(result.rid()),
+        };
+        let row = Rc::new(RowText::new(result, repo.as_deref()));
+        self.rows[ix] = Some(row.clone());
+        row
+    }
+
+    /// The name of repository `rid`, when Radar knows it: from a repository
+    /// in the list, or from the seed node's answer about it.
+    fn repo_name(&self, rid: &str) -> Option<String> {
+        self.repo_names
+            .get(rid)
+            .cloned()
+            .or_else(|| match self.details.get(rid) {
+                Some(DetailState::Ready(detail)) => detail.name.clone(),
+                _ => None,
+            })
+    }
+
+    /// Issue and patch rows of repository `rid` are made again, to name it.
+    fn forget_rows_of(&mut self, rid: &str) {
+        for (row, result) in self.rows.iter_mut().zip(&self.results) {
+            if result.rid() == rid && result.kind() != Kind::Repo {
+                *row = None;
+            }
+        }
+    }
+
+    /// Opens the repository an issue or patch belongs to: selects it when
+    /// the list has it, and otherwise searches for it by name (or by RID
+    /// when the name is not known) and opens it from the answer.
+    fn show_repository(&mut self, rid: String, cx: &mut Context<Self>) {
+        let listed = self
+            .results
+            .iter()
+            .position(|result| matches!(result, SearchResult::Repo(repo) if repo.rid == rid));
+        if let Some(ix) = listed {
+            self.open_listed(ix, cx);
+            return;
+        }
+        let query = self.repo_name(&rid).unwrap_or_else(|| rid.clone());
+        // The new search takes the place of one kept for later.
+        self.search_snapshot = None;
+        self.input
+            .update(cx, |input, cx| input.set_content(&query, cx));
+        if self.view == View::Search {
+            self.run_query(query, false, cx);
+        } else {
+            self.set_view(View::Search, cx);
+        }
+        self.open_on_answer = Some((self.generation, rid));
+    }
+
+    /// Selects result `ix`, showing it if the tab hid it, and scrolls to it.
+    fn open_listed(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let kind = self.results[ix].kind();
+        if self.filter.is_some_and(|filter| filter != kind) {
+            self.filter = None;
+        }
+        self.selected = Some(ix);
+        if let Ok(position) = self.visible(cx).binary_search(&ix) {
+            self.scroll.scroll_to_item(position, ScrollStrategy::Top);
+        }
+        cx.notify();
     }
 
     fn move_selection(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -3160,6 +3260,7 @@ impl Radar {
                 }
             }
             SearchResult::Issue(_) | SearchResult::Patch(_) => {
+                extras = extras.child(self.repo_line(&rid, cx));
                 if let Some(id) = result.id() {
                     extras = extras.child(self.copy_line(
                         "item-id",
@@ -3422,6 +3523,65 @@ impl Radar {
             .child(icon("icons/copy.svg", 14., theme::text_faint()))
             .on_click(
                 cx.listener(move |this, _: &ClickEvent, _, cx| this.copy(value.clone(), &what, cx)),
+            )
+    }
+
+    /// The repository an issue or patch belongs to, by name once known, with
+    /// a way to open it in Radar.
+    fn repo_line(&self, rid: &str, cx: &mut Context<Self>) -> Div {
+        let label = t!("line.repository");
+        let name = self.repo_name(rid);
+        let shown = name.clone().unwrap_or_else(|| short(rid, 14, 6));
+        let show = t!("action.show_repository");
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py(px(10.))
+            .rounded_lg()
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(icon("icons/repo.svg", 15., theme::text_dim()))
+            .child(
+                div()
+                    .w(px(84.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme::text_dim())
+                    .truncate()
+                    .child(label.clone()),
+            )
+            .child(
+                div()
+                    .id("repo-name")
+                    .says(t!("copy.describe", label = label, value = shown))
+                    .flex_1()
+                    .truncate()
+                    .text_xs()
+                    .when(name.is_some(), |el| el.font_weight(FontWeight::MEDIUM))
+                    .when(name.is_none(), |el| el.font_family(theme::mono_font()))
+                    .child(shown),
+            )
+            .child(
+                div()
+                    .id("show-repository")
+                    .debug_selector(|| "show-repository".to_string())
+                    .control(Role::Link, show.clone())
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .text_xs()
+                    .text_color(theme::accent())
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(theme::text()))
+                    .child(show)
+                    .on_click({
+                        let rid = rid.to_string();
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.show_repository(rid.clone(), cx)
+                        })
+                    }),
             )
     }
 }
@@ -3692,7 +3852,8 @@ fn focus_ring() -> gpui::BoxShadow {
 /// language rather than on every draw.
 struct RowText {
     title: SharedString,
-    /// The shortened RID, or "Issue …" / "Patch …".
+    /// The shortened RID, or "Issue · " and the repository's name (or its
+    /// shortened RID while the name is not known).
     subtitle: SharedString,
     /// The description on one line, cut short.
     preview: SharedString,
@@ -3705,13 +3866,21 @@ struct RowText {
 }
 
 impl RowText {
-    fn new(result: &SearchResult) -> Self {
+    /// `repo` is the name of the repository an issue or patch belongs to,
+    /// when known; the row shows it in place of the shortened RID.
+    fn new(result: &SearchResult, repo: Option<&str>) -> Self {
         let kind = result.kind();
         let title = result.title().to_string();
+        let from = || repo.map_or_else(|| short(result.rid(), 10, 4), str::to_string);
         let subtitle = match kind {
             Kind::Repo => short(result.rid(), 14, 6),
-            Kind::Issue => t!("row.issue", id = short(result.rid(), 10, 4)),
-            Kind::Patch => t!("row.patch", id = short(result.rid(), 10, 4)),
+            Kind::Issue => t!("row.issue", id = from()),
+            Kind::Patch => t!("row.patch", id = from()),
+        };
+        let kind_spoken = match (kind, repo) {
+            (Kind::Issue, Some(repo)) => t!("spoken.issue_in", repo = repo),
+            (Kind::Patch, Some(repo)) => t!("spoken.patch_in", repo = repo),
+            _ => subtitle_spoken(kind),
         };
         let updated = result.updated();
         let spoken_updated = if updated.is_empty() {
@@ -3720,7 +3889,7 @@ impl RowText {
             t!("spoken.updated", when = updated)
         };
         Self {
-            spoken: [title.clone(), subtitle_spoken(kind)].join(&t!("spoken.join")),
+            spoken: [title.clone(), kind_spoken].join(&t!("spoken.join")),
             title: title.into(),
             subtitle: subtitle.into(),
             preview: one_line(result.description(), 160).into(),
@@ -4226,8 +4395,10 @@ mod ui_tests {
                     node: "seed.example".to_string(),
                 })
             }),
-            detail: Arc::new(|_, _| {
+            // "rad:zalpha" is named "alpha".
+            detail: Arc::new(|rid: &str, _| {
                 Ok(api::RepoDetail {
+                    name: rid.strip_prefix("rad:z").map(str::to_string),
                     head: Some("abc123".to_string()),
                     seeding: 4,
                     open_issues: 7,
@@ -5349,6 +5520,153 @@ mod ui_tests {
         assert_eq!(spanish, "alpha, repositorio, actualizado hoy");
     }
 
+    fn issue_in(rid: &str, id: &str, title: &str) -> SearchResult {
+        SearchResult::Issue(api::IssueResult {
+            rid: rid.to_string(),
+            id: Some(id.to_string()),
+            title: Some(title.to_string()),
+            description: None,
+            timestamp: None,
+        })
+    }
+
+    fn patch_in(rid: &str, id: &str, title: &str) -> SearchResult {
+        SearchResult::Patch(api::PatchResult {
+            rid: rid.to_string(),
+            id: Some(id.to_string()),
+            title: Some(title.to_string()),
+            description: None,
+            timestamp: None,
+        })
+    }
+
+    /// A backend whose search for "sync" finds an issue in `rad:zalpha` and a
+    /// patch in `rad:zbeta`, and any other search finds beta and alpha. The
+    /// RIDs the seed node was asked about are kept.
+    fn issues_backend() -> (Backend, Arc<std::sync::Mutex<Vec<String>>>) {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|query| {
+            Ok(if query == "sync" {
+                vec![
+                    issue_in("rad:zalpha", "abc1", "Sync stalls"),
+                    patch_in("rad:zbeta", "def2", "Fix sync"),
+                ]
+            } else {
+                vec![repo("beta"), repo("alpha")]
+            })
+        });
+        let detail = backend.detail.clone();
+        backend.detail = Arc::new({
+            let asked = asked.clone();
+            move |rid, cancel| {
+                asked.lock().unwrap().push(rid.to_string());
+                detail(rid, cancel)
+            }
+        });
+        (backend, asked)
+    }
+
+    fn row_label(row: usize, cx: &mut VisualTestContext) -> String {
+        heard(&format!(r#"NamedInteger("row", {row})"#), cx)
+    }
+
+    /// What a screen reader hears for `element`.
+    fn heard(element: &str, cx: &mut VisualTestContext) -> String {
+        spoken(&a11y(cx), element)["label"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[gpui::test]
+    fn an_issue_names_its_repository_once_the_selection_rests_on_it(cx: &mut TestAppContext) {
+        let (backend, asked) = issues_backend();
+        let (view, cx) = open("sync", backend, cx);
+        // The first answer opens the issue; its repository's name comes from
+        // the seed node once the selection rests, and the row says it.
+        assert_eq!(*asked.lock().unwrap(), ["rad:zalpha"]);
+        assert_eq!(row_label(0, cx), "Sync stalls, issue in alpha");
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.rows[0].as_ref().unwrap().subtitle, "Issue · alpha");
+        });
+        assert_eq!(heard(r#"Name("repo-name")"#, cx), "Repository: alpha");
+        // The patch's repository was never asked about: no name, no request.
+        assert_eq!(row_label(1, cx), "Fix sync, patch");
+        view.read_with(cx, |this, _| {
+            let row = this.rows[1].as_ref().unwrap();
+            assert_eq!(
+                row.subtitle,
+                format!("Patch · {}", short("rad:zbeta", 10, 4))
+            );
+        });
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[gpui::test]
+    fn an_issue_of_an_unknown_repository_keeps_its_id(cx: &mut TestAppContext) {
+        let (mut backend, _) = issues_backend();
+        backend.detail = Arc::new(|_, _| anyhow::bail!("The seed node does not have it"));
+        let (_view, cx) = open("sync", backend, cx);
+        assert_eq!(row_label(0, cx), "Sync stalls, issue");
+        assert_eq!(heard(r#"Name("repo-name")"#, cx), "Repository: rad:zalpha");
+        // It can still be looked for.
+        assert!(cx.debug_bounds("show-repository").is_some());
+    }
+
+    #[gpui::test]
+    fn a_repository_in_the_list_names_its_issues_without_a_request(cx: &mut TestAppContext) {
+        let (mut backend, asked) = issues_backend();
+        backend.search = Arc::new(|_| {
+            Ok(vec![
+                issue_in("rad:zgamma", "abc1", "Sync stalls"),
+                repo("gamma"),
+            ])
+        });
+        let (view, cx) = open("sync", backend, cx);
+        assert_eq!(row_label(0, cx), "Sync stalls, issue in gamma");
+        assert!(asked.lock().unwrap().is_empty());
+        // Show repository selects the repository already listed.
+        click("show-repository", cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.selected, Some(1));
+            assert_eq!(this.active_query, "sync");
+        });
+    }
+
+    #[gpui::test]
+    fn show_repository_searches_for_it_and_opens_it(cx: &mut TestAppContext) {
+        let (backend, _) = issues_backend();
+        let (view, cx) = open("sync", backend, cx);
+        click("show-repository", cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.input_text(cx), "alpha");
+            assert_eq!(this.results_query, "alpha");
+            let open = this.selected_result().expect("the repository is open");
+            assert_eq!((open.kind(), open.rid()), (Kind::Repo, "rad:zalpha"));
+        });
+        assert_eq!(heard(r#"Name("detail-title")"#, cx), "alpha");
+    }
+
+    #[gpui::test]
+    fn show_repository_from_saved_goes_back_to_search(cx: &mut TestAppContext) {
+        let (backend, _) = issues_backend();
+        let (view, cx) = open("sync", backend, cx);
+        // The patch, in rad:zbeta ("rad:zalpha" is not a valid RID, so a
+        // saved issue there would not be listed).
+        click("row-1", cx);
+        click("save", cx);
+        click("nav-saved", cx);
+        click("row-0", cx);
+        click("show-repository", cx);
+        view.read_with(cx, |this, cx| {
+            assert!(this.view == View::Search);
+            assert_eq!(this.input_text(cx), "beta");
+            let open = this.selected_result().expect("the repository is open");
+            assert_eq!((open.kind(), open.rid()), (Kind::Repo, "rad:zbeta"));
+        });
+    }
+
     #[gpui::test]
     fn a_failed_detail_is_retried_from_the_pane_and_on_reselect(cx: &mut TestAppContext) {
         let detail_up = Arc::new(AtomicBool::new(false));
@@ -5459,6 +5777,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.detail = Arc::new(|_, _| {
             Ok(api::RepoDetail {
+                name: None,
                 head: Some("abc123".to_string()),
                 seeding: 1,
                 open_issues: 0,
@@ -5533,6 +5852,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.detail = Arc::new(|_, _| {
             Ok(api::RepoDetail {
+                name: None,
                 head: None,
                 seeding: 1,
                 open_issues: 0,
@@ -5570,6 +5890,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.detail = Arc::new(move |_, _| {
             Ok(api::RepoDetail {
+                name: None,
                 head: None,
                 seeding: 1,
                 open_issues: 0,
