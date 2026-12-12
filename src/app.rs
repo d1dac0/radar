@@ -101,13 +101,17 @@ const DEBOUNCE: Duration = Duration::from_millis(320);
 const TOAST_TIME: Duration = Duration::from_millis(1800);
 /// A problem with the saved index stays on screen long enough to read.
 const INDEX_WARNING_TIME: Duration = Duration::from_secs(8);
-/// After a failed search, go straight to the fallback for this long.
 /// Whether Radar draws the title bar itself, in place of the system's.
 pub const CUSTOM_TITLEBAR: bool = cfg!(any(target_os = "windows", target_os = "macos"));
 const SIDEBAR_WIDTH: f32 = 236.;
 const TITLEBAR_HEIGHT: f32 = 32.;
 
-const SEARCH_RETRY_AFTER: Duration = Duration::from_secs(120);
+/// While the search service is down, searches go straight to the seed
+/// nodes and the service is asked again in the background: first after this
+/// long, then after twice as long each time it is still down, up to
+/// `PROBE_LONGEST`.
+const PROBE_FIRST: Duration = Duration::from_secs(2 * 60);
+const PROBE_LONGEST: Duration = Duration::from_secs(16 * 60);
 /// A repository's detail loads once the selection has rested this long, so
 /// moving through a list doesn't send a request for every row passed.
 const DETAIL_REST: Duration = Duration::from_millis(200);
@@ -327,8 +331,14 @@ pub struct Radar {
     elapsed: Option<Duration>,
     toast: Option<SharedString>,
     toast_generation: u64,
-    /// When the search service last failed.
+    /// When the search service last failed. While set, searches go straight
+    /// to the seed nodes.
     search_down_at: Option<Instant>,
+    /// How long until the service is asked again in the background.
+    probe_wait: Duration,
+    /// Bumped when the outage ends or a new probe is planned, so an older
+    /// planned probe does nothing.
+    probe_generation: u64,
     /// Shown above the results when they come from the fallback.
     notice: Option<FallbackNotice>,
     /// Host name of the seed node that gave the results on screen.
@@ -470,6 +480,8 @@ impl Radar {
             toast: None,
             toast_generation: 0,
             search_down_at: None,
+            probe_wait: PROBE_FIRST,
+            probe_generation: 0,
             notice: None,
             fallback_node: None,
             scroll: UniformListScrollHandle::new(),
@@ -920,6 +932,10 @@ impl Radar {
         }
         let text = self.input_text(cx);
         match (self.view, event) {
+            // A trailing space, or Enter on the search on screen, asks
+            // nothing new.
+            (View::Search, InputEvent::Changed | InputEvent::Submitted)
+                if self.shows_search(&text) => {}
             (View::Search, InputEvent::Changed) if text.is_empty() => self.clear_results(cx),
             (View::Search, InputEvent::Changed) => self.run_query(text, true, cx),
             (View::Search, InputEvent::Submitted) if !text.is_empty() => {
@@ -930,6 +946,19 @@ impl Radar {
                 self.selected = None;
                 cx.notify();
             }
+        }
+    }
+
+    /// True when `query` is the search already loaded or loading, with no
+    /// failure to retry.
+    fn shows_search(&self, query: &str) -> bool {
+        if query.is_empty() || query != self.active_query {
+            return false;
+        }
+        match self.status {
+            Status::Loading => true,
+            Status::Ready => self.stale.is_none() && self.results_query == query,
+            Status::Idle | Status::Failed(_) => false,
         }
     }
 
@@ -1255,9 +1284,73 @@ impl Radar {
     fn set_search_down(&mut self, down: bool, cx: &mut Context<Self>) {
         let was_down = self.search_down_at.is_some();
         self.search_down_at = down.then(Instant::now);
+        if down && !was_down {
+            self.plan_probe(cx);
+        }
+        if !down {
+            // The service answers: no probe is needed, and the next outage
+            // starts again from the shortest wait.
+            self.probe_generation += 1;
+            self.probe_wait = PROBE_FIRST;
+        }
         if was_down != down {
             cx.notify();
         }
+    }
+
+    /// Asks the search service again after `probe_wait`, in the background.
+    /// While it is still down the wait doubles, up to `PROBE_LONGEST`. Once it
+    /// answers, Radar goes back to it, and results on screen that came from
+    /// the seed nodes are asked for again.
+    fn plan_probe(&mut self, cx: &mut Context<Self>) {
+        self.probe_generation += 1;
+        let generation = self.probe_generation;
+        let wait = self.probe_wait;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let Ok(Some((search, query))) = this.read_with(cx, |this, _| {
+                (this.probe_generation == generation && this.search_down_at.is_some()).then(|| {
+                    let query = if this.active_query.is_empty() {
+                        format!("type:{}", Kind::Repo.query_name())
+                    } else {
+                        this.active_query.clone()
+                    };
+                    (this.backend.search.clone(), query)
+                })
+            }) else {
+                return;
+            };
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { search(&query) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.probe_generation != generation || this.search_down_at.is_none() {
+                    // A search by the user settled it meanwhile.
+                    return;
+                }
+                match outcome {
+                    // The service is up, even if it refused this search.
+                    Ok(_) | Err(api::SearchError::Failed(_)) => {
+                        log::error("Search answers again");
+                        this.set_search_down(false, cx);
+                        let from_seeds = this.notice.is_some()
+                            && matches!(this.status, Status::Ready)
+                            && this.view != View::Saved
+                            && !this.active_query.is_empty();
+                        if from_seeds {
+                            this.run_query(this.active_query.clone(), false, cx);
+                        }
+                    }
+                    Err(api::SearchError::Down(_)) => {
+                        this.probe_wait = (this.probe_wait * 2).min(PROBE_LONGEST);
+                        this.plan_probe(cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Asks the search service, and the seed node if the service is down.
@@ -1277,8 +1370,8 @@ impl Radar {
         let (skip_search, backend, cancel) = this
             .read_with(cx, |this, _| {
                 (
-                    this.search_down_at
-                        .is_some_and(|at| at.elapsed() < SEARCH_RETRY_AFTER),
+                    // While it is down, the background probe asks it.
+                    this.search_down_at.is_some(),
                     this.backend.clone(),
                     this.search_cancel.clone(),
                 )
@@ -5871,5 +5964,175 @@ mod ui_tests {
             .advance_clock(INDEX_WARNING_TIME + Duration::from_millis(50));
         cx.run_until_parked();
         assert!(view.read_with(cx, |this, _| this.toast.is_none()));
+    }
+    /// A backend whose search service is up while `search_up` is true, with
+    /// the searches and the fallback's answers counted.
+    fn counted_outage(
+        search_up: &Arc<AtomicBool>,
+    ) -> (Backend, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let searches = Arc::new(AtomicUsize::new(0));
+        let fallbacks = Arc::new(AtomicUsize::new(0));
+        let mut backend = backend(search_up);
+        let search = backend.search.clone();
+        backend.search = Arc::new({
+            let searches = searches.clone();
+            move |query| {
+                searches.fetch_add(1, Ordering::SeqCst);
+                search(query)
+            }
+        });
+        let fallback = backend.fallback.clone();
+        backend.fallback = Arc::new({
+            let fallbacks = fallbacks.clone();
+            move |query, cancel| {
+                fallbacks.fetch_add(1, Ordering::SeqCst);
+                fallback(query, cancel)
+            }
+        });
+        (backend, searches, fallbacks)
+    }
+
+    #[gpui::test]
+    fn while_search_is_down_searches_go_to_the_seed_nodes_and_search_is_probed(
+        cx: &mut TestAppContext,
+    ) {
+        let search_up = Arc::new(AtomicBool::new(false));
+        let (backend, searches, fallbacks) = counted_outage(&search_up);
+        let (view, cx) = open("alpha", backend, cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 1);
+
+        // A new search, minutes later, goes straight to the seed nodes.
+        cx.executor().advance_clock(Duration::from_secs(90));
+        cx.simulate_keystrokes(&command("k"));
+        cx.simulate_input("beta");
+        settle(cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 2);
+
+        // The service is asked again in the background two minutes after it
+        // went down, then after four more, then after eight more.
+        cx.executor().advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+        cx.executor().advance_clock(Duration::from_secs(3 * 60));
+        cx.run_until_parked();
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+        cx.executor().advance_clock(Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(searches.load(Ordering::SeqCst), 3);
+        view.read_with(cx, |this, _| {
+            assert!(this.search_down_at.is_some());
+            assert!(this.notice.is_some());
+        });
+
+        // Once it answers, Radar goes back to it by itself.
+        search_up.store(true, Ordering::SeqCst);
+        cx.executor().advance_clock(Duration::from_secs(7 * 60));
+        cx.run_until_parked();
+        assert_eq!(searches.load(Ordering::SeqCst), 3);
+        cx.executor().advance_clock(Duration::from_secs(60));
+        settle(cx);
+        // The probe, then the search on screen asked again.
+        assert_eq!(searches.load(Ordering::SeqCst), 5);
+        view.read_with(cx, |this, _| {
+            assert!(this.search_down_at.is_none());
+            assert!(this.notice.is_none());
+            assert_eq!(this.results.len(), 3);
+            assert_eq!(this.active_query, "beta");
+        });
+
+        // No more probes once it is up.
+        cx.executor().advance_clock(PROBE_LONGEST * 2);
+        cx.run_until_parked();
+        assert_eq!(searches.load(Ordering::SeqCst), 5);
+    }
+
+    #[gpui::test]
+    fn the_probe_waits_no_longer_than_the_longest_wait(cx: &mut TestAppContext) {
+        let search_up = Arc::new(AtomicBool::new(false));
+        let (backend, searches, _) = counted_outage(&search_up);
+        let (view, cx) = open("alpha", backend, cx);
+        // 2 + 4 + 8 + 16 minutes: four probes.
+        cx.executor().advance_clock(Duration::from_secs(30 * 60));
+        cx.run_until_parked();
+        assert_eq!(searches.load(Ordering::SeqCst), 5);
+        view.read_with(cx, |this, _| assert_eq!(this.probe_wait, PROBE_LONGEST));
+        // Then every sixteen minutes.
+        cx.executor().advance_clock(PROBE_LONGEST);
+        cx.run_until_parked();
+        assert_eq!(searches.load(Ordering::SeqCst), 6);
+    }
+
+    #[gpui::test]
+    fn try_search_again_asks_the_service_at_once(cx: &mut TestAppContext) {
+        let search_up = Arc::new(AtomicBool::new(false));
+        let (backend, searches, _) = counted_outage(&search_up);
+        let (view, cx) = open("alpha", backend, cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+        // Still down: it is asked, and the seed nodes answer again.
+        click("retry-search", cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+        view.read_with(cx, |this, _| {
+            assert!(this.search_down_at.is_some());
+            assert!(this.notice.is_some());
+        });
+        // An older planned probe was replaced: only one probe runs.
+        cx.executor()
+            .advance_clock(PROBE_FIRST + Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(searches.load(Ordering::SeqCst), 3);
+    }
+
+    #[gpui::test]
+    fn the_search_on_screen_is_not_asked_again(cx: &mut TestAppContext) {
+        let (backend, searches) = counted(3);
+        let (view, cx) = open("alpha", backend, cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+
+        // A trailing space, then Enter, on the loaded search.
+        cx.simulate_keystrokes("end");
+        cx.simulate_input(" ");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+        view.read_with(cx, |this, _| assert!(matches!(this.status, Status::Ready)));
+
+        // Different text is a new search.
+        cx.simulate_input("x");
+        settle(cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+
+        // While a search is loading, the same text again does not restart it.
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        cx.simulate_input(" ");
+        settle(cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 3);
+
+        // After a failure the same text is asked again.
+        let failing = Arc::new(AtomicBool::new(true));
+        view.update(cx, |this, _| {
+            let failing = failing.clone();
+            let search = this.backend.search.clone();
+            this.backend.search = Arc::new(move |query| {
+                if failing.load(Ordering::SeqCst) {
+                    Err(api::SearchError::Failed(anyhow::anyhow!("status 400")))
+                } else {
+                    search(query)
+                }
+            });
+        });
+        cx.simulate_input("y");
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(this.stale.is_some() || matches!(this.status, Status::Failed(_)))
+        });
+        failing.store(false, Ordering::SeqCst);
+        let before = searches.load(Ordering::SeqCst);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(searches.load(Ordering::SeqCst), before + 1);
     }
 }
