@@ -140,5 +140,8 @@
   "link.disguised": "Este enlace abre {real}, no {shown}",
   "language.name": "Idioma: {language}",
   "language.menu": "Idiomas",
-  "pane.reading": "Panel de lectura"
+  "pane.reading": "Panel de lectura",
+  "spoken.issue_in": "issue en {repo}",
+  "spoken.patch_in": "parche en {repo}",
+  "action.show_repository": "Mostrar repositorio"
 }

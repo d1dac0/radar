@@ -1219,7 +1219,10 @@ fn parse_repo_detail(json: &str) -> Result<RepoDetail> {
     let (name, meta) = repo
         .payloads
         .project
-        .map(|project| (non_blank(project.data.name), project.meta))
+        .map(|project| {
+            let name = project.data.name.map(|name| shown_line(&name));
+            (non_blank(name), project.meta)
+        })
         .unwrap_or_default();
     Ok(RepoDetail {
         name,
@@ -1475,6 +1478,11 @@ mod tests {
         .unwrap();
         assert_eq!(detail.delegates[0].alias.as_deref(), Some("liw "));
         assert_eq!(detail.delegates[0].did, "did:key:z6Mkg");
+        let named = parse_repo_detail(
+            r#"{"rid":"rad:zwTx","payloads":{"xyz.radicle.project":{"data":{"name":"heart\u202Ewood"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(named.name.as_deref(), Some("heartwood"));
         let readme =
             parse_readme(r##"{"binary":false,"name":"READ\u202EME.md","content":"# Hi"}"##)
                 .unwrap()

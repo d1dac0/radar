@@ -140,5 +140,8 @@
   "link.disguised": "Ce lien ouvre {real}, pas {shown}",
   "language.name": "Langue : {language}",
   "language.menu": "Langues",
-  "pane.reading": "Volet de lecture"
+  "pane.reading": "Volet de lecture",
+  "spoken.issue_in": "ticket dans {repo}",
+  "spoken.patch_in": "correctif dans {repo}",
+  "action.show_repository": "Afficher le dépôt"
 }
