@@ -105,7 +105,9 @@ type FallbackFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::FallbackAnsw
 type DetailFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::RepoDetail> + Send + Sync;
 type ReleaseFn = dyn Fn() -> anyhow::Result<updates::Release> + Send + Sync;
 type LocalReposFn = dyn Fn() -> std::collections::HashSet<String> + Send + Sync;
-type CloneFn = dyn Fn(&str, &std::path::Path) -> anyhow::Result<std::path::PathBuf> + Send + Sync;
+type CloneFn = dyn Fn(&str, &std::path::Path, &api::Cancel) -> anyhow::Result<std::path::PathBuf>
+    + Send
+    + Sync;
 
 /// Where Radar gets its data. The tests swap in canned answers.
 #[derive(Clone)]
@@ -126,7 +128,8 @@ pub struct Backend {
     pub language_path: Option<std::path::PathBuf>,
     /// Repository ids the local Radicle node already has.
     pub local_repos: Arc<LocalReposFn>,
-    /// Clones a repository into a folder with `rad`; `None` without `rad`.
+    /// Clones a repository into a folder with `rad`, until the `Cancel` is
+    /// set; `None` without `rad`.
     pub clone: Option<Arc<CloneFn>>,
 }
 
@@ -144,9 +147,11 @@ impl Backend {
             language_path: i18n::setting_path(),
             local_repos: Arc::new(crate::local_node::local_repos),
             clone: crate::local_node::find_rad().map(|rad| {
-                Arc::new(move |rid: &str, dir: &std::path::Path| {
-                    crate::local_node::clone(&rad, rid, dir)
-                }) as Arc<CloneFn>
+                Arc::new(
+                    move |rid: &str, dir: &std::path::Path, cancel: &api::Cancel| {
+                        crate::local_node::clone(&rad, rid, dir, cancel)
+                    },
+                ) as Arc<CloneFn>
             }),
         }
     }
@@ -274,9 +279,12 @@ pub struct Radar {
     local: std::collections::HashSet<String>,
     /// Clones started from the reading pane, by repository id.
     clones: std::collections::HashMap<String, CloneState>,
+    /// Stops a running clone: the Cancel button, or Radar quitting.
+    clone_cancels: std::collections::HashMap<String, api::Cancel>,
     _input_events: Subscription,
     _appearance: Subscription,
     _activation: gpui::Subscription,
+    _quit: Subscription,
 }
 
 impl Radar {
@@ -298,6 +306,14 @@ impl Radar {
             if window.is_window_active() {
                 this.refresh_local(cx);
             }
+        });
+        // No `rad clone` outlives Radar.
+        let quit = cx.on_app_quit(|this, _| {
+            for cancel in this.clone_cancels.values() {
+                cancel.cancel();
+            }
+            crate::local_node::end_all_clones();
+            async {}
         });
         window.focus(&input.focus_handle(cx), cx);
         if !initial_query.trim().is_empty() {
@@ -353,9 +369,11 @@ impl Radar {
             detail_cancels: std::collections::HashMap::new(),
             local: std::collections::HashSet::new(),
             clones: std::collections::HashMap::new(),
+            clone_cancels: std::collections::HashMap::new(),
             _input_events: input_events,
             _appearance: appearance,
             _activation: activation,
+            _quit: quit,
         };
         if let Some(warning) = index_warning {
             log::error(&warning);
@@ -423,24 +441,31 @@ impl Radar {
             return;
         }
         self.clones.insert(rid.clone(), CloneState::Running);
+        let cancel = api::Cancel::default();
+        self.clone_cancels.insert(rid.clone(), cancel.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn({
                     let rid = rid.clone();
-                    async move { clone(&rid, &dir) }
+                    async move { clone(&rid, &dir, &cancel) }
                 })
                 .await;
             this.update(cx, |this, cx| {
+                this.clone_cancels.remove(&rid);
                 let state = match outcome {
                     Ok(path) => {
                         this.refresh_local(cx);
                         CloneState::Done(path)
                     }
+                    Err(error) if api::was_cancelled(&error) => CloneState::Cancelled,
                     Err(error) => {
                         log::error(format!("Could not clone {rid}: {error:#}"));
-                        CloneState::Failed(format!("{error:#}"))
+                        match error.downcast_ref::<crate::local_node::TimedOut>() {
+                            Some(timed_out) => CloneState::TimedOut(timed_out.0.as_secs() / 60),
+                            None => CloneState::Failed(format!("{error:#}")),
+                        }
                     }
                 };
                 this.clones.insert(rid, state);
@@ -449,6 +474,14 @@ impl Radar {
             .ok();
         })
         .detach();
+    }
+
+    /// Stops the clone of `rid`, if one is running. Its state turns to
+    /// `Cancelled` once `rad` has ended.
+    fn cancel_clone(&mut self, rid: &str) {
+        if let Some(cancel) = self.clone_cancels.get(rid) {
+            cancel.cancel();
+        }
     }
 
     /// The Clone button and what the last clone of `rid` did.
@@ -467,10 +500,19 @@ impl Radar {
             Some(CloneState::Failed(why)) => {
                 Some((t!("clone.failed", why = why), theme::danger(), Role::Alert))
             }
+            Some(CloneState::TimedOut(minutes)) => Some((
+                t!("clone.timed_out", minutes = minutes),
+                theme::danger(),
+                Role::Alert,
+            )),
+            Some(CloneState::Cancelled) => {
+                Some((t!("clone.cancelled"), theme::text_dim(), Role::Status))
+            }
             None => None,
         };
         let running = state == Some(&CloneState::Running);
         let rid = rid.to_string();
+        let cancel_rid = rid.clone();
         Some(
             div()
                 .flex()
@@ -481,6 +523,15 @@ impl Radar {
                         button("clone-rad", "icons/download.svg", t!("clone.button")).on_click(
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.pick_and_clone(rid.clone(), cx)
+                            }),
+                        ),
+                    )
+                })
+                .when(running, |el| {
+                    el.child(
+                        button("clone-cancel", "icons/win-close.svg", t!("clone.cancel")).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, _| {
+                                this.cancel_clone(&cancel_rid)
                             }),
                         ),
                     )
@@ -2981,6 +3032,10 @@ enum CloneState {
     Running,
     Done(std::path::PathBuf),
     Failed(String),
+    /// Stopped at the time limit, in minutes.
+    TimedOut(u64),
+    /// Stopped with the Cancel button.
+    Cancelled,
 }
 
 /// "On this computer": the local Radicle node has this repository.
@@ -3665,7 +3720,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.clone = Some(Arc::new({
             let calls = calls.clone();
-            move |rid: &str, dir: &std::path::Path| {
+            move |rid: &str, dir: &std::path::Path, _: &api::Cancel| {
                 calls
                     .lock()
                     .unwrap()
@@ -3711,7 +3766,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.clone = Some(Arc::new({
             let ran = ran.clone();
-            move |_: &str, dir: &std::path::Path| {
+            move |_: &str, dir: &std::path::Path, _: &api::Cancel| {
                 ran.store(true, Ordering::SeqCst);
                 Ok(dir.to_path_buf())
             }
@@ -3730,7 +3785,7 @@ mod ui_tests {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
         backend.clone = Some(Arc::new({
             let runs = runs.clone();
-            move |_: &str, _: &std::path::Path| {
+            move |_: &str, _: &std::path::Path, _: &api::Cancel| {
                 runs.fetch_add(1, Ordering::SeqCst);
                 anyhow::bail!("rad clone failed: no seeds found")
             }
@@ -3754,6 +3809,100 @@ mod ui_tests {
             )
         });
         assert!(cx.debug_bounds("clone-rad").is_some());
+    }
+
+    /// A stand-in for `rad clone` that ends as cancelled when it was told
+    /// to stop before it ran.
+    fn cancellable_clone() -> Arc<CloneFn> {
+        Arc::new(|_: &str, dir: &std::path::Path, cancel: &api::Cancel| {
+            if cancel.is_cancelled() {
+                return Err(anyhow::Error::new(api::Cancelled));
+            }
+            Ok(dir.to_path_buf())
+        })
+    }
+
+    #[gpui::test]
+    fn a_running_clone_can_be_cancelled(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.clone = Some(cancellable_clone());
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| {
+            this.start_clone("rad:zalpha".into(), "a".into(), cx)
+        });
+        assert!(cx.debug_bounds("clone-rad").is_none());
+        // Pressed and released before the clone gets to run.
+        let at = cx.debug_bounds("clone-cancel").unwrap().center();
+        cx.update(|window, cx| {
+            for event in [
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    position: at,
+                    modifiers: Modifiers::default(),
+                    button: gpui::MouseButton::Left,
+                    click_count: 1,
+                }),
+            ] {
+                window.dispatch_event(event, cx);
+            }
+        });
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.clones.get("rad:zalpha"), Some(&CloneState::Cancelled));
+            assert!(this.clone_cancels.is_empty());
+        });
+        assert!(cx.debug_bounds("clone-cancel").is_none());
+        assert!(cx.debug_bounds("clone-rad").is_some());
+        let status = spoken(&a11y(cx), r#"Name("clone-status")"#);
+        assert_eq!(status["role"], "Status");
+        assert_eq!(status["label"], "Clone cancelled");
+    }
+
+    #[gpui::test]
+    fn a_clone_past_its_time_limit_says_so(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.clone = Some(Arc::new(|_: &str, _: &std::path::Path, _: &api::Cancel| {
+            Err(anyhow::Error::new(crate::local_node::TimedOut(
+                crate::local_node::CLONE_TIME_LIMIT,
+            )))
+        }));
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, cx| {
+            this.start_clone("rad:zalpha".into(), "a".into(), cx)
+        });
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert_eq!(
+                this.clones.get("rad:zalpha"),
+                Some(&CloneState::TimedOut(10))
+            )
+        });
+        let status = spoken(&a11y(cx), r#"Name("clone-status")"#);
+        assert_eq!(status["role"], "Alert");
+        assert_eq!(
+            status["label"],
+            "Clone stopped: rad took longer than 10 minutes. Try again, or run rad clone in a terminal."
+        );
+    }
+
+    #[gpui::test]
+    fn quitting_stops_a_running_clone(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.clone = Some(cancellable_clone());
+        let (view, cx) = open("alpha", backend, cx);
+        let cancel = view.update(cx, |this, cx| {
+            this.start_clone("rad:zalpha".into(), "a".into(), cx);
+            this.clone_cancels["rad:zalpha"].clone()
+        });
+        assert!(!cancel.is_cancelled());
+        cx.quit();
+        assert!(cancel.is_cancelled());
     }
 
     #[gpui::test]
