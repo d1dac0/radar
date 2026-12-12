@@ -799,15 +799,17 @@ pub fn was_cancelled(error: &anyhow::Error) -> bool {
 // also where the reading pane gets what the search index leaves out: delegate
 // names and the README.
 
-/// Seed nodes tried in order when nothing else is set. Each is a separate
-/// node (seed.radicle.garden and ash.radicle.garden are other names for the
-/// first two). Checked on 2026-12-11: all three answer `/repos/search`. rosa
-/// is slower (about 5 s) but holds far more than seed.radicle.xyz, which
-/// listed 13 repositories, so it comes second.
-const DEFAULT_SEEDS: [&str; 3] = [
-    "https://iris.radicle.xyz",
-    "https://rosa.radicle.xyz",
-    "https://seed.radicle.xyz",
+/// Seed nodes tried in order when nothing else is set. Checked on
+/// 2026-12-12: all four answer `/repos/search`, `/repos/:rid` and
+/// `/commits`. oak comes first because radicle.network's own search asks it
+/// and it knows far more of the network (heartwood: 484 seeds there, 7 on
+/// iris). The others are under their current names; the old ones
+/// (iris.radicle.xyz, rosa.radicle.xyz, seed.radicle.xyz) are the same nodes.
+const DEFAULT_SEEDS: [&str; 4] = [
+    "https://oak.radicle.garden",
+    "https://iris.radicle.network",
+    "https://rosa.radicle.network",
+    "https://seed.radicle.dev",
 ];
 /// The node caps a page at 100 repos whatever is asked for.
 pub const SEED_PAGE_SIZE: usize = 100;
@@ -1642,9 +1644,12 @@ pub fn link_node(
         .map_or_else(first, str::to_string)
 }
 
-/// How app.radicle.xyz addresses a file of a repository: the repository's
-/// address, this, then the file's path. Taken from the site's own links; not
-/// checked against the live site by a test.
+/// Radicle's web explorer. app.radicle.xyz redirects here.
+pub const WEB_EXPLORER: &str = "https://radicle.network";
+
+/// How the explorer addresses a file of a repository: the repository's
+/// address, this, then the file's path. Checked on the live site on
+/// 2026-12-12.
 const APP_FILE_PATH: &str = "/tree/";
 
 /// The web address under which a repository's files are, through `node`,
@@ -1654,7 +1659,7 @@ pub fn app_files_url(node: &str, rid: &str) -> String {
 }
 
 pub fn app_url(node: &str, rid: &str, kind: Kind, id: Option<&str>) -> String {
-    let base = format!("https://app.radicle.xyz/nodes/{node}/{rid}");
+    let base = format!("{WEB_EXPLORER}/nodes/{node}/{rid}");
     match (kind, id) {
         (Kind::Issue, Some(id)) => format!("{base}/issues/{id}"),
         (Kind::Patch, Some(id)) => format!("{base}/patches/{id}"),
@@ -1687,8 +1692,8 @@ mod tests {
     fn builds_app_urls_per_kind() {
         let results = sample();
         assert_eq!(
-            results[0].url_on("rosa.radicle.xyz"),
-            "https://app.radicle.xyz/nodes/rosa.radicle.xyz/rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"
+            results[0].url_on("rosa.radicle.network"),
+            "https://radicle.network/nodes/rosa.radicle.network/rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5"
         );
         assert!(
             results[1]
@@ -1698,7 +1703,7 @@ mod tests {
         assert!(results[2].url_on("x").ends_with("/patches/def456"));
         assert_eq!(
             app_files_url("seed.example", "rad:z1"),
-            "https://app.radicle.xyz/nodes/seed.example/rad:z1/tree/"
+            "https://radicle.network/nodes/seed.example/rad:z1/tree/"
         );
     }
 
@@ -1712,6 +1717,27 @@ mod tests {
         assert_eq!(link_node(None, Some("seed.example"), first), "seed.example");
         assert_eq!(link_node(None, None, first), "iris.radicle.xyz");
         assert_eq!(link_node(Some(""), None, first), "iris.radicle.xyz");
+    }
+
+    #[test]
+    fn radar_asks_the_nodes_and_opens_the_site_radicle_network_uses() {
+        // radicle.network's own search asks oak, which knows the most seeds.
+        assert_eq!(DEFAULT_SEEDS[0], "https://oak.radicle.garden");
+        // The others under their current names, not the old radicle.xyz ones.
+        assert!(
+            DEFAULT_SEEDS
+                .iter()
+                .all(|seed| !seed.contains("radicle.xyz")),
+            "{DEFAULT_SEEDS:?}"
+        );
+        assert_eq!(
+            app_url("oak.radicle.garden", "rad:z1", Kind::Patch, Some("ab")),
+            "https://radicle.network/nodes/oak.radicle.garden/rad:z1/patches/ab"
+        );
+        assert_eq!(
+            app_files_url("oak.radicle.garden", "rad:z1"),
+            "https://radicle.network/nodes/oak.radicle.garden/rad:z1/tree/"
+        );
     }
 
     #[test]
