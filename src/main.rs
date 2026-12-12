@@ -4,10 +4,12 @@
 
 mod api;
 mod app;
+mod crash;
 mod i18n;
 mod local_node;
 mod log;
 mod markdown;
+mod net;
 mod old_files;
 mod selectable_text;
 mod text_input;
@@ -19,9 +21,16 @@ use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*
 use gpui_platform::application;
 
 fn main() {
+    // First, so a panic anywhere after this is written to the log.
+    let log_path = log::path();
+    if let Some(path) = &log_path {
+        crash::install(path.clone());
+    }
+    let crashed_last_time = log_path.as_deref().is_some_and(crash::take_marker);
+
     application()
         .with_assets(theme::Assets)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             i18n::init();
             text_input::bind_keys(cx);
             selectable_text::bind_keys(cx);
@@ -94,7 +103,14 @@ fn main() {
                             true
                         });
                     }
-                    cx.new(|cx| app::Radar::new(&initial_query, app::Backend::live(), window, cx))
+                    cx.new(|cx| {
+                        let mut radar =
+                            app::Radar::new(&initial_query, app::Backend::live(), window, cx);
+                        if let Some(log) = log_path.filter(|_| crashed_last_time) {
+                            radar.say_closed_unexpectedly(&log, cx);
+                        }
+                        radar
+                    })
                 },
             )
             .detach_and_log_err(cx);
