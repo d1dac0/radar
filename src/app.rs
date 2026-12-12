@@ -5750,19 +5750,14 @@ mod ui_tests {
     #[gpui::test]
     fn a_language_switch_rewords_the_note_under_a_very_long_readme(cx: &mut TestAppContext) {
         let mut backend = backend(&Arc::new(AtomicBool::new(true)));
-        backend.detail = Arc::new(|_, _| {
-            Ok(api::RepoDetail {
-                head: None,
-                seeding: 1,
-                open_issues: 0,
-                open_patches: 0,
-                delegates: Vec::new(),
-                readme: Some(api::Readme {
-                    name: "README".to_string(),
-                    content: "word ".repeat(README_LIMIT / 5 + 10),
-                }),
-                readme_error: None,
-            })
+        let detail = backend.detail.clone();
+        backend.detail = Arc::new(move |rid, cancel| {
+            let mut detail = detail(rid, cancel)?;
+            detail.readme = Some(api::Readme {
+                name: "README".to_string(),
+                content: "word ".repeat(README_LIMIT / 5 + 10),
+            });
+            Ok(detail)
         });
         let (view, cx) = open("alpha", backend, cx);
         let last_block = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
