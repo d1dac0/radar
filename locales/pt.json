@@ -1,5 +1,11 @@
 {
   "search.placeholder": "Pesquisar no Radicle",
+  "search.filter_saved": "Filtrar salvos",
+  "search.filter_latest_repos": "Filtrar repos recentes",
+  "search.filter_latest_issues": "Filtrar issues recentes",
+  "search.filter_latest_patches": "Filtrar patches recentes",
+  "search.clear": "Limpar a pesquisa",
+  "search.clear_filter": "Limpar o filtro",
   "clone.picker_prompt": "Clonar aqui",
   "clone.running": "Clonando…",
   "clone.done": "Clonado em {path}",
@@ -85,6 +91,7 @@
   "idle.heading": "Pesquise na rede Radicle",
   "idle.text": "Encontre repositórios, issues e patches sem clonar nada.",
   "idle.browse": "Ver os repositórios mais recentes",
+  "idle.suggestion": "Pesquisar {query}",
   "welcome.title": "Boas-vindas ao Radar",
   "welcome.text": "Radicle é uma rede de código ponto a ponto. Repositórios, issues e patches ficam guardados nos computadores que os semeiam, sem um site central. O Radar pesquisa essa rede para você ler e salvar o que encontrar sem instalar mais nada.",
   "welcome.dismiss": "Entendi",
@@ -131,5 +138,6 @@
   "link.confirm": "O texto mostra {shown}\nO link abre {url}",
   "link.disguised": "Este link abre {real}, não {shown}",
   "language.name": "Idioma: {language}",
-  "language.menu": "Idiomas"
+  "language.menu": "Idiomas",
+  "pane.reading": "Painel de leitura"
 }

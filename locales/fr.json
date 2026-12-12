@@ -1,5 +1,11 @@
 {
   "search.placeholder": "Rechercher dans Radicle",
+  "search.filter_saved": "Filtrer les enregistrés",
+  "search.filter_latest_repos": "Filtrer les dépôts récents",
+  "search.filter_latest_issues": "Filtrer les tickets récents",
+  "search.filter_latest_patches": "Filtrer les correctifs récents",
+  "search.clear": "Effacer la recherche",
+  "search.clear_filter": "Effacer le filtre",
   "clone.picker_prompt": "Cloner ici",
   "clone.running": "Clonage…",
   "clone.done": "Cloné dans {path}",
@@ -85,6 +91,7 @@
   "idle.heading": "Explorez le réseau Radicle",
   "idle.text": "Trouvez des dépôts, tickets et correctifs sans rien cloner.",
   "idle.browse": "Parcourir les dépôts récents",
+  "idle.suggestion": "Rechercher {query}",
   "welcome.title": "Bienvenue dans Radar",
   "welcome.text": "Radicle est un réseau pair-à-pair pour le code. Les dépôts, tickets et correctifs sont stockés sur les ordinateurs qui les partagent, sans site web central. Radar explore ce réseau pour que vous puissiez lire et enregistrer ce que vous trouvez sans rien installer d'autre.",
   "welcome.dismiss": "Compris",
@@ -131,5 +138,6 @@
   "link.confirm": "Le texte affiche {shown}\nLe lien ouvre {url}",
   "link.disguised": "Ce lien ouvre {real}, pas {shown}",
   "language.name": "Langue : {language}",
-  "language.menu": "Langues"
+  "language.menu": "Langues",
+  "pane.reading": "Volet de lecture"
 }

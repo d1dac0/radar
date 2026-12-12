@@ -33,12 +33,28 @@ actions!(
         ToggleSaved,
         FocusNext,
         FocusPrevious,
+        PageDown,
+        PageUp,
+        ScrollToTop,
+        ScrollToEnd,
+        SpaceDown,
+        SpaceUp,
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
     let context = Some("Radar");
+    // Space types in the search box, so it scrolls only outside it.
+    let outside_input = Some("Radar && !TextInput");
     cx.bind_keys([
+        KeyBinding::new("pagedown", PageDown, context),
+        KeyBinding::new("pageup", PageUp, context),
+        // In the search box Home and End move the caret: its own bindings
+        // are deeper, so they win there.
+        KeyBinding::new("home", ScrollToTop, context),
+        KeyBinding::new("end", ScrollToEnd, context),
+        KeyBinding::new("space", SpaceDown, outside_input),
+        KeyBinding::new("shift-space", SpaceUp, outside_input),
         KeyBinding::new("down", SelectNext, context),
         KeyBinding::new("up", SelectPrevious, context),
         KeyBinding::new("escape", ClearSelection, context),
@@ -99,6 +115,12 @@ const DETAIL_REST: Duration = Duration::from_millis(200);
 const DETAIL_CACHE: usize = 50;
 /// How long the full fallback notice stays before it shrinks to one line.
 const NOTICE_FULL_TIME: Duration = Duration::from_secs(8);
+/// Coming back to Search shows the search as it was left, without asking
+/// again, if it was left less than this long ago. An older one is shown
+/// and refreshed.
+const SEARCH_KEPT_FOR: Duration = Duration::from_secs(10 * 60);
+/// How much of the last page stays in view after Page Down or Page Up.
+const PAGE_OVERLAP: f32 = 48.;
 
 type SearchFn = dyn Fn(&str) -> Result<Vec<SearchResult>, api::SearchError> + Send + Sync;
 type FallbackFn = dyn Fn(&str, &api::Cancel) -> anyhow::Result<api::FallbackAnswer> + Send + Sync;
@@ -202,6 +224,34 @@ enum Status {
     Failed(String),
 }
 
+/// The Search view as it was left for Saved or Latest, put back on return.
+struct SearchSnapshot {
+    text: String,
+    results: Vec<SearchResult>,
+    /// The results answered the text; otherwise it is asked again.
+    ready: bool,
+    selected: Option<usize>,
+    filter: Option<Kind>,
+    active_query: String,
+    results_query: String,
+    stale: Option<SharedString>,
+    elapsed: Option<Duration>,
+    notice: Option<SharedString>,
+    fallback_node: Option<String>,
+    /// The list's own scroll handle, so it comes back where it was.
+    scroll: UniformListScrollHandle,
+    taken: Instant,
+}
+
+/// How a key moves the reading pane.
+#[derive(Clone, Copy)]
+enum PaneScroll {
+    PageDown,
+    PageUp,
+    Top,
+    End,
+}
+
 pub struct Radar {
     backend: Backend,
     input: Entity<TextInput>,
@@ -281,6 +331,27 @@ pub struct Radar {
     clones: std::collections::HashMap<String, CloneState>,
     /// Stops a running clone: the Cancel button, or Radar quitting.
     clone_cancels: std::collections::HashMap<String, api::Cancel>,
+    /// The Search view while Saved or Latest is shown.
+    search_snapshot: Option<SearchSnapshot>,
+    /// The next change of the box's text was made by Radar, not typed.
+    skip_input_change: bool,
+    /// The reading pane's scroll, moved by Page Up, Page Down, Home, End
+    /// and Space.
+    detail_scroll: gpui::ScrollHandle,
+    /// Where End left the pane, while it should stay at the end as a long
+    /// README's height becomes known.
+    pane_end: Option<gpui::Pixels>,
+    /// The result the pane's scroll belongs to.
+    scrolled_for: Option<String>,
+    /// The reading pane itself, a tab stop, so Space can scroll it.
+    detail_focus: gpui::FocusHandle,
+    /// The results list, where Space scrolls the reading pane too.
+    list_focus: gpui::FocusHandle,
+    /// The language button and the five languages: the list closes when
+    /// focus leaves them.
+    language_button: gpui::FocusHandle,
+    language_items: Vec<gpui::FocusHandle>,
+    _language_blur: Vec<Subscription>,
     _input_events: Subscription,
     _appearance: Subscription,
     _activation: gpui::Subscription,
@@ -318,6 +389,28 @@ impl Radar {
             input.update(cx, |input, cx| input.set_content(initial_query.trim(), cx));
         }
         let (saved, index_warning) = LocalIndex::open(&backend.index_path);
+        let tab_stop = |cx: &mut Context<Self>| cx.focus_handle().tab_index(0).tab_stop(true);
+        let language_button = tab_stop(cx);
+        let language_items: Vec<_> = i18n::Lang::ALL.iter().map(|_| tab_stop(cx)).collect();
+        // The language list closes when focus leaves it and its button.
+        let language_blur = std::iter::once(&language_button)
+            .chain(&language_items)
+            .map(|handle| {
+                cx.on_blur(handle, window, |this: &mut Self, window, cx| {
+                    let inside = this.language_button.is_focused(window)
+                        || this
+                            .language_items
+                            .iter()
+                            .any(|item| item.is_focused(window));
+                    if this.language_menu && !inside {
+                        this.language_menu = false;
+                        // Focus moves are reported while a frame is drawn:
+                        // the list goes in the next one.
+                        cx.defer_in(window, |_, _, cx| cx.notify());
+                    }
+                })
+            })
+            .collect();
         let mut this = Self {
             input,
             view: View::Search,
@@ -367,6 +460,16 @@ impl Radar {
             local: std::collections::HashSet::new(),
             clones: std::collections::HashMap::new(),
             clone_cancels: std::collections::HashMap::new(),
+            search_snapshot: None,
+            skip_input_change: false,
+            detail_scroll: gpui::ScrollHandle::new(),
+            pane_end: None,
+            scrolled_for: None,
+            detail_focus: tab_stop(cx),
+            list_focus: tab_stop(cx),
+            language_button,
+            language_items,
+            _language_blur: language_blur,
             _input_events: input_events,
             _appearance: appearance,
             _activation: activation,
@@ -576,10 +679,52 @@ impl Radar {
                 path.display()
             ));
         }
-        self.input.update(cx, |input, cx| {
-            input.set_placeholder(t!("search.placeholder"), cx)
-        });
+        self.update_placeholder(cx);
         cx.notify();
+    }
+
+    /// What the box says when empty: it searches in Search, and only filters
+    /// the loaded list in the other views.
+    fn placeholder(view: View) -> String {
+        match view {
+            View::Search => t!("search.placeholder"),
+            View::Saved => t!("search.filter_saved"),
+            View::Latest(Kind::Repo) => t!("search.filter_latest_repos"),
+            View::Latest(Kind::Issue) => t!("search.filter_latest_issues"),
+            View::Latest(Kind::Patch) => t!("search.filter_latest_patches"),
+        }
+    }
+
+    fn update_placeholder(&mut self, cx: &mut Context<Self>) {
+        let placeholder = Self::placeholder(self.view);
+        self.input
+            .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+    }
+
+    /// Closes the language list and gives the keyboard back to its button.
+    fn close_language_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.language_menu = false;
+        window.focus(&self.language_button, cx);
+        cx.notify();
+    }
+
+    /// Up and Down move between the languages while one has the keyboard.
+    /// Returns false when none has it.
+    fn move_in_language_menu(&mut self, step: isize, window: &mut Window, cx: &mut App) -> bool {
+        if !self.language_menu {
+            return false;
+        }
+        let Some(current) = self
+            .language_items
+            .iter()
+            .position(|item| item.is_focused(window))
+        else {
+            return false;
+        };
+        let count = self.language_items.len() as isize;
+        let next = (current as isize + step).rem_euclid(count) as usize;
+        window.focus(&self.language_items[next], cx);
+        true
     }
 
     /// The button in the sidebar's foot that opens the language list.
@@ -588,6 +733,7 @@ impl Radar {
         div()
             .id("language")
             .debug_selector(|| "language".to_string())
+            .track_focus(&self.language_button)
             .control(Role::Button, t!("language.name", language = current.name()))
             .aria_expanded(self.language_menu)
             .flex()
@@ -602,8 +748,17 @@ impl Radar {
             .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
             .child(icon("icons/globe.svg", 13., theme::text_dim()))
             .child(current.name())
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                 this.language_menu = !this.language_menu;
+                // Opened from the keyboard, the list takes the keyboard, on
+                // the language in use.
+                if this.language_menu && matches!(event, ClickEvent::Keyboard(_)) {
+                    let current = i18n::Lang::ALL
+                        .iter()
+                        .position(|lang| *lang == i18n::current())
+                        .unwrap_or(0);
+                    window.focus(&this.language_items[current], cx);
+                }
                 cx.notify();
             }))
     }
@@ -628,11 +783,12 @@ impl Radar {
                 .bg(theme::surface())
                 .border_1()
                 .border_color(theme::border())
-                .children(i18n::Lang::ALL.into_iter().map(|lang| {
+                .children(i18n::Lang::ALL.into_iter().enumerate().map(|(ix, lang)| {
                     let chosen = lang == current;
                     div()
                         .id(("language-item", lang as usize))
                         .debug_selector(move || format!("language-{}", lang.code()))
+                        .track_focus(&self.language_items[ix])
                         .control(Role::MenuItemRadio, lang.name())
                         .aria_toggled(if chosen {
                             gpui::Toggled::True
@@ -653,8 +809,9 @@ impl Radar {
                             el.child(icon("icons/check.svg", 13., theme::accent()))
                         }))
                         .child(lang.name())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.set_language(lang, cx)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.set_language(lang, cx);
+                            window.focus(&this.language_button, cx);
                         }))
                 })),
         )
@@ -756,6 +913,11 @@ impl Radar {
     }
 
     fn on_input_event(&mut self, _: Entity<TextInput>, event: &InputEvent, cx: &mut Context<Self>) {
+        if matches!(event, InputEvent::Changed) && std::mem::take(&mut self.skip_input_change) {
+            // Radar put the text back itself, with its results.
+            cx.notify();
+            return;
+        }
         let text = self.input_text(cx);
         match (self.view, event) {
             (View::Search, InputEvent::Changed) if text.is_empty() => self.clear_results(cx),
@@ -798,9 +960,10 @@ impl Radar {
             self.select_first_on_load = false;
         }
         let generation = self.next_generation();
+        // The results on screen and the open result stay, dimmed, until the
+        // answer replaces them.
         self.status = Status::Loading;
         self.active_query = query.clone();
-        self.selected = None;
         self.elapsed = None;
         cx.notify();
 
@@ -825,7 +988,14 @@ impl Radar {
                 }
                 match outcome {
                     Ok((results, notice)) => {
+                        // The open result stays open if the answer has it.
+                        let open = this.selected_result().map(SearchResult::index_key);
                         this.set_results(results);
+                        this.selected = open.and_then(|key| {
+                            this.results
+                                .iter()
+                                .position(|result| result.index_key() == key)
+                        });
                         this.results_query = this.active_query.clone();
                         this.stale = None;
                         if notice.is_some() {
@@ -837,6 +1007,7 @@ impl Radar {
                         this.status = Status::Ready;
                         if std::mem::take(&mut this.select_first_on_load)
                             && !this.results.is_empty()
+                            && this.selected.is_none()
                         {
                             this.selected = Some(0);
                         }
@@ -922,6 +1093,13 @@ impl Radar {
                 result.description().to_string(),
             )
         });
+        // Another result opens at its top.
+        let open = key.as_ref().map(|(index_key, _, _)| index_key.clone());
+        if open != self.scrolled_for {
+            self.detail_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            self.pane_end = None;
+            self.scrolled_for = open;
+        }
         if key != self.detail_key {
             let (title, body) = match &key {
                 Some((_, title, body)) => (title.clone(), body.clone()),
@@ -1187,13 +1365,23 @@ impl Radar {
     }
 
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        let from = self.view;
+        if from == View::Search && view != View::Search {
+            self.search_snapshot = self.take_search_snapshot(cx);
+        }
         self.view = view;
+        self.update_placeholder(cx);
         self.filter = None;
         self.selected = None;
         // Results from another view would mislead if the next load fails.
         self.set_results(Vec::new());
         self.stale = None;
         match view {
+            View::Search if from != View::Search && self.search_snapshot.is_some() => {
+                if let Some(snapshot) = self.search_snapshot.take() {
+                    self.restore_search(snapshot, cx);
+                }
+            }
             View::Search => {
                 let text = self.input_text(cx);
                 if text.is_empty() {
@@ -1217,6 +1405,58 @@ impl Radar {
             }
         }
         cx.notify();
+    }
+
+    /// The Search view's text, results, selection, tab, scroll and notice,
+    /// taken as it is left. Nothing is kept of an empty search.
+    fn take_search_snapshot(&mut self, cx: &mut Context<Self>) -> Option<SearchSnapshot> {
+        let text = self.input.read(cx).content().to_string();
+        if text.trim().is_empty() && self.results.is_empty() {
+            return None;
+        }
+        Some(SearchSnapshot {
+            text,
+            results: std::mem::take(&mut self.results),
+            ready: matches!(self.status, Status::Ready),
+            selected: self.selected,
+            filter: self.filter,
+            active_query: self.active_query.clone(),
+            results_query: self.results_query.clone(),
+            stale: self.stale.clone(),
+            elapsed: self.elapsed,
+            notice: self.notice.clone(),
+            fallback_node: self.fallback_node.clone(),
+            scroll: std::mem::replace(&mut self.scroll, UniformListScrollHandle::new()),
+            taken: Instant::now(),
+        })
+    }
+
+    /// Puts the Search view back as it was left. A search that had its
+    /// answer, left a short while ago, is shown without asking again; any
+    /// other is shown and asked again.
+    fn restore_search(&mut self, snapshot: SearchSnapshot, cx: &mut Context<Self>) {
+        // Whatever the other view was loading is no longer wanted.
+        self.next_generation();
+        self.skip_input_change = true;
+        self.input
+            .update(cx, |input, cx| input.set_content(&snapshot.text, cx));
+        self.set_results(snapshot.results);
+        self.selected = snapshot.selected;
+        self.filter = snapshot.filter;
+        self.active_query = snapshot.active_query;
+        self.results_query = snapshot.results_query;
+        self.stale = snapshot.stale;
+        self.elapsed = snapshot.elapsed;
+        self.notice = snapshot.notice;
+        self.fallback_node = snapshot.fallback_node;
+        self.scroll = snapshot.scroll;
+        self.status = Status::Ready;
+        let query = snapshot.text.trim().to_string();
+        if query.is_empty() {
+            self.clear_results(cx);
+        } else if !snapshot.ready || snapshot.taken.elapsed() >= SEARCH_KEPT_FOR {
+            self.run_query(query, false, cx);
+        }
     }
 
     /// The kinds the Latest section can show right now. While the search
@@ -1338,6 +1578,63 @@ impl Radar {
         cx.notify();
     }
 
+    /// Moves the reading pane by a page, or to its top or end.
+    fn scroll_pane(&mut self, how: PaneScroll, cx: &mut Context<Self>) {
+        if self.selected_result().is_none() {
+            return;
+        }
+        let handle = &self.detail_scroll;
+        let offset = handle.offset();
+        let most = handle.max_offset().y.max(px(0.));
+        let page = (handle.bounds().size.height - px(PAGE_OVERLAP)).max(px(PAGE_OVERLAP));
+        let y = match how {
+            PaneScroll::PageDown => offset.y - page,
+            PaneScroll::PageUp => offset.y + page,
+            PaneScroll::Top => px(0.),
+            PaneScroll::End => -most,
+        }
+        .clamp(-most, px(0.));
+        handle.set_offset(gpui::point(offset.x, y));
+        self.pane_end = matches!(how, PaneScroll::End).then_some(y);
+        cx.notify();
+    }
+
+    /// A long README is laid out as it comes into view, so the pane grows
+    /// after End: it stays at the end until it is scrolled another way.
+    fn keep_pane_at_end(&mut self) {
+        let Some(at) = self.pane_end else {
+            return;
+        };
+        let offset = self.detail_scroll.offset();
+        if offset.y != at {
+            // Scrolled by the wheel or a key since.
+            self.pane_end = None;
+            return;
+        }
+        let end = -self.detail_scroll.max_offset().y.max(px(0.));
+        if end != at {
+            self.detail_scroll.set_offset(gpui::point(offset.x, end));
+            self.pane_end = Some(end);
+        }
+    }
+
+    /// Space scrolls the reading pane when the pane, the results list or
+    /// nothing in particular has the keyboard. On a button it presses the
+    /// button instead.
+    fn space_scroll(&mut self, how: PaneScroll, window: &mut Window, cx: &mut Context<Self>) {
+        let scrolls = match window.focused(cx) {
+            None => true,
+            Some(focused) => {
+                focused == self.focus || focused == self.detail_focus || focused == self.list_focus
+            }
+        };
+        if scrolls {
+            self.scroll_pane(how, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
     fn selected_result(&self) -> Option<&SearchResult> {
         self.selected.and_then(|ix| self.results.get(ix))
     }
@@ -1415,10 +1712,17 @@ impl Radar {
     // --- Sidebar ---
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let search_count = if self.view == View::Search {
-            self.results.len()
+        // A search kept while another view is shown still counts.
+        let search_count = match (&self.view, &self.search_snapshot) {
+            (View::Search, _) => self.results.len(),
+            (_, Some(snapshot)) => snapshot.results.len(),
+            _ => 0,
+        };
+        let has_text = !self.input.read(cx).content().is_empty();
+        let clear_name = if self.view == View::Search {
+            t!("search.clear")
         } else {
-            0
+            t!("search.clear_filter")
         };
         div()
             .w(px(SIDEBAR_WIDTH))
@@ -1463,7 +1767,37 @@ impl Radar {
                         .border_color(theme::border())
                         .child(icon("icons/search.svg", 14., theme::text_faint()))
                         .child(div().flex_1().overflow_hidden().child(self.input.clone()))
-                        .child(key_hint(command_label("k"))),
+                        // With text in the box, a button to empty it takes
+                        // the place of the shortcut's hint.
+                        .map(|el| {
+                            if has_text {
+                                el.child(
+                                    div()
+                                        .id("search-clear")
+                                        .debug_selector(|| "search-clear".to_string())
+                                        .control(Role::Button, clear_name)
+                                        .size(px(20.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme::hover()))
+                                        .child(icon("icons/x.svg", 12., theme::text_dim()))
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.input.update(cx, |input, cx| {
+                                                    input.set_content("", cx)
+                                                });
+                                                window.focus(&this.input.focus_handle(cx), cx);
+                                            },
+                                        )),
+                                )
+                            } else {
+                                el.child(key_hint(command_label("k")))
+                            }
+                        }),
                 ),
             )
             .child(
@@ -1510,32 +1844,35 @@ impl Radar {
             )
             .children(self.render_update(cx))
             .children(self.render_language_menu(cx))
+            .child(self.render_sidebar_foot(cx))
+    }
+
+    /// The service, the version and the language button.
+    fn render_sidebar_foot(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .border_t_1()
+            .border_color(theme::border())
+            .child(icon("icons/seed.svg", 16., theme::accent()))
             .child(
                 div()
+                    .flex_1()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(theme::border())
-                    .child(icon("icons/seed.svg", 16., theme::accent()))
+                    .flex_col()
+                    .child(div().text_xs().child("search.radicle.xyz"))
                     .child(
                         div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_xs().child("search.radicle.xyz"))
-                            .child(
-                                div()
-                                    .debug_selector(|| "version".to_string())
-                                    .text_size(px(10.))
-                                    .text_color(theme::text_faint())
-                                    .child(t!("version", version = updates::CURRENT)),
-                            ),
-                    )
-                    .child(self.render_language_button(cx)),
+                            .debug_selector(|| "version".to_string())
+                            .text_size(px(10.))
+                            .text_color(theme::text_faint())
+                            .child(t!("version", version = updates::CURRENT)),
+                    ),
             )
+            .child(self.render_language_button(cx))
     }
 
     /// A quiet line above the sidebar's foot when a newer release is out.
@@ -1644,9 +1981,11 @@ impl Radar {
     // --- Result list ---
 
     fn render_list(&self, visible: &Rc<Vec<usize>>, cx: &mut Context<Self>) -> Div {
+        // While a new search loads, the earlier results stay, dimmed.
+        let dimmed = matches!(self.status, Status::Loading) && !self.results.is_empty();
         let heading = match self.view {
             View::Search if self.active_query.is_empty() => t!("nav.search"),
-            View::Search if self.stale.is_some() => {
+            View::Search if self.stale.is_some() || dimmed => {
                 t!("list.results_for", query = self.results_query)
             }
             View::Search => t!("list.results_for", query = self.active_query),
@@ -1664,20 +2003,25 @@ impl Radar {
 
         let body: AnyElement = match &self.status {
             Status::Idle => self.render_idle(cx).into_any_element(),
-            Status::Loading => render_skeleton().into_any_element(),
+            // The first search has nothing to keep on screen.
+            Status::Loading if !dimmed => render_skeleton().into_any_element(),
             Status::Failed(message) => self.render_error(message.clone(), cx).into_any_element(),
-            Status::Ready if visible.is_empty() => {
+            Status::Ready | Status::Loading if visible.is_empty() => {
                 let hint = match self.view {
                     View::Saved if self.saved.entries.is_empty() => t!("empty.saved"),
                     View::Search => t!("empty.search"),
                     _ => t!("empty.filter"),
                 };
-                empty_state("icons/search.svg", t!("empty.title"), hint).into_any_element()
+                empty_state("icons/search.svg", t!("empty.title"), hint)
+                    .when(dimmed, |el| el.opacity(0.5))
+                    .into_any_element()
             }
-            Status::Ready => div()
+            Status::Ready | Status::Loading => div()
                 .id("results")
                 .debug_selector(|| "results".to_string())
+                .track_focus(&self.list_focus)
                 .control(Role::List, t!("list.name"))
+                .when(dimmed, |el| el.opacity(0.5))
                 // Enter on the list opens the first result; Up and Down move.
                 .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                     if matches!(event, ClickEvent::Keyboard(_)) && this.selected.is_none() {
@@ -2020,6 +2364,9 @@ impl Radar {
             // While the list has the keyboard, the selected row is what
             // screen readers announce as Up and Down move.
             .when(selected, |el| el.aria_active_descendant())
+            // The list lays each row out by itself: without a set width a
+            // row is as wide as its text and runs past the pane's edge.
+            .w_full()
             .px_2()
             .py(px(9.))
             .flex()
@@ -2148,6 +2495,8 @@ impl Radar {
                         let suggestion = *suggestion;
                         div()
                             .id(("suggestion", ix))
+                            .debug_selector(move || format!("suggestion-{ix}"))
+                            .control(Role::Button, t!("idle.suggestion", query = suggestion))
                             .px_3()
                             .py_1()
                             .rounded_full()
@@ -2158,9 +2507,12 @@ impl Radar {
                             .cursor_pointer()
                             .hover(|style| style.bg(theme::hover()).text_color(theme::text()))
                             .child(suggestion)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.input
                                     .update(cx, |input, cx| input.set_content(suggestion, cx));
+                                // The chip goes with the start screen; the
+                                // keyboard goes to the search it started.
+                                window.focus(&this.input.focus_handle(cx), cx);
                             }))
                     })),
             )
@@ -2485,6 +2837,10 @@ impl Radar {
         pane.child(actions).child(
             div()
                 .id("detail")
+                .debug_selector(|| "detail".to_string())
+                .track_focus(&self.detail_focus)
+                .control(Role::Region, t!("pane.reading"))
+                .track_scroll(&self.detail_scroll)
                 .flex_1()
                 .overflow_y_scroll()
                 .px(px(36.))
@@ -2729,6 +3085,7 @@ impl Render for Radar {
         }
 
         self.sync_detail(window, cx);
+        self.keep_pane_at_end();
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
@@ -2736,11 +3093,41 @@ impl Render for Radar {
         div()
             .key_context("Radar")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.move_selection(-1, cx)))
-            .on_action(cx.listener(|this, _: &ClearSelection, _, cx| {
+            .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                if !this.move_in_language_menu(1, window, cx) {
+                    this.move_selection(1, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
+                if !this.move_in_language_menu(-1, window, cx) {
+                    this.move_selection(-1, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
+                if this.language_menu {
+                    this.close_language_menu(window, cx);
+                    return;
+                }
                 this.selected = None;
                 cx.notify();
+            }))
+            .on_action(
+                cx.listener(|this, _: &PageDown, _, cx| this.scroll_pane(PaneScroll::PageDown, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PageUp, _, cx| this.scroll_pane(PaneScroll::PageUp, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ScrollToTop, _, cx| this.scroll_pane(PaneScroll::Top, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ScrollToEnd, _, cx| this.scroll_pane(PaneScroll::End, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SpaceDown, window, cx| {
+                this.space_scroll(PaneScroll::PageDown, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SpaceUp, window, cx| {
+                this.space_scroll(PaneScroll::PageUp, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 window.focus(&this.input.focus_handle(cx), cx);
@@ -3241,39 +3628,43 @@ fn empty_state(icon_path: &'static str, title: String, hint: String) -> Stateful
 
 /// Placeholder rows shown while a search is running.
 fn render_skeleton() -> Div {
-    div().flex_1().overflow_hidden().children((0..7).map(|ix| {
-        let bar = |width: f32| div().h(px(9.)).w(px(width)).rounded_sm().bg(theme::hover());
-        div()
-            .mx_2()
-            .px_2()
-            .py(px(11.))
-            .flex()
-            .gap(px(10.))
-            .child(div().w(px(6.)).flex_shrink_0())
-            .child(
-                div()
-                    .size(px(30.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(theme::hover()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(7.))
-                    .pt(px(3.))
-                    .child(bar(150. + (ix % 3) as f32 * 30.))
-                    .child(bar(240. - (ix % 2) as f32 * 50.)),
-            )
-            .with_animation(
-                ("skeleton", ix as usize),
-                Animation::new(Duration::from_millis(1200))
-                    .repeat()
-                    .with_easing(pulsating_between(0.35, 1.0)),
-                |row, delta| row.opacity(delta),
-            )
-    }))
+    div()
+        .debug_selector(|| "skeleton".to_string())
+        .flex_1()
+        .overflow_hidden()
+        .children((0..7).map(|ix| {
+            let bar = |width: f32| div().h(px(9.)).w(px(width)).rounded_sm().bg(theme::hover());
+            div()
+                .mx_2()
+                .px_2()
+                .py(px(11.))
+                .flex()
+                .gap(px(10.))
+                .child(div().w(px(6.)).flex_shrink_0())
+                .child(
+                    div()
+                        .size(px(30.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(theme::hover()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.))
+                        .pt(px(3.))
+                        .child(bar(150. + (ix % 3) as f32 * 30.))
+                        .child(bar(240. - (ix % 2) as f32 * 50.)),
+                )
+                .with_animation(
+                    ("skeleton", ix as usize),
+                    Animation::new(Duration::from_millis(1200))
+                        .repeat()
+                        .with_easing(pulsating_between(0.35, 1.0)),
+                    |row, delta| row.opacity(delta),
+                )
+        }))
 }
 
 /// A README above this size is cut, so one huge file can't stall the window.
@@ -3404,7 +3795,7 @@ mod tests {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, Pixels, TestAppContext, VisualTestContext};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     static NEXT_INDEX_FILE: AtomicUsize = AtomicUsize::new(0);
@@ -4116,6 +4507,12 @@ mod ui_tests {
         settle(cx);
     }
 
+    /// Gives the keyboard to the results list.
+    fn focus_list(view: &Entity<Radar>, cx: &mut VisualTestContext) {
+        view.update_in(cx, |this, window, cx| window.focus(&this.list_focus, cx));
+        cx.run_until_parked();
+    }
+
     fn command(key: &str) -> String {
         format!(
             "{}-{key}",
@@ -4464,6 +4861,24 @@ mod ui_tests {
     }
 
     #[gpui::test]
+    fn a_row_with_long_text_stays_inside_the_list(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|_| {
+            let long = "a very long repository name that cannot fit in one row ".repeat(6);
+            Ok(vec![repo(long.trim())])
+        });
+        let (_view, cx) = open("alpha", backend, cx);
+        let list = cx.debug_bounds("results").unwrap();
+        let row = cx.debug_bounds("row-0").unwrap();
+        assert!(
+            row.right() <= list.right(),
+            "the row ends at {:?}, the list at {:?}",
+            row.right(),
+            list.right()
+        );
+    }
+
+    #[gpui::test]
     fn thousands_of_results_build_only_the_rows_in_view(cx: &mut TestAppContext) {
         let (backend, _loads) = counting(5_000, &Arc::new(AtomicBool::new(true)));
         let (view, cx) = open("alpha", backend, cx);
@@ -4487,6 +4902,7 @@ mod ui_tests {
 
         // Up from no selection goes to the last result and scrolls it into
         // view; the top of the list is no longer built.
+        focus_list(&view, cx);
         cx.simulate_keystrokes("escape up");
         settle(cx);
         view.read_with(cx, |this, _| assert_eq!(this.selected, Some(4999)));
@@ -4848,16 +5264,17 @@ mod ui_tests {
     #[gpui::test]
     fn tab_reaches_the_sidebar_the_tabs_and_the_list(cx: &mut TestAppContext) {
         let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
-        cx.simulate_keystrokes("escape");
-        view.read_with(cx, |this, _| assert_eq!(this.selected, None));
 
-        // From the search box: five sidebar entries, the language button,
-        // then All and Repos.
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab");
+        // From the search box: its clear button, five sidebar entries, the
+        // language button, then All and Repos.
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab");
         press_enter(cx);
         view.read_with(cx, |this, _| assert!(this.filter == Some(Kind::Repo)));
-        // Past Issues and Patches to the list.
+        // Past Issues and Patches to the list, where Esc closes the pane.
         cx.simulate_keystrokes("tab tab tab");
+        assert_eq!(focus_of(&a11y(cx), "gpui_focus"), r#"Name("results")"#);
+        cx.simulate_keystrokes("escape");
+        view.read_with(cx, |this, _| assert_eq!(this.selected, None));
         press_enter(cx);
         view.read_with(cx, |this, _| assert_eq!(this.selected, Some(0)));
         cx.simulate_keystrokes("down");
@@ -4944,6 +5361,379 @@ mod ui_tests {
             assert!(matches!(this.status, Status::Ready));
             assert_eq!(this.results.len(), 1);
             assert!(this.toast.is_some());
+        });
+    }
+
+    /// A backend whose searches are counted.
+    fn counted(rows: usize) -> (Backend, Arc<AtomicUsize>) {
+        let searches = Arc::new(AtomicUsize::new(0));
+        let (mut backend, _) = counting(rows, &Arc::new(AtomicBool::new(true)));
+        let search = backend.search.clone();
+        backend.search = Arc::new({
+            let searches = searches.clone();
+            move |query| {
+                searches.fetch_add(1, Ordering::SeqCst);
+                search(query)
+            }
+        });
+        (backend, searches)
+    }
+
+    fn pane_offset(view: &Entity<Radar>, cx: &mut VisualTestContext) -> Pixels {
+        view.read_with(cx, |this, _| this.detail_scroll.offset().y)
+    }
+
+    fn pane_end(view: &Entity<Radar>, cx: &mut VisualTestContext) -> Pixels {
+        view.read_with(cx, |this, _| -this.detail_scroll.max_offset().y)
+    }
+
+    fn focus_pane(view: &Entity<Radar>, cx: &mut VisualTestContext) {
+        view.update_in(cx, |this, window, cx| window.focus(&this.detail_focus, cx));
+        cx.run_until_parked();
+    }
+
+    /// Presses and releases Space. A focused control clicks on the release.
+    fn press_space(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        settle(cx);
+    }
+
+    #[gpui::test]
+    fn page_keys_home_end_and_space_scroll_the_reading_pane(cx: &mut TestAppContext) {
+        let readme = "A paragraph of the README.\n\n".repeat(120);
+        let (view, cx) = open("alpha", with_readme(readme), cx);
+        let page = cx.debug_bounds("detail").unwrap().size.height - px(PAGE_OVERLAP);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+
+        // Page Down and Page Up work from the search box too.
+        cx.simulate_keystrokes("pagedown");
+        settle(cx);
+        assert_eq!(pane_offset(&view, cx), -page);
+        cx.simulate_keystrokes("pageup");
+        settle(cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+
+        // In the search box, End moves the caret and Space types.
+        cx.simulate_keystrokes("home end space");
+        settle(cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.input.read(cx).content(), "alpha ")
+        });
+
+        // On the pane itself, End, Home and Space scroll it.
+        focus_pane(&view, cx);
+        cx.simulate_keystrokes("end");
+        settle(cx);
+        let end = pane_end(&view, cx);
+        assert!(end < -page, "{end:?}");
+        assert_eq!(pane_offset(&view, cx), end);
+        cx.simulate_keystrokes("home");
+        settle(cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        press_space(cx);
+        assert_eq!(pane_offset(&view, cx), -page);
+        cx.simulate_keystrokes("shift-space");
+        settle(cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+
+        // From the results list, Space scrolls the pane as well.
+        focus_list(&view, cx);
+        press_space(cx);
+        assert_eq!(pane_offset(&view, cx), -page);
+    }
+
+    #[gpui::test]
+    fn space_on_a_button_presses_it_and_does_not_scroll(cx: &mut TestAppContext) {
+        let readme = "A paragraph of the README.\n\n".repeat(120);
+        let (view, cx) = open("alpha", with_readme(readme), cx);
+        // A click gives the button the keyboard.
+        click("copy-rid", cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("something else".to_string()));
+        press_space(cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("rad:zalpha".to_string())
+        );
+    }
+
+    #[gpui::test]
+    fn end_reaches_the_end_of_a_huge_readme(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", with_readme(markdown::bench::big_readme()), cx);
+        focus_pane(&view, cx);
+        cx.simulate_keystrokes("end");
+        // The README lays out what comes into view over the next frames.
+        for _ in 0..3 {
+            cx.update(|window, _| window.refresh());
+            settle(cx);
+        }
+        // The blocks near the end are drawn and the pane is at its end, even
+        // though their heights were only guessed before.
+        let (drawn, blocks) = view.read_with(cx, |this, cx| {
+            let document = readme_document(this).read(cx);
+            (document.drawn(), document.blocks().len())
+        });
+        assert_eq!(drawn.end, blocks);
+        assert!(drawn.len() < 150, "{drawn:?}");
+        assert_eq!(pane_offset(&view, cx), pane_end(&view, cx));
+        // Another result opens at its top.
+        click("next", cx);
+        assert_eq!(pane_offset(&view, cx), px(0.));
+    }
+
+    #[gpui::test]
+    fn the_start_screen_suggestions_are_buttons_reached_with_tab(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        let chip = spoken(&a11y(cx), r#"NamedInteger("suggestion", 1)"#);
+        assert_eq!(chip["role"], "Button");
+        assert_eq!(chip["label"], "Search for radicle");
+
+        // From the empty search box: five sidebar entries, the language
+        // button, the four tabs, Browse, then the suggestions.
+        let order = [
+            r#"Name("nav-search")"#,
+            r#"Name("nav-repos")"#,
+            r#"Name("nav-issues")"#,
+            r#"Name("nav-patches")"#,
+            r#"Name("nav-saved")"#,
+            r#"Name("language")"#,
+            r#"Name("tab-all")"#,
+            r#"Name("tab-repos")"#,
+            r#"Name("tab-issues")"#,
+            r#"Name("tab-patches")"#,
+            r#"Name("browse-latest")"#,
+            r#"NamedInteger("suggestion", 0)"#,
+            r#"NamedInteger("suggestion", 1)"#,
+        ];
+        for expected in order {
+            cx.simulate_keystrokes("tab");
+            assert_eq!(focus_of(&a11y(cx), "gpui_focus"), expected);
+        }
+        // Enter searches for it, and the keyboard goes to the search box.
+        press_enter(cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.input_text(cx), "radicle");
+            assert_eq!(this.results_query, "radicle");
+            assert_eq!(this.results.len(), 3);
+        });
+        assert_eq!(focus_of(&a11y(cx), "gpui_focus"), r#"Name("text-input")"#);
+    }
+
+    #[gpui::test]
+    fn escape_and_the_clear_button_empty_the_search_box(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        assert!(cx.debug_bounds("search-clear").is_some());
+        assert_eq!(
+            spoken(&a11y(cx), r#"Name("search-clear")"#)["label"],
+            "Clear search"
+        );
+        // Esc in the box empties it, and the search with it.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.input_text(cx), "");
+            assert!(matches!(this.status, Status::Idle));
+        });
+        assert!(cx.debug_bounds("search-clear").is_none());
+
+        // The button does the same, and keeps the keyboard in the box.
+        cx.simulate_input("beta");
+        settle(cx);
+        click("search-clear", cx);
+        view.read_with(cx, |this, cx| assert_eq!(this.input_text(cx), ""));
+        assert_eq!(focus_of(&a11y(cx), "gpui_focus"), r#"Name("text-input")"#);
+
+        // In Saved it clears the filter.
+        click("nav-saved", cx);
+        cx.simulate_keystrokes(&command("k"));
+        cx.simulate_input("x");
+        settle(cx);
+        assert_eq!(
+            spoken(&a11y(cx), r#"Name("search-clear")"#)["label"],
+            "Clear filter"
+        );
+    }
+
+    #[gpui::test]
+    fn the_language_list_closes_with_escape_and_when_focus_leaves(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        // Focus moves are only reported in the window in front.
+        cx.update(|window, _| window.activate_window());
+        settle(cx);
+        view.update_in(cx, |this, window, cx| {
+            window.focus(&this.language_button, cx)
+        });
+        // Opened from the keyboard, the list has it, on English.
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert!(this.language_menu));
+        assert_eq!(focus_of(&a11y(cx), "gpui_focus"), a11y_language_id(0));
+        // Down moves through the languages, not the results.
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(0)));
+        assert_eq!(focus_of(&a11y(cx), "gpui_focus"), a11y_language_id(1));
+        // Esc closes it and gives the keyboard back to the button.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(!this.language_menu);
+            // The pane stays open: Esc only closed the list.
+            assert_eq!(this.selected, Some(0));
+        });
+        assert_eq!(focus_of(&a11y(cx), "gpui_focus"), r#"Name("language")"#);
+
+        // Open again, then move the keyboard elsewhere: it closes.
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert!(this.language_menu));
+        cx.simulate_keystrokes(&command("k"));
+        settle(cx);
+        view.read_with(cx, |this, _| assert!(!this.language_menu));
+        assert!(cx.debug_bounds("language-es").is_none());
+    }
+
+    /// The accessibility id of the language list's entry `ix`.
+    fn a11y_language_id(ix: usize) -> String {
+        let lang = i18n::Lang::ALL[ix] as usize;
+        format!(r#"NamedInteger("language-item", {lang})"#)
+    }
+
+    #[gpui::test]
+    fn going_back_to_search_shows_it_as_it_was_without_asking_again(cx: &mut TestAppContext) {
+        let (backend, searches) = counted(5_000);
+        let (view, cx) = open("alpha", backend, cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 1);
+        // The last result, scrolled to, open in the pane; the Repos tab.
+        click("tab-repos", cx);
+        focus_list(&view, cx);
+        cx.simulate_keystrokes("escape up");
+        settle(cx);
+        let list_offset = |view: &Entity<Radar>, cx: &mut VisualTestContext| -> Pixels {
+            view.read_with(cx, |this, _| this.scroll.0.borrow().base_handle.offset().y)
+        };
+        let offset = list_offset(&view, cx);
+        assert!(offset < px(-1000.), "{offset:?}");
+
+        click("nav-saved", cx);
+        view.read_with(cx, |this, cx| assert_eq!(this.input_text(cx), ""));
+        click("nav-repos", cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+
+        click("nav-search", cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 2, "asked again");
+        view.read_with(cx, |this, cx| {
+            assert!(this.view == View::Search);
+            assert!(matches!(this.status, Status::Ready));
+            assert_eq!(this.input_text(cx), "alpha");
+            assert_eq!(this.results.len(), 5_000);
+            assert_eq!(this.selected, Some(4999));
+            assert!(this.filter == Some(Kind::Repo));
+        });
+        assert_eq!(list_offset(&view, cx), offset);
+        assert!(cx.debug_bounds("row-4999").is_some());
+        assert!(cx.debug_bounds("detail").is_some());
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("text-input")"#)["label"],
+            "Search Radicle"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            r#"Results for "alpha": 5000 results"#
+        );
+    }
+
+    #[gpui::test]
+    fn a_search_left_long_ago_is_shown_and_asked_again(cx: &mut TestAppContext) {
+        let (backend, searches) = counted(3);
+        let (view, cx) = open("alpha", backend, cx);
+        click("nav-saved", cx);
+        view.update(cx, |this, _| {
+            let snapshot = this.search_snapshot.as_mut().unwrap();
+            snapshot.taken = Instant::now()
+                .checked_sub(SEARCH_KEPT_FOR + Duration::from_secs(1))
+                .unwrap();
+        });
+        click("nav-search", cx);
+        assert_eq!(searches.load(Ordering::SeqCst), 2);
+        view.read_with(cx, |this, cx| {
+            assert_eq!(this.input_text(cx), "alpha");
+            assert_eq!(this.results.len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    fn the_box_says_it_filters_in_saved_and_latest(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        let label = |cx: &mut VisualTestContext| {
+            spoken(&a11y(cx), r#"Name("text-input")"#)["label"].clone()
+        };
+        assert_eq!(label(cx), "Search Radicle");
+        click("nav-saved", cx);
+        assert_eq!(label(cx), "Filter saved");
+        click("nav-repos", cx);
+        assert_eq!(label(cx), "Filter latest repos");
+        click("nav-issues", cx);
+        assert_eq!(label(cx), "Filter latest issues");
+        // A language picked meanwhile keeps the view's own text.
+        for lang in i18n::Lang::ALL {
+            view.update(cx, |this, cx| this.set_language(lang, cx));
+            assert_eq!(label(cx), t!("search.filter_latest_issues"));
+            assert_ne!(label(cx), t!("search.placeholder"));
+        }
+        view.update(cx, |this, cx| this.set_language(i18n::Lang::Es, cx));
+        click("nav-saved", cx);
+        assert_eq!(label(cx), "Filtrar guardados");
+        click("nav-search", cx);
+        assert_eq!(label(cx), "Buscar en Radicle");
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_new_search_keeps_the_earlier_results_dimmed_and_the_result_open(cx: &mut TestAppContext) {
+        let (view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        // The first search has nothing to keep: the skeleton shows.
+        cx.simulate_input("alpha");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("skeleton").is_some());
+        settle(cx);
+        click("row-1", cx);
+
+        // While the next one waits, the results and the open result stay.
+        cx.simulate_keystrokes(&command("k"));
+        cx.simulate_input("beta");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| {
+            assert!(matches!(this.status, Status::Loading));
+            assert_eq!(this.results.len(), 3);
+            assert_eq!(this.selected, Some(1));
+        });
+        assert!(cx.debug_bounds("skeleton").is_none());
+        assert!(cx.debug_bounds("row-1").is_some());
+        assert!(cx.debug_bounds("detail").is_some());
+        // Screen readers still hear that a search is running.
+        cx.simulate_accessibility_activation();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let tree: serde_json::Value = serde_json::from_str(
+            &cx.update(|window, _| window.debug_a11y_tree_json())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            spoken(&tree, r#"Name("list-status")"#)["label"],
+            "Searching…"
+        );
+
+        // The answer has the open result too: it stays open.
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(matches!(this.status, Status::Ready));
+            assert_eq!(this.results_query, "beta");
+            assert_eq!(this.selected, Some(1));
         });
     }
 
