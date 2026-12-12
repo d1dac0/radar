@@ -15,6 +15,9 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - Search the Radicle network as you type.
 - Filter results by type: repos, issues or patches.
 - Browse the latest repos, issues and patches.
+- See the **Most seeded** repositories: a seed node's repositories, ordered by how many nodes seed them, each row with its seed count. Only code projects are listed. If the node doesn't answer in that order, Radar sorts its first page itself and says that it is that node's first page, not the network's top.
+- See what a seed node's operator **Featured** (pinned), with the node named in the heading.
+- Sort any list with the sort button above it: by seeders, open issues, open patches or name, or back to the list's own order. Only the counts the list has are offered. Sorting asks for nothing new, keeps the open result open, and each view keeps its own sort until Radar closes. In Most seeded, **Recently updated** orders the 30 most seeded by their last commit; the heading says it covers those 30.
 - Read a result in the side pane: description, seed count, open patches and issues, delegates by name and the head commit.
 - Read the README of a repository, formatted: headings, lists, links, code, quotes and tables. Text can be selected and copied, one block at a time, and links open in the browser. A very long code block, list or table, or a README that isn't Markdown, is drawn in parts of 100 lines, or 50 items or rows, so a selection there reaches one part at a time. A README is cut at 400,000 characters and a description at 20,000, with a note.
 - Copy the RID, the web link or the `rad clone` command with one click.
@@ -101,7 +104,7 @@ Platform notes:
 | `Ctrl K` (`Cmd K` on macOS) | Focus the search box and select its text |
 | `Ctrl C` / `Ctrl A` | Copy, or select all, in the reading pane or the search box |
 | `Enter` | Search now, without waiting for the pause |
-| `Up` / `Down` | Move through the results. With a screen reader, Tab to the list first so each result is read out. In the open language list, move between the languages; in the settings, between the controls. |
+| `Up` / `Down` | Move through the results. With a screen reader, Tab to the list first so each result is read out. In the open language list or sort list, move between its choices; in the settings, between the controls. |
 | `Up` in the empty search box | Bring back your recent searches, newest first. Keep pressing `Up` for older ones; `Down` moves into the results. |
 | `Page Up` / `Page Down` | Scroll the reading pane by a page, also from the search box |
 | `Home` / `End` | Scroll the reading pane to its top or its end. In the search box they move the cursor instead. |
@@ -109,7 +112,7 @@ Platform notes:
 | `Ctrl O` | Open the selected result in the browser |
 | `Ctrl D` | Save or remove the selected result |
 | `Ctrl Z` | Undo a removal while its message is on screen |
-| `Esc` | In the search box, clear it. Otherwise close the settings, the language list, a message about a problem, or the reading pane. |
+| `Esc` | In the search box, clear it. Otherwise close the settings, the language list or the sort list, a message about a problem, or the reading pane. |
 | `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list, the start screen's suggestions, the reading pane and its buttons. While the settings are open, Tab goes round their controls only. |
 | `Enter` or `Space` | Press the focused control |
 
@@ -136,7 +139,7 @@ Radar needs no configuration. These environment variables change its defaults:
 | Variable | What it does | Default |
 | --- | --- | --- |
 | `RADICLE_SEARCH_BASE_URL` | The search server. rad-meta reads the same variable. | `https://search.radicle.xyz` |
-| `RADICLE_SEED_BASE_URL` | The seed nodes used for READMEs, delegate names and the fallback search, tried in order. One address, or several separated by commas. Overrides `seeds.txt`. | `https://iris.radicle.xyz`, then `https://rosa.radicle.xyz`, then `https://seed.radicle.xyz` |
+| `RADICLE_SEED_BASE_URL` | The seed nodes used for READMEs, delegate names, the fallback search, Most seeded and Featured, tried in order. One address, or several separated by commas. Overrides `seeds.txt`. | `https://iris.radicle.xyz`, then `https://rosa.radicle.xyz`, then `https://seed.radicle.xyz` |
 | `RADAR_THEME` | `light` or `dark`, in place of the theme picked in Settings or the system setting. | The picked theme, then the system's |
 | `RADAR_LANG` | `en`, `zh`, `es`, `fr` or `pt`, in place of the language picked in Radar or the system's. | The picked language, then the system's |
 | `RAD_HOME` | Where Radicle keeps its files; Radar reads `storage` in it to mark what you already have. `rad` reads the same variable. | `~/.radicle` |
@@ -185,6 +188,8 @@ Everything that leaves your computer, and where it goes:
 
 - **What you type in the search box**, as you type, to search.radicle.xyz. While that service is down, the words go to a seed node instead (see above). The Latest views ask the same places for the newest items.
 - **The id of each repository you rest on**, to a seed node, which sends back its counts, delegate names and README.
+- **Most seeded** sends one request to a seed node, `/api/v1/repos/search?q=&perPage=100`: an empty search, which the node answers with its repositories, most seeded first. **Featured** sends one, `/api/v1/repos?show=pinned`. Both go to the same seed nodes as the fallback search, in the same order, whether or not search.radicle.xyz is up.
+- **Recently updated**, chosen in Most seeded's sort list, sends the id of each of the 30 most seeded repositories to a seed node, one request at a time (`/api/v1/repos/<id>/commits?perPage=1`), for the date of its last commit. The dates are kept in memory for a day. Leaving the view or choosing another sort stops the requests.
 - **One request a day to `api.github.com`**, asking for Radar's latest release. You can turn it off (see above).
 - **The user agent `radar/<version>`**, such as `radar/0.1.0`, with each of these requests. Nothing else identifies you or your computer.
 

@@ -360,6 +360,8 @@ icons!(
     "alert",
     "check",
     "settings",
+    "sort",
+    "star",
     "win-minimize",
     "win-maximize",
     "win-restore",
