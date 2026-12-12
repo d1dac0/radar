@@ -243,6 +243,7 @@ icons!(
     "terminal",
     "download",
     "globe",
+    "x",
     "seed",
     "clock",
     "user",

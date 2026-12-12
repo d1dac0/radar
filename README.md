@@ -92,11 +92,14 @@ Platform notes:
 | `Ctrl K` (`Cmd K` on macOS) | Focus the search box and select its text |
 | `Ctrl C` / `Ctrl A` | Copy, or select all, in the reading pane or the search box |
 | `Enter` | Search now, without waiting for the pause |
-| `Up` / `Down` | Move through the results. With a screen reader, Tab to the list first so each result is read out. |
+| `Up` / `Down` | Move through the results. With a screen reader, Tab to the list first so each result is read out. In the open language list, move between the languages. |
+| `Page Up` / `Page Down` | Scroll the reading pane by a page, also from the search box |
+| `Home` / `End` | Scroll the reading pane to its top or its end. In the search box they move the cursor instead. |
+| `Space` / `Shift Space` | Scroll the reading pane down or up by a page, when the pane or the results list has the keyboard |
 | `Ctrl O` | Open the selected result in the browser |
 | `Ctrl D` | Save or remove the selected result |
-| `Esc` | Close the reading pane |
-| `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list and the buttons |
+| `Esc` | In the search box, clear it. Otherwise close the language list, or the reading pane. |
+| `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list, the start screen's suggestions, the reading pane and its buttons |
 | `Enter` or `Space` | Press the focused control |
 
 ## Light and dark

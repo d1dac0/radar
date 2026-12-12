@@ -34,6 +34,7 @@ actions!(
         Cut,
         Copy,
         Submit,
+        Clear,
     ]
 );
 
@@ -60,6 +61,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("enter", Submit, context),
+        KeyBinding::new("escape", Clear, context),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-a"
@@ -165,6 +167,16 @@ impl TextInput {
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Submitted);
+    }
+
+    /// Esc empties a box that has text. An empty box lets Esc go on to the
+    /// window, which closes what it has open.
+    fn clear(&mut self, _: &Clear, _: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() {
+            cx.propagate();
+        } else {
+            self.set_content("", cx);
+        }
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -792,6 +804,7 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::clear))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .line_height(px(20.))
@@ -942,5 +955,15 @@ mod tests {
         );
         cx.simulate_input("z");
         input.read_with(cx, |input, _| assert_eq!(input.content(), "z"));
+    }
+
+    #[gpui::test]
+    fn escape_empties_the_box(cx: &mut TestAppContext) {
+        let (input, cx) = open("heartwood", cx);
+        cx.simulate_keystrokes("escape");
+        input.read_with(cx, |input, _| assert_eq!(input.content(), ""));
+        // On an empty box Esc does nothing here, and goes on to the window.
+        cx.simulate_keystrokes("escape");
+        input.read_with(cx, |input, _| assert_eq!(input.content(), ""));
     }
 }
