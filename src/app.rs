@@ -9745,11 +9745,11 @@ mod ui_tests {
         let tree = a11y(cx);
         assert_eq!(
             spoken(&tree, r#"Name("nav-most-seeded")"#)["label"],
-            "Más sembrados"
+            "Con más semillas"
         );
         assert_eq!(
             spoken(&tree, r#"Name("list-status")"#)["label"],
-            "Más sembrados en seed.example: 3 resultados"
+            "Con más semillas en seed.example: 3 resultados"
         );
         assert_eq!(
             spoken(&tree, r#"NamedInteger("row", 0)"#)["label"],
