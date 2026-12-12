@@ -22,7 +22,8 @@ Radar puts a [GPUI](https://github.com/zed-industries/gpui) interface on the sea
 - Select and copy any text in the reading pane. Web addresses in it open in the browser.
 - Keeps working when search is down by asking a seed node instead. See [below](#when-the-search-service-is-down).
 - Use it with the keyboard alone. Every control is reachable with Tab. Screen readers get names, states and the text of each result and of the reading pane; see [accessibility](docs/accessibility.md).
-- Light or dark, following your system setting.
+- Light or dark, following your system setting, or the one you pick in **Settings**.
+- A **Settings** panel (the sliders button at the bottom of the sidebar) for the theme, the language and the update check, with a button that opens the log folder and a list of every keyboard shortcut. Icon buttons and text cut short show their full text when the pointer rests on them.
 - Remembers the window's size and position.
 - Save results to a local index. Radar uses the same file as rad-meta (`~/.rad-meta-index.json`), so the app and the CLI share what you saved.
 - Says when a newer version is out, with a link to it. The sidebar shows the version you have.
@@ -100,27 +101,27 @@ Platform notes:
 | `Ctrl K` (`Cmd K` on macOS) | Focus the search box and select its text |
 | `Ctrl C` / `Ctrl A` | Copy, or select all, in the reading pane or the search box |
 | `Enter` | Search now, without waiting for the pause |
-| `Up` / `Down` | Move through the results. With a screen reader, Tab to the list first so each result is read out. In the open language list, move between the languages. |
+| `Up` / `Down` | Move through the results. With a screen reader, Tab to the list first so each result is read out. In the open language list, move between the languages; in the settings, between the controls. |
 | `Page Up` / `Page Down` | Scroll the reading pane by a page, also from the search box |
 | `Home` / `End` | Scroll the reading pane to its top or its end. In the search box they move the cursor instead. |
 | `Space` / `Shift Space` | Scroll the reading pane down or up by a page, when the pane or the results list has the keyboard |
 | `Ctrl O` | Open the selected result in the browser |
 | `Ctrl D` | Save or remove the selected result |
-| `Esc` | In the search box, clear it. Otherwise close the language list, or the reading pane. |
-| `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list, the start screen's suggestions, the reading pane and its buttons |
+| `Esc` | In the search box, clear it. Otherwise close the settings, the language list, or the reading pane. |
+| `Tab` / `Shift Tab` | Move between the search box, the sidebar, the tabs, the list, the start screen's suggestions, the reading pane and its buttons. While the settings are open, Tab goes round their controls only. |
 | `Enter` or `Space` | Press the focused control |
 
 ## Light and dark
 
 ![Radar in the light theme, showing a repository and its README](docs/light.png)
 
-Radar follows the system's light or dark setting and switches when you change it.
+Radar follows the system's light or dark setting and switches when you change it. To keep it light or dark, pick it under **Settings**, **Theme**; Radar remembers the choice. `RADAR_THEME` (below) wins over both, and the panel says so.
 
 ## Languages
 
 Radar speaks English, Chinese (简体中文), Spanish, French and Brazilian Portuguese. It starts in your system's language when it is one of these, and in English otherwise.
 
-To change it, click the language name at the bottom of the sidebar and pick another. Radar switches at once and remembers the choice. `RADAR_LANG` (below) overrides both.
+To change it, click the language name at the bottom of the sidebar, or open **Settings**, and pick another. Radar switches at once and remembers the choice. `RADAR_LANG` (below) overrides both at each start.
 
 Only Radar's own words are translated. Titles, descriptions and READMEs from the network, ids, addresses and raw error details stay as they are. The log stays in English so bug reports read the same everywhere.
 
@@ -134,10 +135,10 @@ Radar needs no configuration. These environment variables change its defaults:
 | --- | --- | --- |
 | `RADICLE_SEARCH_BASE_URL` | The search server. rad-meta reads the same variable. | `https://search.radicle.xyz` |
 | `RADICLE_SEED_BASE_URL` | The seed nodes used for READMEs, delegate names and the fallback search, tried in order. One address, or several separated by commas. Overrides `seeds.txt`. | `https://iris.radicle.xyz`, then `https://rosa.radicle.xyz`, then `https://seed.radicle.xyz` |
-| `RADAR_THEME` | `light` or `dark`, in place of the system setting. | Follows the system |
+| `RADAR_THEME` | `light` or `dark`, in place of the theme picked in Settings or the system setting. | The picked theme, then the system's |
 | `RADAR_LANG` | `en`, `zh`, `es`, `fr` or `pt`, in place of the language picked in Radar or the system's. | The picked language, then the system's |
 | `RAD_HOME` | Where Radicle keeps its files; Radar reads `storage` in it to mark what you already have. `rad` reads the same variable. | `~/.radicle` |
-| `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version. | On |
+| `RADAR_UPDATE_CHECK` | `off` stops the daily check for a new version, whatever Settings says. | On, unless turned off in Settings |
 | `RADAR_SMOOTH_SCROLL` | `off` makes the mouse wheel and the scroll keys jump to the new place at once, instead of gliding there. | On |
 | `HTTPS_PROXY`, `HTTP_PROXY` | The proxy for `https://` and for `http://` addresses, such as `http://proxy.example:3128`. `ALL_PROXY` stands in for either when it is not set. Lower-case names work too. | No proxy |
 | `NO_PROXY` | Hosts reached without the proxy, separated by commas. `example.org` also covers its subdomains; `*` covers every host. | None |
@@ -151,13 +152,14 @@ Radar keeps these files. "Config" and "local data" are your system's folders: on
 | `~/.rad-meta-index.json` | Saved results, shared with rad-meta. |
 | `radar/window.json` in config | The window's size and position. |
 | `radar/seeds.txt` in config | Optional: other seed nodes, one address per line; `#` starts a comment. The variable above overrides it. |
-| `radar/updates.json` in config | When Radar last checked for a new version, and what it found. |
+| `radar/updates.json` in config | When Radar last checked for a new version, what it found, and whether the check is turned off. |
 | `radar/welcomed` in config | Marks that the first-start welcome was shown. |
 | `radar/language` in config | The language picked in Radar, such as `es`. |
+| `radar/theme` in config | The theme picked in Settings: `system`, `light` or `dark`. |
 | `radar/radar.log` in local data | Warnings and errors, and the reason and place of a crash. It starts again past 1 MB, keeping one older copy (`radar.log.1`). It holds no search text, so you can attach its last lines to a bug report. |
 | `radar/crashed` in local data | Left by a crash, so the next start says once that Radar closed unexpectedly and where the log is. Removed when that is shown. |
 
-Once a day Radar asks GitHub for the latest release: one request to `api.github.com`, with nothing else sent. When a newer version is out, a line in the sidebar says so; **Don't check for new versions** under that line turns the check off for good. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
+Once a day Radar asks GitHub for the latest release: one request to `api.github.com`, with nothing else sent. When a newer version is out, a line in the sidebar says so; **Don't check for new versions** under that line turns the check off, and **Settings** turns it off or back on. Development builds from before 0.1.0 also cached the seed node's catalogue in `radar/seed-*-v1.json` inside your system's cache folder; Radar deletes that file when it starts.
 
 ### When the search service is down
 

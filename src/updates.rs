@@ -77,7 +77,7 @@ impl UpdateState {
 }
 
 /// `RADAR_UPDATE_CHECK=off` turns the check off without touching the file.
-fn turned_off_by_env() -> bool {
+pub fn turned_off_by_env() -> bool {
     std::env::var("RADAR_UPDATE_CHECK").is_ok_and(|value| {
         matches!(
             value.trim().to_lowercase().as_str(),

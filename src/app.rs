@@ -153,6 +153,11 @@ pub struct Backend {
     pub welcome_path: Option<std::path::PathBuf>,
     /// Where the picked language is kept. `None` keeps it for this run only.
     pub language_path: Option<std::path::PathBuf>,
+    /// Where the picked theme is kept. `None` keeps it for this run only.
+    pub theme_path: Option<std::path::PathBuf>,
+    /// The folder the log is written to, opened from the settings. `None`
+    /// when there is none.
+    pub log_dir: Option<std::path::PathBuf>,
     /// Repository ids the local Radicle node already has.
     pub local_repos: Arc<LocalReposFn>,
     /// Clones a repository into a folder with `rad`, until the `Cancel` is
@@ -172,6 +177,8 @@ impl Backend {
             updates_path: updates::state_path(),
             welcome_path: dirs::config_dir().map(|dir| dir.join("radar").join("welcomed")),
             language_path: i18n::setting_path(),
+            theme_path: theme::setting_path(),
+            log_dir: log::path().and_then(|path| path.parent().map(std::path::Path::to_path_buf)),
             local_repos: Arc::new(crate::local_node::local_repos),
             clone: crate::local_node::find_rad().map(|rad| {
                 Arc::new(
@@ -437,6 +444,21 @@ pub struct Radar {
     language_button: gpui::FocusHandle,
     language_items: Vec<gpui::FocusHandle>,
     _language_blur: Vec<Subscription>,
+    /// The settings panel is open.
+    settings_open: bool,
+    /// The sidebar's Settings button: the keyboard comes back to it when
+    /// the panel closes.
+    settings_button: gpui::FocusHandle,
+    /// The panel's controls.
+    settings_focus: SettingsFocus,
+    /// Whether the daily check for new versions is on, as the update file
+    /// says once it is read.
+    update_check_on: bool,
+    /// What environment variables set, which the panel can't change.
+    overrides: Overrides,
+    /// The last write of a setting. The next one waits for it, so the file
+    /// ends with the last choice.
+    settings_write: Option<gpui::Task<()>>,
     _input_events: Subscription,
     _appearance: Subscription,
     _activation: gpui::Subscription,
@@ -496,6 +518,13 @@ impl Radar {
                 })
             })
             .collect();
+        let settings_focus = SettingsFocus {
+            theme: theme::Choice::ALL.iter().map(|_| tab_stop(cx)).collect(),
+            language: i18n::Lang::ALL.iter().map(|_| tab_stop(cx)).collect(),
+            updates: tab_stop(cx),
+            log: tab_stop(cx),
+            close: tab_stop(cx),
+        };
         let mut this = Self {
             input,
             view: View::Search,
@@ -566,6 +595,12 @@ impl Radar {
             language_button,
             language_items,
             _language_blur: language_blur,
+            settings_open: false,
+            settings_button: tab_stop(cx),
+            settings_focus,
+            update_check_on: true,
+            overrides: Overrides::from_env(),
+            settings_write: None,
             _input_events: input_events,
             _appearance: appearance,
             _activation: activation,
@@ -767,13 +802,12 @@ impl Radar {
     fn set_language(&mut self, lang: i18n::Lang, cx: &mut Context<Self>) {
         i18n::set(lang);
         self.language_menu = false;
-        if let Some(path) = &self.backend.language_path
-            && let Err(error) = i18n::save_setting(path, lang)
-        {
-            log::error(format!(
-                "Could not save the language to {}: {error}",
-                path.display()
-            ));
+        if let Some(path) = self.backend.language_path.clone() {
+            self.write_setting(cx, move || {
+                i18n::save_setting(&path, lang).map_err(|error| {
+                    format!("Could not save the language to {}: {error}", path.display())
+                })
+            });
         }
         self.update_placeholder(cx);
         // The description and the README hold texts of their own (a picture
@@ -920,6 +954,125 @@ impl Radar {
         )
     }
 
+    // --- Settings ---
+
+    /// Writes a setting off the interface thread, once the write before it
+    /// is done, and logs a failure.
+    fn write_setting(
+        &mut self,
+        cx: &mut Context<Self>,
+        write: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        let previous = self.settings_write.take();
+        self.settings_write = Some(cx.background_spawn(async move {
+            if let Some(previous) = previous {
+                previous.await;
+            }
+            if let Err(error) = write() {
+                log::error(error);
+            }
+        }));
+    }
+
+    /// Uses `choice` from now on, and remembers it.
+    fn set_theme(&mut self, choice: theme::Choice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overrides.theme.is_some() {
+            return;
+        }
+        theme::set_choice(choice);
+        self.follow_appearance(window, cx);
+        if let Some(path) = self.backend.theme_path.clone() {
+            self.write_setting(cx, move || {
+                theme::save_setting(&path, choice).map_err(|error| {
+                    format!("Could not save the theme to {}: {error}", path.display())
+                })
+            });
+        }
+    }
+
+    /// Opens the folder the log is written to, making it first if nothing
+    /// has been logged yet.
+    fn open_log_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.backend.log_dir.clone() else {
+            return;
+        };
+        cx.spawn(async move |_, cx| {
+            let made = cx
+                .background_spawn({
+                    let dir = dir.clone();
+                    async move { std::fs::create_dir_all(&dir) }
+                })
+                .await;
+            if let Err(error) = made {
+                log::error(format!("Could not make {}: {error}", dir.display()));
+            }
+            cx.update(|cx| cx.open_with_system(&dir));
+        })
+        .detach();
+    }
+
+    /// The panel's controls that take the keyboard, in Tab order. Settings
+    /// an environment variable holds are not among them.
+    fn settings_stops(&self) -> Vec<&gpui::FocusHandle> {
+        let focus = &self.settings_focus;
+        let mut stops = Vec::new();
+        if self.overrides.theme.is_none() {
+            stops.extend(&focus.theme);
+        }
+        stops.extend(&focus.language);
+        if self.update_check_changeable() {
+            stops.push(&focus.updates);
+        }
+        if self.backend.log_dir.is_some() {
+            stops.push(&focus.log);
+        }
+        stops.push(&focus.close);
+        stops
+    }
+
+    fn update_check_changeable(&self) -> bool {
+        !self.overrides.updates_off && self.backend.updates_path.is_some()
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        self.language_menu = false;
+        // The keyboard starts on the theme in use, or the first control.
+        let first = match self.overrides.theme {
+            None => {
+                let ix = theme::Choice::ALL
+                    .iter()
+                    .position(|choice| *choice == theme::choice())
+                    .unwrap_or(0);
+                self.settings_focus.theme[ix].clone()
+            }
+            Some(_) => self.settings_stops()[0].clone(),
+        };
+        window.focus(&first, cx);
+        cx.notify();
+    }
+
+    /// Closes the panel and gives the keyboard back to the Settings button.
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        window.focus(&self.settings_button, cx);
+        cx.notify();
+    }
+
+    /// Tab, Shift Tab, Up and Down while the panel is open: the keyboard
+    /// moves between its controls and does not leave it.
+    fn move_in_settings(&mut self, step: isize, window: &mut Window, cx: &mut App) {
+        let stops = self.settings_stops();
+        let count = stops.len() as isize;
+        let next = match stops.iter().position(|stop| stop.is_focused(window)) {
+            Some(current) => (current as isize + step).rem_euclid(count) as usize,
+            None if step < 0 => stops.len() - 1,
+            None => 0,
+        };
+        let next = stops[next].clone();
+        window.focus(&next, cx);
+    }
+
     fn first_start(marker: Option<&std::path::Path>) -> bool {
         let Some(marker) = marker else {
             return false;
@@ -943,6 +1096,7 @@ impl Radar {
     /// A failed check says nothing and is tried again at the next start.
     fn check_for_update(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.backend.updates_path.clone() else {
+            self.update_check_on = false;
             return;
         };
         let latest = self.backend.latest_release.clone();
@@ -956,6 +1110,7 @@ impl Radar {
                 .await;
             let due = state.due(updates::now());
             this.update(cx, |this, cx| {
+                this.update_check_on = !state.disabled;
                 this.update = state.newer().cloned();
                 cx.notify();
             })
@@ -994,23 +1149,43 @@ impl Radar {
 
     /// Stops the daily check for good, and hides the notice.
     fn turn_off_update_check(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.backend.updates_path.clone() {
-            cx.background_spawn(async move {
-                let state = updates::UpdateState {
-                    disabled: true,
-                    ..updates::UpdateState::load(&path)
-                };
-                if let Err(error) = state.save(&path) {
-                    log::error(format!(
-                        "Could not save the update setting to {}: {error}",
-                        path.display()
-                    ));
-                }
-            })
-            .detach();
-        }
-        self.update = None;
+        self.set_update_check(false, cx);
         self.show_toast(t!("update.turned_off"), cx);
+    }
+
+    /// Turns the daily check for new versions on or off, and keeps the
+    /// choice in the update file. Turned on, it checks at once if a day has
+    /// passed.
+    fn set_update_check(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.backend.updates_path.clone() else {
+            return;
+        };
+        self.update_check_on = on;
+        if !on {
+            self.update = None;
+        }
+        self.write_setting(cx, move || {
+            let state = updates::UpdateState {
+                disabled: !on,
+                ..updates::UpdateState::load(&path)
+            };
+            state.save(&path).map_err(|error| {
+                format!(
+                    "Could not save the update setting to {}: {error}",
+                    path.display()
+                )
+            })
+        });
+        if on {
+            // After the write, so the check reads the file as turned on.
+            let written = self.settings_write.take();
+            self.settings_write = Some(cx.spawn(async move |this, cx| {
+                if let Some(written) = written {
+                    written.await;
+                }
+                this.update(cx, |this, cx| this.check_for_update(cx)).ok();
+            }));
+        }
         cx.notify();
     }
 
@@ -1979,7 +2154,8 @@ impl Radar {
 
     /// Moves the reading pane by a page, or to its top or end.
     fn scroll_pane(&mut self, how: PaneScroll, cx: &mut Context<Self>) {
-        if self.selected_result().is_none() {
+        // The settings panel keeps the keys while it is open.
+        if self.selected_result().is_none() || self.settings_open {
             return;
         }
         let handle = &self.detail_scroll;
@@ -2215,7 +2391,8 @@ impl Radar {
                                     div()
                                         .id("search-clear")
                                         .debug_selector(|| "search-clear".to_string())
-                                        .control(Role::Button, clear_name)
+                                        .control(Role::Button, clear_name.clone())
+                                        .tooltip(tip(clear_name))
                                         .size(px(20.))
                                         .flex_shrink_0()
                                         .flex()
@@ -2319,6 +2496,265 @@ impl Radar {
                     ),
             )
             .child(self.render_language_button(cx))
+            .child(self.render_settings_button(cx))
+    }
+
+    /// The button in the sidebar's foot that opens the settings.
+    fn render_settings_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let name = t!("settings.title");
+        div()
+            .id("settings-button")
+            .debug_selector(|| "settings-button".to_string())
+            .track_focus(&self.settings_button)
+            .control(Role::Button, name.clone())
+            .aria_expanded(self.settings_open)
+            .size(px(24.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover()))
+            .child(icon("icons/settings.svg", 14., theme::text_dim()))
+            .tooltip(tip(name))
+            .on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.open_settings(window, cx)),
+            )
+    }
+
+    /// The settings panel: a dialog over the window. The keyboard stays in
+    /// it until Esc or the close button.
+    fn render_settings(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        let focus = &self.settings_focus;
+        let picked_theme = self.overrides.theme.unwrap_or_else(theme::choice);
+        let theme_locked = self.overrides.theme.is_some();
+        let theme_names = [
+            t!("settings.theme_system"),
+            t!("settings.theme_light"),
+            t!("settings.theme_dark"),
+        ];
+        let themes = theme::Choice::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(ix, choice)| {
+                choice_button(
+                    ("settings-theme", ix),
+                    format!("theme-{}", choice.code()),
+                    &focus.theme[ix],
+                    theme_names[ix].clone().into(),
+                    choice == picked_theme,
+                    theme_locked,
+                )
+                .when(!theme_locked, |el| {
+                    el.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_theme(choice, window, cx)
+                    }))
+                })
+            });
+        let current = i18n::current();
+        let languages = i18n::Lang::ALL.into_iter().enumerate().map(|(ix, lang)| {
+            choice_button(
+                ("settings-language", lang as usize),
+                format!("settings-language-{}", lang.code()),
+                &focus.language[ix],
+                lang.name().into(),
+                lang == current,
+                false,
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_language(lang, cx)))
+        });
+        let updates_on = self.update_check_on && !self.overrides.updates_off;
+        let updates_locked = !self.update_check_changeable();
+        let updates_name = t!("settings.updates");
+        let updates = div()
+            .id("settings-updates")
+            .debug_selector(|| "settings-updates".to_string())
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(28.))
+            .rounded_md()
+            .map(|el| {
+                if updates_locked {
+                    el.role(Role::CheckBox)
+                        .aria_label(updates_name.clone())
+                        .opacity(0.5)
+                } else {
+                    el.track_focus(&focus.updates)
+                        .control(Role::CheckBox, updates_name.clone())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::hover()))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_update_check(!updates_on, cx)
+                        }))
+                }
+            })
+            .aria_toggled(if updates_on {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .child(switch(updates_on))
+            .child(updates_name);
+        let note = |id: &'static str, text: String| {
+            div()
+                .id(id)
+                .says(text.clone())
+                .text_xs()
+                .text_color(theme::text_faint())
+                .child(text)
+        };
+        let settings = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                settings_group("settings-theme-group", t!("settings.theme"))
+                    .child(div().flex().flex_wrap().gap_2().children(themes))
+                    .when_some(self.overrides.theme, |el, choice| {
+                        el.child(note(
+                            "settings-theme-note",
+                            t!(
+                                "settings.set_by",
+                                name = format!("RADAR_THEME={}", choice.code())
+                            ),
+                        ))
+                    }),
+            )
+            .child(
+                settings_group("settings-language-group", t!("settings.language"))
+                    .child(div().flex().flex_wrap().gap_2().children(languages))
+                    .when_some(self.overrides.language, |el, lang| {
+                        el.child(note(
+                            "settings-language-note",
+                            t!("settings.language_env", language = lang.name()),
+                        ))
+                    }),
+            )
+            .child(
+                settings_group("settings-updates-group", t!("settings.updates_title"))
+                    .child(updates)
+                    .when(self.overrides.updates_off, |el| {
+                        el.child(note(
+                            "settings-updates-note",
+                            t!("settings.set_by", name = "RADAR_UPDATE_CHECK=off"),
+                        ))
+                    }),
+            )
+            .when(self.backend.log_dir.is_some(), |el| {
+                el.child(
+                    settings_group("settings-log-group", t!("settings.log")).child(
+                        button(
+                            "settings-log",
+                            "icons/external.svg",
+                            t!("settings.open_log"),
+                        )
+                        .track_focus(&focus.log)
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.open_log_folder(cx)),
+                        ),
+                    ),
+                )
+            });
+        let keys = div()
+            .w(px(330.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(section_title(t!("settings.shortcuts")))
+            .children(
+                shortcuts()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (keys, what))| {
+                        let keys = shown_keys(keys);
+                        div()
+                            .id(("settings-shortcut", ix))
+                            .says(t!("settings.shortcut_spoken", keys = keys, what = what))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_h(px(22.))
+                            .text_xs()
+                            .child(div().w(px(150.)).flex_shrink_0().child(key_hint(keys)))
+                            .child(div().flex_1().text_color(theme::text_dim()).child(what))
+                    }),
+            );
+        let title = t!("settings.title");
+        div()
+            .id("settings-backdrop")
+            .debug_selector(|| "settings-backdrop".to_string())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::black().opacity(0.4))
+            .child(
+                div()
+                    .id("settings")
+                    .debug_selector(|| "settings".to_string())
+                    .role(Role::Dialog)
+                    .aria_label(title.clone())
+                    .w(px(820.))
+                    .max_h(window.viewport_size().height - px(48.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .bg(theme::bg())
+                    .border_1()
+                    .border_color(theme::border())
+                    .shadow_lg()
+                    // A click outside the panel closes it, as Esc does.
+                    .on_mouse_down_out(
+                        cx.listener(|this, _, window, cx| this.close_settings(window, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_5()
+                            .h(px(48.))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .child(
+                                div()
+                                    .id("settings-heading")
+                                    .role(Role::Heading)
+                                    .aria_level(1)
+                                    .aria_label(title.clone())
+                                    .flex_1()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(
+                                icon_button("settings-close", "icons/x.svg", t!("settings.close"))
+                                    .track_focus(&focus.close)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.close_settings(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_6()
+                            .px_5()
+                            .py_4()
+                            .child(settings)
+                            .child(keys),
+                    ),
+            )
     }
 
     /// A quiet line above the sidebar's foot when a newer release is out.
@@ -2809,6 +3245,8 @@ impl Radar {
             .role(Role::ListItem)
             .aria_label(spoken)
             .aria_description(text.preview.clone())
+            // A long title is cut short in the row.
+            .tooltip(tip(text.title.clone()))
             .aria_selected(selected)
             .aria_position_in_set(position + 1)
             .aria_size_of_set(total)
@@ -3333,6 +3771,8 @@ impl Radar {
                                     .collect::<Vec<_>>()
                                     .join(&t!("spoken.join")),
                                 )
+                                // The RID can be cut short.
+                                .tooltip(tip(rid.clone()))
                                 .flex_1()
                                 .overflow_hidden()
                                 .flex()
@@ -3487,10 +3927,15 @@ impl Radar {
     ) -> Stateful<Div> {
         let label = label.into();
         let what = what.into();
+        let id: gpui::ElementId = id.into();
+        let selector = format!("copy-line-{id}");
         div()
             .id(id)
+            .debug_selector(move || selector.clone())
             .control(Role::Button, t!("copy.name", what = lower_first(&what)))
             .aria_description(t!("copy.describe", label = label, value = value))
+            // The value is cut short in the box: the tooltip has it whole.
+            .tooltip(tip(t!("copy.describe", label = label, value = value)))
             .flex()
             .items_center()
             .gap_3()
@@ -3608,16 +4053,24 @@ impl Render for Radar {
             .track_focus(&self.focus)
             .child(self.wheel_watch())
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
-                if !this.move_in_language_menu(1, window, cx) {
+                if this.settings_open {
+                    this.move_in_settings(1, window, cx)
+                } else if !this.move_in_language_menu(1, window, cx) {
                     this.move_selection(1, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
-                if !this.move_in_language_menu(-1, window, cx) {
+                if this.settings_open {
+                    this.move_in_settings(-1, window, cx)
+                } else if !this.move_in_language_menu(-1, window, cx) {
                     this.move_selection(-1, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &ClearSelection, window, cx| {
+                if this.settings_open {
+                    this.close_settings(window, cx);
+                    return;
+                }
                 if this.language_menu {
                     this.close_language_menu(window, cx);
                     return;
@@ -3644,14 +4097,37 @@ impl Render for Radar {
                 this.space_scroll(PaneScroll::PageUp, window, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                if this.settings_open {
+                    return;
+                }
                 window.focus(&this.input.focus_handle(cx), cx);
                 this.input
                     .update(cx, |input, cx| input.select_everything(window, cx));
             }))
-            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
-            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSaved, _, cx| this.toggle_saved(cx)))
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                if this.settings_open {
+                    this.move_in_settings(1, window, cx)
+                } else {
+                    window.focus_next(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                if this.settings_open {
+                    this.move_in_settings(-1, window, cx)
+                } else {
+                    window.focus_prev(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSelected, _, cx| {
+                if !this.settings_open {
+                    this.open_selected(cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSaved, _, cx| {
+                if !this.settings_open {
+                    this.toggle_saved(cx)
+                }
+            }))
             .relative()
             .size_full()
             .flex()
@@ -3671,6 +4147,9 @@ impl Render for Radar {
                     .child(self.render_list(&visible, cx))
                     .child(self.render_detail(cx)),
             )
+            .when(self.settings_open, |el| {
+                el.child(self.render_settings(window, cx))
+            })
             .when_some(self.toast.clone(), |el, message| {
                 el.child(
                     div()
@@ -3998,15 +4477,17 @@ fn button(
         .child(label)
 }
 
+/// A button that shows only an icon: its name is its tooltip.
 fn icon_button(
     id: &'static str,
     icon_path: &'static str,
     name: impl Into<SharedString>,
 ) -> Stateful<Div> {
+    let name: SharedString = name.into();
     div()
         .id(id)
         .debug_selector(|| id.to_string())
-        .control(Role::Button, name)
+        .control(Role::Button, name.clone())
         .size(px(28.))
         .flex()
         .items_center()
@@ -4015,6 +4496,182 @@ fn icon_button(
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover()))
         .child(icon(icon_path, 15., theme::text_dim()))
+        .tooltip(tip(name))
+}
+
+/// The small box that shows a control's name, or text cut short, in full.
+/// gpui builds it only when the pointer rests on the element.
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let text = self.0.clone();
+        div()
+            .debug_selector(move || format!("tooltip {text}"))
+            .max_w(px(480.))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::toast())
+            .shadow_lg()
+            .text_color(theme::text())
+            .text_xs()
+            .child(self.0.clone())
+    }
+}
+
+/// What `.tooltip(...)` takes, for a tooltip of `text`.
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| Tip(text.clone())).into()
+}
+
+/// The settings panel's controls that take the keyboard.
+struct SettingsFocus {
+    theme: Vec<gpui::FocusHandle>,
+    language: Vec<gpui::FocusHandle>,
+    updates: gpui::FocusHandle,
+    log: gpui::FocusHandle,
+    close: gpui::FocusHandle,
+}
+
+/// Settings an environment variable holds. They win over the panel, which
+/// says so.
+#[derive(Clone, Copy, Debug, Default)]
+struct Overrides {
+    /// `RADAR_THEME`.
+    theme: Option<theme::Choice>,
+    /// `RADAR_LANG`, which picks the language at each start.
+    language: Option<i18n::Lang>,
+    /// `RADAR_UPDATE_CHECK=off`.
+    updates_off: bool,
+}
+
+impl Overrides {
+    fn from_env() -> Self {
+        Self {
+            theme: theme::env_choice(),
+            language: i18n::env_lang(),
+            updates_off: updates::turned_off_by_env(),
+        }
+    }
+}
+
+/// Every keyboard shortcut, as the settings panel lists it: the keys, as
+/// the README's Keyboard table writes them, and what they do. A test keeps
+/// this list, the README and the keys bound in step.
+fn shortcuts() -> Vec<(&'static str, String)> {
+    vec![
+        ("Ctrl K", t!("keys.focus_search")),
+        ("Ctrl C / Ctrl A", t!("keys.copy")),
+        ("Enter", t!("keys.search_now")),
+        ("Up / Down", t!("keys.move")),
+        ("Page Up / Page Down", t!("keys.page")),
+        ("Home / End", t!("keys.top_end")),
+        ("Space / Shift Space", t!("keys.space")),
+        ("Ctrl O", t!("keys.open")),
+        ("Ctrl D", t!("keys.save")),
+        ("Esc", t!("keys.escape")),
+        ("Tab / Shift Tab", t!("keys.tab")),
+        ("Enter / Space", t!("keys.press")),
+    ]
+}
+
+/// Keys as this system writes them: Cmd in place of Ctrl on macOS.
+fn shown_keys(keys: &str) -> String {
+    if cfg!(target_os = "macos") {
+        keys.replace("Ctrl ", "⌘")
+    } else {
+        keys.to_string()
+    }
+}
+
+/// A group of the settings panel, under its name.
+fn settings_group(id: &'static str, title: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().id(id).says(title.clone()).child(section_title(title)))
+}
+
+fn section_title(title: String) -> Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_dim())
+        .child(title)
+}
+
+/// One of several choices, such as a theme. A choice an environment
+/// variable holds (`locked`) is shown dimmed and takes no keyboard.
+fn choice_button(
+    id: impl Into<gpui::ElementId>,
+    selector: String,
+    focus: &gpui::FocusHandle,
+    name: SharedString,
+    chosen: bool,
+    locked: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || selector.clone())
+        .map(|el| {
+            if locked {
+                el.role(Role::RadioButton)
+                    .aria_label(name.clone())
+                    .opacity(0.5)
+            } else {
+                el.track_focus(focus)
+                    .control(Role::RadioButton, name.clone())
+                    .cursor_pointer()
+                    .when(!chosen, |el| el.hover(|style| style.bg(theme::hover())))
+            }
+        })
+        .aria_toggled(if chosen {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_3()
+        .h(px(28.))
+        .rounded_md()
+        .border_1()
+        .text_sm()
+        .border_color(if chosen {
+            theme::accent()
+        } else {
+            theme::border()
+        })
+        .when(chosen, |el| el.bg(theme::selected()))
+        .when(chosen, |el| {
+            el.child(icon("icons/check.svg", 12., theme::accent()))
+        })
+        .child(name)
+}
+
+/// An on and off switch's picture.
+fn switch(on: bool) -> Div {
+    div()
+        .w(px(28.))
+        .h(px(16.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .px(px(2.))
+        .rounded_full()
+        .when(on, |el| el.justify_end().bg(theme::accent()))
+        .when(!on, |el| el.bg(theme::border()))
+        .child(div().size(px(12.)).rounded_full().bg(if on {
+            gpui::white()
+        } else {
+            theme::text_faint()
+        }))
 }
 
 fn section_label(label: String) -> Div {
@@ -4434,6 +5091,8 @@ mod ui_tests {
             ))),
             welcome_path: None,
             language_path: None,
+            theme_path: None,
+            log_dir: None,
             local_repos: Arc::new(std::collections::HashSet::new),
             clone: None,
         }
@@ -6337,8 +6996,8 @@ mod ui_tests {
         let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
 
         // From the search box: its clear button, five sidebar entries, the
-        // language button, then All and Repos.
-        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab");
+        // language and settings buttons, then All and Repos.
+        cx.simulate_keystrokes("tab tab tab tab tab tab tab tab tab tab");
         press_enter(cx);
         view.read_with(cx, |this, _| assert!(this.filter == Some(Kind::Repo)));
         // Past Issues and Patches to the list, where Esc closes the pane.
@@ -6351,8 +7010,10 @@ mod ui_tests {
         cx.simulate_keystrokes("down");
         view.read_with(cx, |this, _| assert_eq!(this.selected, Some(1)));
 
-        // Back past the language button to the sidebar, to Saved.
-        cx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab");
+        // Back past the settings and language buttons to the sidebar, to Saved.
+        cx.simulate_keystrokes(
+            "shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab",
+        );
         press_enter(cx);
         view.read_with(cx, |this, _| assert!(this.view == View::Saved));
     }
@@ -6563,8 +7224,8 @@ mod ui_tests {
         assert_eq!(chip["role"], "Button");
         assert_eq!(chip["label"], "Search for radicle");
 
-        // From the empty search box: five sidebar entries, the language
-        // button, the four tabs, Browse, then the suggestions.
+        // From the empty search box: five sidebar entries, the language and
+        // settings buttons, the four tabs, Browse, then the suggestions.
         let order = [
             r#"Name("nav-search")"#,
             r#"Name("nav-repos")"#,
@@ -6572,6 +7233,7 @@ mod ui_tests {
             r#"Name("nav-patches")"#,
             r#"Name("nav-saved")"#,
             r#"Name("language")"#,
+            r#"Name("settings-button")"#,
             r#"Name("tab-all")"#,
             r#"Name("tab-repos")"#,
             r#"Name("tab-issues")"#,
@@ -7305,5 +7967,305 @@ mod ui_tests {
         cx.simulate_keystrokes("enter");
         settle(cx);
         assert_eq!(searches.load(Ordering::SeqCst), before + 1);
+    }
+
+    // --- Settings ---
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "radar-{name}-{}-{}",
+            std::process::id(),
+            NEXT_INDEX_FILE.fetch_add(1, Ordering::SeqCst)
+        ))
+    }
+
+    fn focused(cx: &mut VisualTestContext) -> String {
+        focus_of(&a11y(cx), "gpui_focus")
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[gpui::test]
+    fn the_settings_panel_keeps_the_keyboard_until_escape(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.log_dir = Some(temp_dir("log"));
+        let (view, cx) = open("alpha", backend, cx);
+        cx.update(|window, _| window.activate_window());
+        settle(cx);
+        assert!(cx.debug_bounds("settings").is_none());
+        view.update_in(cx, |this, window, cx| {
+            window.focus(&this.settings_button, cx)
+        });
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("settings-button")"#)["label"],
+            "Settings"
+        );
+        press_enter(cx);
+        view.read_with(cx, |this, _| assert!(this.settings_open));
+        let tree = a11y(cx);
+        let dialog = spoken(&tree, r#"Name("settings")"#);
+        assert_eq!(dialog["role"], "Dialog");
+        assert_eq!(dialog["label"], "Settings");
+        // The keyboard starts on the theme in use.
+        assert_eq!(
+            focus_of(&tree, "gpui_focus"),
+            r#"NamedInteger("settings-theme", 0)"#
+        );
+        let system = spoken(&tree, r#"NamedInteger("settings-theme", 0)"#);
+        assert_eq!(system["role"], "RadioButton");
+        assert_eq!(system["toggled"], "True");
+        // Tab goes round the panel's controls and never leaves it: three
+        // themes, five languages, the update check, the log and Close.
+        let mut seen = Vec::new();
+        for _ in 0..11 {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            seen.push(focused(cx));
+        }
+        assert_eq!(seen[9], r#"Name("settings-close")"#);
+        assert_eq!(seen[10], r#"NamedInteger("settings-theme", 0)"#);
+        assert!(
+            seen.iter().all(|id| id.contains("settings")),
+            "the keyboard left the panel: {seen:?}"
+        );
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        assert_eq!(focused(cx), r#"Name("settings-close")"#);
+        // Up and Down move in the panel, not through the results.
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        view.read_with(cx, |this, _| assert_eq!(this.selected, Some(0)));
+        assert_eq!(focused(cx), r#"NamedInteger("settings-theme", 0)"#);
+        // Esc closes it and gives the keyboard back to the Settings button.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        view.read_with(cx, |this, _| {
+            assert!(!this.settings_open);
+            // Esc only closed the panel.
+            assert_eq!(this.selected, Some(0));
+        });
+        assert!(cx.debug_bounds("settings").is_none());
+        assert_eq!(focused(cx), r#"Name("settings-button")"#);
+        // The close button does the same.
+        click("settings-button", cx);
+        click("settings-close", cx);
+        view.read_with(cx, |this, _| assert!(!this.settings_open));
+    }
+
+    #[gpui::test]
+    fn the_theme_and_the_update_check_are_picked_in_settings_and_kept(cx: &mut TestAppContext) {
+        let dir = temp_dir("settings");
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.theme_path = Some(dir.join("theme"));
+        let updates_path = backend.updates_path.clone().unwrap();
+        let (view, cx) = open("alpha", backend, cx);
+        click("settings-button", cx);
+        click("theme-light", cx);
+        assert_eq!(theme::choice(), theme::Choice::Light);
+        assert_eq!(theme::palette().bg, theme::LIGHT.bg);
+        assert_eq!(
+            theme::read_setting(&dir.join("theme")),
+            Some(theme::Choice::Light)
+        );
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("settings-theme", 1)"#)["toggled"],
+            "True"
+        );
+        click("theme-dark", cx);
+        assert_eq!(theme::palette().bg, theme::DARK.bg);
+        assert_eq!(
+            theme::read_setting(&dir.join("theme")),
+            Some(theme::Choice::Dark)
+        );
+
+        // The update check: on, then off and kept, then on again.
+        let updates = spoken(&a11y(cx), r#"Name("settings-updates")"#);
+        assert_eq!(updates["role"], "CheckBox");
+        assert_eq!(updates["toggled"], "True");
+        click("settings-updates", cx);
+        view.read_with(cx, |this, _| assert!(!this.update_check_on));
+        assert!(updates::UpdateState::load(&updates_path).disabled);
+        assert_eq!(
+            spoken(&a11y(cx), r#"Name("settings-updates")"#)["toggled"],
+            "False"
+        );
+        click("settings-updates", cx);
+        view.read_with(cx, |this, _| assert!(this.update_check_on));
+        assert!(!updates::UpdateState::load(&updates_path).disabled);
+
+        // The language, as in the sidebar's list.
+        click("settings-language-fr", cx);
+        assert_eq!(i18n::current(), i18n::Lang::Fr);
+        i18n::set(i18n::Lang::En);
+        theme::set_choice(theme::Choice::System);
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_file(updates_path).ok();
+    }
+
+    #[gpui::test]
+    fn an_environment_variable_wins_and_the_panel_says_so(cx: &mut TestAppContext) {
+        let dir = temp_dir("settings-env");
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.theme_path = Some(dir.join("theme"));
+        let (view, cx) = open("alpha", backend, cx);
+        view.update(cx, |this, _| {
+            this.overrides = Overrides {
+                theme: Some(theme::Choice::Dark),
+                language: Some(i18n::Lang::Fr),
+                updates_off: true,
+            };
+        });
+        click("settings-button", cx);
+        let tree = a11y(cx);
+        assert_eq!(
+            spoken(&tree, r#"Name("settings-theme-note")"#)["label"],
+            "Set by RADAR_THEME=dark, which wins over this setting."
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("settings-updates-note")"#)["label"],
+            "Set by RADAR_UPDATE_CHECK=off, which wins over this setting."
+        );
+        assert!(
+            spoken(&tree, r#"Name("settings-language-note")"#)["label"]
+                .as_str()
+                .unwrap()
+                .contains("Français")
+        );
+        // The theme the variable names is shown, and the others can't be
+        // picked or reached with the keyboard.
+        assert_eq!(
+            spoken(&tree, r#"NamedInteger("settings-theme", 2)"#)["toggled"],
+            "True"
+        );
+        assert_eq!(
+            spoken(&tree, r#"Name("settings-updates")"#)["toggled"],
+            "False"
+        );
+        assert_eq!(focus_of(&tree, "gpui_focus"), a11y_settings_language_id(0));
+        click("theme-light", cx);
+        click("settings-updates", cx);
+        assert_eq!(theme::choice(), theme::Choice::System);
+        assert!(!dir.join("theme").exists());
+        view.read_with(cx, |this, _| assert!(this.settings_open));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn a11y_settings_language_id(ix: usize) -> String {
+        let lang = i18n::Lang::ALL[ix] as usize;
+        format!(r#"NamedInteger("settings-language", {lang})"#)
+    }
+
+    #[gpui::test]
+    fn open_log_folder_opens_the_folder_of_the_log(cx: &mut TestAppContext) {
+        let dir = temp_dir("log");
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.log_dir = Some(dir.clone());
+        let (_view, cx) = open("", backend, cx);
+        click("settings-button", cx);
+        assert_eq!(
+            spoken(&a11y(cx), r#"Name("settings-log")"#)["label"],
+            "Open log folder"
+        );
+        click("settings-log", cx);
+        // The test platform records the folder; nothing opens.
+        assert_eq!(cx.opened_path(), Some(dir.clone()));
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// How the README writes a key bound as `keystroke`, such as `Ctrl K`
+    /// for `ctrl-k` (and for `cmd-k`, which the README names beside it).
+    fn readme_keys(keystroke: &gpui::KeybindingKeystroke) -> String {
+        let modifiers = keystroke.modifiers();
+        let mut parts = Vec::new();
+        if modifiers.control || modifiers.platform {
+            parts.push("Ctrl".to_string());
+        }
+        if modifiers.alt {
+            parts.push("Alt".to_string());
+        }
+        if modifiers.shift {
+            parts.push("Shift".to_string());
+        }
+        let key = keystroke.key();
+        parts.push(match key {
+            "pagedown" => "Page Down".to_string(),
+            "pageup" => "Page Up".to_string(),
+            "escape" => "Esc".to_string(),
+            key if key.chars().count() == 1 => key.to_uppercase(),
+            key => {
+                let mut chars = key.chars();
+                let first = chars.next().unwrap().to_uppercase();
+                format!("{first}{}", chars.as_str())
+            }
+        });
+        parts.join(" ")
+    }
+
+    #[gpui::test]
+    fn every_bound_key_is_in_the_settings_and_the_readme(cx: &mut TestAppContext) {
+        let bound: Vec<String> = cx.update(|cx| {
+            bind_keys(cx);
+            crate::selectable_text::bind_keys(cx);
+            cx.key_bindings()
+                .borrow()
+                .bindings()
+                .flat_map(|binding| binding.keystrokes().iter().map(readme_keys))
+                .collect()
+        });
+        assert!(bound.len() >= 16, "{bound:?}");
+        let listed: Vec<&str> = shortcuts()
+            .iter()
+            .flat_map(|(keys, _)| keys.split(" / "))
+            .collect();
+        let readme = include_str!("../README.md");
+        let table = readme
+            .split("## Keyboard")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .expect("the README has a Keyboard section");
+        for keys in &bound {
+            assert!(
+                listed.contains(&keys.as_str()),
+                "{keys} is not in the settings' list"
+            );
+        }
+        for keys in &listed {
+            assert!(
+                table.contains(&format!("`{keys}`")),
+                "{keys} is not in the README's Keyboard table"
+            );
+        }
+    }
+
+    // --- Tooltips ---
+
+    /// Rests the pointer on `name` long enough for its tooltip.
+    fn hover(name: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is not on screen"));
+        cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn icon_buttons_and_cut_off_text_show_their_full_text(cx: &mut TestAppContext) {
+        let (_view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(true))), cx);
+        assert!(cx.debug_bounds("tooltip Next result").is_none());
+        hover("next", cx);
+        assert!(cx.debug_bounds("tooltip Next result").is_some());
+        hover("search-clear", cx);
+        assert!(cx.debug_bounds("tooltip Clear search").is_some());
+        hover("settings-button", cx);
+        assert!(cx.debug_bounds("tooltip Settings").is_some());
+        hover("row-1", cx);
+        assert!(cx.debug_bounds("tooltip beta").is_some());
+        hover("copy-line-rid", cx);
+        assert!(cx.debug_bounds("tooltip Repository: rad:zalpha").is_some());
     }
 }

@@ -42,6 +42,7 @@ fn main() {
         .with_assets(theme::Assets)
         .run(move |cx: &mut App| {
             i18n::init();
+            theme::init();
             text_input::bind_keys(cx);
             selectable_text::bind_keys(cx);
             app::bind_keys(cx);

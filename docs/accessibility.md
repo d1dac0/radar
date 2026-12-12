@@ -33,6 +33,8 @@ Added in #128, and covered by window tests:
 - The start screen's suggestions are buttons ("Search for heartwood"): Tab reaches them, Enter or Space starts the search and puts the keyboard in the search box.
 - Esc in the search box clears it. A clear button (×) sits in the box while it has text.
 - The language list closes with Esc, which gives the keyboard back to the language button, and when focus moves out of the list. Opened with Enter, the list takes the keyboard on the language in use, and Up and Down move between the languages.
+- The Settings panel (#136) is a dialog named "Settings". Opening it puts the keyboard on the theme in use; Tab, Shift Tab, Up and Down go round its controls and do not leave it; Esc or its close button closes it and gives the keyboard back to the Settings button. The themes and languages are radio buttons that say which is picked, and the update check is a check box that says whether it is on. A setting an environment variable holds is dimmed, skipped by Tab, and a note under it names the variable. Each keyboard shortcut in its list is read as "keys: what they do".
+- Icon buttons, result titles, the RID line and the copy lines show their full text in a tooltip when the pointer rests on them. Screen readers already hear the full text as the control's name or description.
 
 What the keyboard still can't do:
 
