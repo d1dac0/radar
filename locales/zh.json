@@ -140,5 +140,13 @@
   "link.disguised": "这个链接打开的是 {real}，不是 {shown}",
   "language.name": "语言：{language}",
   "language.menu": "语言",
-  "pane.reading": "阅读窗格"
+  "pane.reading": "阅读窗格",
+  "notice.badge": "备用",
+  "what.id": "ID",
+  "result.unnamed": "（未命名）",
+  "result.untitled": "（无标题）",
+  "markdown.image": "图片",
+  "index.read_failed": "无法读取你保存的索引 {path}",
+  "index.backup_failed": "无法保存损坏索引 {path} 的副本",
+  "index.backup_failed_at": "无法将损坏索引的副本保存到 {backup}"
 }

@@ -140,5 +140,13 @@
   "link.disguised": "Este enlace abre {real}, no {shown}",
   "language.name": "Idioma: {language}",
   "language.menu": "Idiomas",
-  "pane.reading": "Panel de lectura"
+  "pane.reading": "Panel de lectura",
+  "notice.badge": "ALTERNATIVA",
+  "what.id": "ID",
+  "result.unnamed": "(sin nombre)",
+  "result.untitled": "(sin título)",
+  "markdown.image": "imagen",
+  "index.read_failed": "No se pudo leer tu índice guardado {path}",
+  "index.backup_failed": "No se pudo guardar una copia del índice dañado {path}",
+  "index.backup_failed_at": "No se pudo guardar una copia del índice dañado en {backup}"
 }

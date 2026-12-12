@@ -226,7 +226,58 @@ enum Status {
     Idle,
     Loading,
     Ready,
-    Failed(String),
+    Failed(SearchFailure),
+}
+
+/// Why a search failed. Kept as what happened, and worded when drawn, so a
+/// language switch rewords it.
+#[derive(Clone, Debug)]
+enum SearchFailure {
+    /// The service answered but could not take this search: its own words.
+    Refused(String),
+    /// The service is down and the fallback lists repositories only. `down`
+    /// is the service's error; `None` when it was not asked again.
+    ReposOnly { down: Option<String>, seed: String },
+    /// The service is down and the fallback did not answer either.
+    NoAnswer {
+        down: Option<String>,
+        detail: String,
+    },
+}
+
+impl SearchFailure {
+    fn text(&self) -> String {
+        let down =
+            |down: &Option<String>| down.clone().unwrap_or_else(|| t!("fallback.unreachable"));
+        match self {
+            SearchFailure::Refused(error) => error.clone(),
+            SearchFailure::ReposOnly { down: error, seed } => {
+                t!("fallback.repos_only", error = down(error), seed = seed)
+            }
+            SearchFailure::NoAnswer {
+                down: error,
+                detail,
+            } => t!("fallback.no_answer", error = down(error), detail = detail),
+        }
+    }
+}
+
+/// Where the results on screen came from when search was down. Worded when
+/// drawn, like `SearchFailure`.
+#[derive(Clone, Debug)]
+struct FallbackNotice {
+    node: String,
+    /// How many results are shown when the node had more.
+    capped: Option<usize>,
+}
+
+impl FallbackNotice {
+    fn text(&self) -> String {
+        match self.capped {
+            Some(n) => t!("fallback.notice_capped", node = self.node, n = n),
+            None => t!("fallback.notice", node = self.node),
+        }
+    }
 }
 
 /// The Search view as it was left for Saved or Latest, put back on return.
@@ -239,9 +290,9 @@ struct SearchSnapshot {
     filter: Option<Kind>,
     active_query: String,
     results_query: String,
-    stale: Option<SharedString>,
+    stale: Option<SearchFailure>,
     elapsed: Option<Duration>,
-    notice: Option<SharedString>,
+    notice: Option<FallbackNotice>,
     fallback_node: Option<String>,
     /// The list's own scroll handle, so it comes back where it was.
     scroll: UniformListScrollHandle,
@@ -282,7 +333,7 @@ pub struct Radar {
     /// The search the results on screen answered.
     results_query: String,
     /// Why the last search failed, while the earlier results stay on screen.
-    stale: Option<SharedString>,
+    stale: Option<SearchFailure>,
     elapsed: Option<Duration>,
     toast: Option<SharedString>,
     toast_generation: u64,
@@ -295,7 +346,7 @@ pub struct Radar {
     /// planned probe does nothing.
     probe_generation: u64,
     /// Shown above the results when they come from the fallback.
-    notice: Option<SharedString>,
+    notice: Option<FallbackNotice>,
     /// Host name of the seed node that gave the results on screen.
     fallback_node: Option<String>,
     scroll: UniformListScrollHandle,
@@ -717,6 +768,13 @@ impl Radar {
             ));
         }
         self.update_placeholder(cx);
+        // The description and the README hold texts of their own (a picture
+        // with no description, the note under a very long one): both are
+        // built again on the next render. Notices and errors are worded when
+        // drawn, and the rows notice the switch themselves.
+        self.detail_key = None;
+        self.detail_seen = None;
+        self.readme_for = None;
         cx.notify();
     }
 
@@ -1100,7 +1158,7 @@ impl Radar {
                             this.status = Status::Failed(message);
                         } else {
                             // Keep what was on screen and say what went wrong.
-                            this.stale = Some(message.into());
+                            this.stale = Some(message);
                             this.status = Status::Ready;
                         }
                     }
@@ -1424,7 +1482,7 @@ impl Radar {
         query: String,
         generation: u64,
         cx: &mut AsyncApp,
-    ) -> Option<Result<(Vec<SearchResult>, Option<SharedString>), String>> {
+    ) -> Option<Result<(Vec<SearchResult>, Option<FallbackNotice>), SearchFailure>> {
         let current = |this: &WeakEntity<Self>, cx: &mut AsyncApp| {
             this.read_with(cx, |this, _| this.generation == generation)
                 .unwrap_or(false)
@@ -1439,7 +1497,7 @@ impl Radar {
                 )
             })
             .ok()?;
-        let mut search_error = t!("fallback.unreachable");
+        let mut search_error = None;
         if !skip_search {
             let search_query = query.clone();
             let outcome = cx
@@ -1463,11 +1521,12 @@ impl Radar {
                 Err(api::SearchError::Failed(error)) => {
                     this.update(cx, |this, cx| this.set_search_down(false, cx))
                         .ok();
-                    return Some(Err(format!("{error:#}")));
+                    return Some(Err(SearchFailure::Refused(format!("{error:#}"))));
                 }
                 Err(api::SearchError::Down(error)) => {
-                    search_error = format!("{error:#}");
-                    log::error(format!("Search is down: {search_error}"));
+                    let error = format!("{error:#}");
+                    log::error(format!("Search is down: {error}"));
+                    search_error = Some(error);
                     this.update(cx, |this, cx| this.set_search_down(true, cx))
                         .ok();
                 }
@@ -1476,11 +1535,10 @@ impl Radar {
 
         let seed = api::seed_host();
         if !api::fallback_can_answer(&query) {
-            return Some(Err(t!(
-                "fallback.repos_only",
-                error = search_error,
-                seed = seed
-            )));
+            return Some(Err(SearchFailure::ReposOnly {
+                down: search_error,
+                seed,
+            }));
         }
 
         let answer = match cx
@@ -1496,27 +1554,20 @@ impl Radar {
             Err(_) if !current(this, cx) => return None,
             Err(error) => {
                 log::error(format!("The fallback did not answer: {error:#}"));
-                return Some(Err(t!(
-                    "fallback.no_answer",
-                    error = search_error,
-                    detail = format!("{error:#}")
-                )));
+                return Some(Err(SearchFailure::NoAnswer {
+                    down: search_error,
+                    detail: format!("{error:#}"),
+                }));
             }
         };
 
         this.update(cx, |this, _| this.fallback_node = Some(answer.node.clone()))
             .ok();
-        let notice = if answer.more {
-            t!(
-                "fallback.notice_capped",
-                node = answer.node,
-                n = answer.results.len()
-            )
-        } else {
-            t!("fallback.notice", node = answer.node)
+        let notice = FallbackNotice {
+            node: answer.node,
+            capped: answer.more.then_some(answer.results.len()),
         };
-        let results = answer.results;
-        Some(Ok((results, Some(notice.into()))))
+        Some(Ok((answer.results, Some(notice))))
     }
 
     fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
@@ -2152,7 +2203,13 @@ impl Radar {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .child(div().text_xs().child("search.radicle.xyz"))
+                    .child(
+                        div()
+                            .id("service")
+                            .says(api::search_host())
+                            .text_xs()
+                            .child(api::search_host()),
+                    )
                     .child(
                         div()
                             .debug_selector(|| "version".to_string())
@@ -2294,7 +2351,7 @@ impl Radar {
             Status::Idle => self.render_idle(cx).into_any_element(),
             // The first search has nothing to keep on screen.
             Status::Loading if !dimmed => render_skeleton().into_any_element(),
-            Status::Failed(message) => self.render_error(message.clone(), cx).into_any_element(),
+            Status::Failed(failure) => self.render_error(failure.text(), cx).into_any_element(),
             Status::Ready | Status::Loading if visible.is_empty() => {
                 let hint = match self.view {
                     View::Saved if self.saved.entries.is_empty() => t!("empty.saved"),
@@ -2409,7 +2466,7 @@ impl Radar {
                                     .cursor_pointer()
                                     .text_color(theme::kind_color(Kind::Issue))
                                     .hover(|style| style.text_color(theme::text()))
-                                    .child("FALLBACK")
+                                    .child(t!("notice.badge"))
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.set_notice_mode(NoticeMode::Compact, cx)
                                     })),
@@ -2459,9 +2516,13 @@ impl Radar {
             } else {
                 t!("stale.reload_failed")
             };
+            let error = error.text();
             return Some(
                 frame()
+                    .id("stale-notice")
                     .debug_selector(|| "stale-notice".to_string())
+                    .role(Role::Status)
+                    .aria_label(format!("{what} {error}"))
                     .py_2()
                     .bg(danger.opacity(0.1))
                     .border_color(danger.opacity(0.3))
@@ -2474,7 +2535,7 @@ impl Radar {
                             .flex_col()
                             .gap_1()
                             .child(what)
-                            .child(div().text_color(theme::text_faint()).child(error.clone()))
+                            .child(div().text_color(theme::text_faint()).child(error))
                             .child(div().flex().child(
                                 link("retry-stale", t!("action.try_again")).on_click(
                                     cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx)),
@@ -2487,7 +2548,7 @@ impl Radar {
 
         match &self.status {
             Status::Ready => {
-                let notice = self.notice.clone()?;
+                let notice = self.notice.as_ref()?.text();
                 match self.notice_mode {
                     NoticeMode::Hidden => None,
                     NoticeMode::Compact => Some(
@@ -3109,7 +3170,7 @@ impl Radar {
                             t!("what.patch_id")
                         },
                         id.to_string(),
-                        "ID",
+                        t!("what.id"),
                         cx,
                     ));
                 }
@@ -3164,7 +3225,7 @@ impl Radar {
                                         local.then(|| t!("spoken.local")),
                                         Some(rid.clone()),
                                         (!result.updated().is_empty())
-                                            .then(|| format!("updated {}", result.updated())),
+                                            .then(|| t!("spoken.updated", when = result.updated())),
                                     ]
                                     .into_iter()
                                     .flatten()
@@ -4993,7 +5054,9 @@ mod ui_tests {
         });
         let (view, cx) = open("alpha", backend, cx);
         view.read_with(cx, |this, _| {
-            assert!(matches!(&this.status, Status::Failed(message) if message.contains("400")));
+            assert!(
+                matches!(&this.status, Status::Failed(failure) if failure.text().contains("400"))
+            );
             assert!(this.search_down_at.is_none());
             assert!(this.notice.is_none());
             assert_eq!(this.listable_kinds().len(), 3);
@@ -5016,7 +5079,7 @@ mod ui_tests {
         let (view, cx) = open("alpha", backend, cx);
         view.read_with(cx, |this, _| {
             assert_eq!(this.results.len(), 1);
-            let notice = this.notice.as_ref().expect("a fallback notice");
+            let notice = this.notice.as_ref().expect("a fallback notice").text();
             assert!(notice.contains("second.example"), "{notice}");
             assert_eq!(this.fallback_node.as_deref(), Some("second.example"));
         });
@@ -5750,6 +5813,192 @@ mod ui_tests {
         assert!(cx.debug_bounds("stale-notice").is_none());
     }
 
+    /// What a screen reader hears for `element`.
+    fn label_of(element: &str, cx: &mut VisualTestContext) -> String {
+        spoken(&a11y(cx), element)["label"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn switch_language(view: &Entity<Radar>, lang: i18n::Lang, cx: &mut VisualTestContext) {
+        view.update(cx, |this, cx| this.set_language(lang, cx));
+        settle(cx);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_the_fallback_notice_on_screen(cx: &mut TestAppContext) {
+        let (view, cx) = open("alpha", backend(&Arc::new(AtomicBool::new(false))), cx);
+        let notice = r#"Name("notice-full")"#;
+        let english = t!("fallback.notice", node = "seed.example");
+        assert_eq!(label_of(notice, cx), english);
+        switch_language(&view, i18n::Lang::Es, cx);
+        let spanish = t!("fallback.notice", node = "seed.example");
+        assert_ne!(spanish, english);
+        assert_eq!(label_of(notice, cx), spanish);
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_a_failed_search(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(false)));
+        backend.fallback = Arc::new(|_, _| anyhow::bail!("Could not reach the seed node"));
+        let (view, cx) = open("alpha", backend, cx);
+        let error = r#"Name("search-error")"#;
+        let said = || {
+            t!(
+                "error.spoken",
+                message = t!(
+                    "fallback.no_answer",
+                    error = "Could not reach the search service",
+                    detail = "Could not reach the seed node"
+                )
+            )
+        };
+        assert_eq!(label_of(error, cx), said());
+        switch_language(&view, i18n::Lang::Fr, cx);
+        assert!(label_of(error, cx).starts_with("La recherche n"));
+        assert_eq!(label_of(error, cx), said());
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_the_earlier_results_line(cx: &mut TestAppContext) {
+        let online = Arc::new(AtomicBool::new(true));
+        let mut backend = backend(&online);
+        backend.fallback = Arc::new(|_, _| anyhow::bail!("Could not reach the seed node"));
+        let (view, cx) = open("alpha", backend, cx);
+        online.store(false, Ordering::SeqCst);
+        cx.simulate_keystrokes(&command("k"));
+        cx.simulate_input("beta");
+        settle(cx);
+        let stale = r#"Name("stale-notice")"#;
+        let said = || {
+            format!(
+                "{} {}",
+                t!("stale.search_failed", query = "beta"),
+                t!(
+                    "fallback.no_answer",
+                    error = "Could not reach the search service",
+                    detail = "Could not reach the seed node"
+                )
+            )
+        };
+        assert_eq!(label_of(stale, cx), said());
+        switch_language(&view, i18n::Lang::Pt, cx);
+        assert!(label_of(stale, cx).starts_with("A busca"));
+        assert_eq!(label_of(stale, cx), said());
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_the_note_under_a_very_long_readme(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        let detail = backend.detail.clone();
+        backend.detail = Arc::new(move |rid, cancel| {
+            let mut detail = detail(rid, cancel)?;
+            detail.readme = Some(api::Readme {
+                name: "README".to_string(),
+                content: "word ".repeat(README_LIMIT / 5 + 10),
+            });
+            Ok(detail)
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        let last_block = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |this, cx| match this.readme.first() {
+                Some(markdown::Node::Document(document)) => {
+                    document.read(cx).blocks().last().cloned()
+                }
+                _ => None,
+            })
+        };
+        let note = || markdown::parse(&t!("readme.too_long"), markdown::RawHtml::Strip).pop();
+        assert_eq!(last_block(&view, cx), note());
+        switch_language(&view, i18n::Lang::Zh, cx);
+        assert!(note().is_some());
+        assert_eq!(last_block(&view, cx), note());
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn a_language_switch_rewords_the_note_under_a_very_long_description(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(move |_| {
+            let mut result = repo("alpha");
+            if let SearchResult::Repo(repo) = &mut result {
+                repo.description = Some("word ".repeat(DESCRIPTION_LIMIT));
+            }
+            Ok(vec![result])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        let last_block = |view: &Entity<Radar>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |this, cx| match this.detail_body.first() {
+                Some(markdown::Node::Document(document)) => {
+                    document.read(cx).blocks().last().cloned()
+                }
+                _ => None,
+            })
+        };
+        let note =
+            || markdown::parse(&t!("detail.description_too_long"), markdown::RawHtml::Strip).pop();
+        assert_eq!(last_block(&view, cx), note());
+        switch_language(&view, i18n::Lang::Fr, cx);
+        assert!(note().is_some());
+        assert_eq!(last_block(&view, cx), note());
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn missing_titles_and_pictures_follow_the_language(cx: &mut TestAppContext) {
+        let mut backend = backend(&Arc::new(AtomicBool::new(true)));
+        backend.search = Arc::new(|_| {
+            // The open one has a title, so only its picture can change.
+            let issue = |id: &str, title: Option<&str>| {
+                SearchResult::Issue(api::IssueResult {
+                    rid: "rad:zalpha".to_string(),
+                    id: Some(id.to_string()),
+                    title: title.map(str::to_string),
+                    description: Some("![](https://example.org/a.png)".to_string()),
+                    timestamp: None,
+                })
+            };
+            Ok(vec![issue("abc1", Some("Broken")), issue("abc2", None)])
+        });
+        let (view, cx) = open("alpha", backend, cx);
+        let texts = |cx: &mut VisualTestContext| -> Vec<String> {
+            let tree = a11y(cx);
+            tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .filter_map(|node| node["aria"]["label"].as_str().map(str::to_string))
+                .collect()
+        };
+        let before = texts(cx);
+        assert!(
+            before.iter().any(|label| label.starts_with("(untitled), ")),
+            "{before:?}"
+        );
+        assert!(before.contains(&"image".to_string()), "{before:?}");
+        switch_language(&view, i18n::Lang::Es, cx);
+        let after = texts(cx);
+        assert!(
+            after
+                .iter()
+                .any(|label| label.starts_with("(sin título), ")),
+            "{after:?}"
+        );
+        assert!(after.contains(&"imagen".to_string()), "{after:?}");
+        assert!(!after.contains(&"image".to_string()), "{after:?}");
+        i18n::set(i18n::Lang::En);
+    }
+
+    #[gpui::test]
+    fn the_sidebar_names_the_search_service_in_use(cx: &mut TestAppContext) {
+        let (_view, cx) = open("", backend(&Arc::new(AtomicBool::new(true))), cx);
+        assert_eq!(label_of(r#"Name("service")"#, cx), api::search_host());
+    }
+
     #[gpui::test]
     fn the_first_failed_search_shows_the_full_error(cx: &mut TestAppContext) {
         let mut backend = backend(&Arc::new(AtomicBool::new(false)));
@@ -6281,9 +6530,10 @@ mod ui_tests {
         }
         // The interface says why, without the address either.
         view.read_with(cx, |this, _| {
-            let Status::Failed(message) = &this.status else {
+            let Status::Failed(failure) = &this.status else {
                 panic!("the search should have failed");
             };
+            let message = failure.text();
             assert!(message.contains("127.0.0.1"), "{message}");
             assert!(
                 !message.contains("confidential") && !message.contains("q="),
