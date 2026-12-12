@@ -7,8 +7,9 @@
 use std::ops::Range;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Entity, FontStyle, FontWeight, HighlightStyle, Pixels,
-    StrikethroughStyle, Window, div, prelude::*, px,
+    AnyElement, App, Bounds, ClipboardItem, Context, Div, Entity, FontStyle, FontWeight,
+    HighlightStyle, Pixels, Role, SharedString, StrikethroughStyle, Window, div, prelude::*, px,
+    svg,
 };
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
@@ -65,17 +66,85 @@ pub enum RawHtml {
 }
 
 /// Reads Markdown written by others. Hidden characters, such as a
-/// right-to-left override, are taken out of the text first.
+/// right-to-left override, are taken out of the text first. Relative links
+/// stay text.
 pub fn parse(source: &str, html: RawHtml) -> Vec<Block> {
+    parse_in(source, html, None)
+}
+
+/// `parse`, with relative links and pictures (`docs/guide.md`, `../logo.png`)
+/// opening the file they name in the repository `base` describes.
+pub fn parse_in(source: &str, html: RawHtml, base: Option<&LinkBase>) -> Vec<Block> {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let source = shown_text(source);
     Reader {
         events: Parser::new_ext(&source, options),
         html,
+        base,
         depth: 0,
     }
     .blocks()
+}
+
+/// Where the relative links of a document go: the web address of the
+/// repository's files (ending in `/`), and the folder the document is in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkBase {
+    pub root: String,
+    pub dir: Vec<String>,
+}
+
+/// Whether `link` starts with a scheme of its own, such as `javascript:`.
+fn has_scheme(link: &str) -> bool {
+    let Some((scheme, _)) = link.split_once(':') else {
+        return false;
+    };
+    scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// The address a link opens: a web or mail address in its normal form, or a
+/// relative link resolved against `base`. A relative link never climbs out
+/// of the repository. An in-page anchor (`#usage`), an address of another
+/// kind, or a relative link without a base opens nothing.
+pub fn resolve_link(link: &str, base: Option<&LinkBase>) -> Option<String> {
+    if let Some(url) = normalised_link(link) {
+        return Some(url);
+    }
+    let base = base?;
+    let link = link.trim();
+    if link.starts_with('#') || link.starts_with("//") || has_scheme(link) {
+        return None;
+    }
+    let cut = link.find(['?', '#']).unwrap_or(link.len());
+    let (path, rest) = link.split_at(cut);
+    if path.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<&str> = if path.starts_with('/') {
+        Vec::new()
+    } else {
+        base.dir.iter().map(String::as_str).collect()
+    };
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    let joined = url::Url::parse(&base.root)
+        .ok()?
+        .join(&format!("./{}{rest}", segments.join("/")))
+        .ok()?;
+    // Only an address inside the repository's files opens.
+    let root = normalised_link(&base.root)?;
+    normalised_link(joined.as_str()).filter(|url| url.starts_with(&root))
 }
 
 /// Text that is not Markdown, such as a `README.txt`: shown as written.
@@ -162,7 +231,7 @@ impl InlineBuilder {
         }
     }
 
-    fn end(&mut self, tag: &TagEnd) {
+    fn end(&mut self, tag: &TagEnd, base: Option<&LinkBase>) {
         match tag {
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
@@ -177,8 +246,8 @@ impl InlineBuilder {
                 }
                 let end = self.out.text.len();
                 // Only an address that parses becomes a link, in its normal
-                // form. A relative link has nowhere to go here.
-                if let Some(url) = normalised_link(&url).filter(|_| start < end) {
+                // form. A relative one opens the file in the repository.
+                if let Some(url) = resolve_link(&url, base).filter(|_| start < end) {
                     // A linked picture: the outer link wins.
                     self.out.links.retain(|link| link.range.start < start);
                     self.out.links.push(Link {
@@ -192,7 +261,7 @@ impl InlineBuilder {
     }
 
     /// Takes an event that belongs inside a block of text.
-    fn feed(&mut self, event: Event, html: RawHtml) {
+    fn feed(&mut self, event: Event, html: RawHtml, base: Option<&LinkBase>) {
         match event {
             Event::Text(text) => self.push(&text, false),
             Event::Code(text) | Event::InlineMath(text) | Event::DisplayMath(text) => {
@@ -210,7 +279,7 @@ impl InlineBuilder {
             Event::TaskListMarker(done) => self.push(if done { "☑ " } else { "☐ " }, false),
             Event::FootnoteReference(name) => self.push(&format!("[{name}]"), false),
             Event::Start(tag) => self.start(&tag),
-            Event::End(tag) => self.end(&tag),
+            Event::End(tag) => self.end(&tag, base),
             Event::Rule => {}
         }
     }
@@ -237,6 +306,7 @@ impl InlineBuilder {
 struct Reader<'a> {
     events: Parser<'a>,
     html: RawHtml,
+    base: Option<&'a LinkBase>,
     /// How many quotes and list items the reader is inside.
     depth: usize,
 }
@@ -269,7 +339,7 @@ impl Reader<'_> {
         while let Some(event) = self.events.next() {
             match event {
                 Event::Start(tag) if is_inline_tag(&tag) => loose.start(&tag),
-                Event::End(tag) if is_inline_end(&tag) => loose.end(&tag),
+                Event::End(tag) if is_inline_end(&tag) => loose.end(&tag, self.base),
                 Event::Start(tag) => {
                     flush(&mut loose, &mut out);
                     match tag {
@@ -323,7 +393,7 @@ impl Reader<'_> {
                     flush(&mut loose, &mut out);
                     out.push(Block::Rule);
                 }
-                other => loose.feed(other, self.html),
+                other => loose.feed(other, self.html, self.base),
             }
         }
         flush(&mut loose, &mut out);
@@ -336,7 +406,7 @@ impl Reader<'_> {
         for event in self.events.by_ref() {
             match event {
                 Event::End(tag) if !is_inline_end(&tag) => break,
-                other => builder.feed(other, self.html),
+                other => builder.feed(other, self.html, self.base),
             }
         }
         builder.finish()
@@ -427,13 +497,166 @@ fn strip_tags(html: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+// --- Text size ---
+
+/// The text sizes the reading pane steps through, as factors of the normal
+/// size.
+pub const TEXT_SCALES: [f32; 9] = [0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6, 1.8, 2.0];
+
+// The reading pane's text size. Tests each run on their own thread, so there
+// it is per thread.
+#[cfg(not(test))]
+static SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+#[cfg(test)]
+thread_local! {
+    static SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.) };
+}
+
+/// The reading pane's text size, as a factor of the normal size.
+pub fn text_scale() -> f32 {
+    #[cfg(not(test))]
+    return f32::from_bits(SCALE.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(test)]
+    return SCALE.with(|scale| scale.get());
+}
+
+/// Sets the reading pane's text size, to the nearest of `TEXT_SCALES`.
+pub fn set_text_scale(scale: f32) {
+    let scale = nearest_scale(scale);
+    #[cfg(not(test))]
+    SCALE.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    SCALE.with(|cell| cell.set(scale));
+}
+
+/// The step of `TEXT_SCALES` nearest to `scale`.
+pub fn nearest_scale(scale: f32) -> f32 {
+    if !scale.is_finite() {
+        return 1.;
+    }
+    TEXT_SCALES
+        .into_iter()
+        .min_by(|a, b| (a - scale).abs().total_cmp(&(b - scale).abs()))
+        .unwrap_or(1.)
+}
+
+/// The next text size up (`steps` 1) or down (-1) from `scale`, kept within
+/// `TEXT_SCALES`.
+pub fn step_scale(scale: f32, steps: isize) -> f32 {
+    let at = TEXT_SCALES
+        .iter()
+        .position(|step| *step == nearest_scale(scale))
+        .unwrap_or(2) as isize;
+    let to = (at + steps).clamp(0, TEXT_SCALES.len() as isize - 1);
+    TEXT_SCALES[to as usize]
+}
+
+/// `size` pixels at the reading pane's text size.
+pub fn scaled(size: f32) -> Pixels {
+    px(size * text_scale())
+}
+
 // --- View ---
+
+/// The button on a code block that copies the whole block, even when a long
+/// one is drawn in parts. It says "Copied" for a moment afterwards.
+pub struct CodeCopy {
+    code: SharedString,
+    copied: bool,
+    /// Bumped on each copy, so only the last one's timer puts the name back.
+    generation: u64,
+}
+
+/// How long the button says "Copied".
+const COPIED_TIME: std::time::Duration = std::time::Duration::from_millis(1800);
+
+impl CodeCopy {
+    pub fn new(code: impl Into<SharedString>) -> Self {
+        Self {
+            code: code.into(),
+            copied: false,
+            generation: 0,
+        }
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.code.to_string()));
+        self.copied = true;
+        self.generation += 1;
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_TIME).await;
+            this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.copied = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+impl Render for CodeCopy {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (name, label, icon) = if self.copied {
+            (
+                t!("code.copied"),
+                t!("code.copied_short"),
+                "icons/check.svg",
+            )
+        } else {
+            (t!("code.copy"), t!("code.copy_short"), "icons/copy.svg")
+        };
+        div()
+            .id("code-copy")
+            .debug_selector(|| "code-copy".to_string())
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label(name)
+            .focus_visible(|mut style| {
+                style.box_shadow = Some(vec![crate::app::focus_ring()]);
+                style
+            })
+            .absolute()
+            .top(px(6.))
+            .right(px(6.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .h(px(22.))
+            .rounded_md()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::bg())
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(theme::text_dim())
+            .cursor_pointer()
+            .hover(|style| style.text_color(theme::text()))
+            .child(
+                svg()
+                    .path(icon)
+                    .size(px(12.))
+                    .flex_shrink_0()
+                    .text_color(theme::text_dim()),
+            )
+            .child(label)
+            .on_click(cx.listener(|this, _, _, cx| this.copy(cx)))
+    }
+}
 
 /// A block with the entities that make its text selectable.
 pub enum Node {
     Heading(u8, Entity<SelectableText>),
     Paragraph(Entity<SelectableText>),
-    Code(Entity<SelectableText>),
+    /// A code block, or one part of a long one, and the copy button the
+    /// block's first part carries.
+    Code(Entity<SelectableText>, Option<Entity<CodeCopy>>),
     Quote(Vec<Node>),
     List {
         start: Option<u64>,
@@ -504,12 +727,15 @@ pub fn build(blocks: &[Block], window: &mut Window, cx: &mut App) -> Vec<Node> {
                 Node::Heading(*level, entity)
             }
             Block::Paragraph(text) => Node::Paragraph(text_entity(text, window, cx)),
-            Block::Code(code) => Node::Code(cx.new(|cx| {
-                let mut text = SelectableText::new("md-code", window, cx);
-                text.set_code();
-                text.set_rich(code.clone(), Vec::new(), Vec::new(), cx);
-                text
-            })),
+            Block::Code(code) => Node::Code(
+                cx.new(|cx| {
+                    let mut text = SelectableText::new("md-code", window, cx);
+                    text.set_code();
+                    text.set_rich(code.clone(), Vec::new(), Vec::new(), cx);
+                    text
+                }),
+                Some(cx.new(|_| CodeCopy::new(code.clone()))),
+            ),
             Block::Quote(blocks) => Node::Quote(build(blocks, window, cx)),
             Block::List { start, items } => Node::List {
                 start: *start,
@@ -536,8 +762,8 @@ pub fn render(nodes: &[Node]) -> Div {
         .flex()
         .flex_col()
         .gap_3()
-        .text_size(px(14.))
-        .line_height(px(22.))
+        .text_size(scaled(14.))
+        .line_height(scaled(22.))
         .children(nodes.iter().map(render_node))
 }
 
@@ -555,8 +781,8 @@ fn code_frame(seam: Seam) -> Div {
         .border_color(theme::border())
         .bg(theme::surface())
         .font_family(theme::mono_font())
-        .text_size(px(12.5))
-        .line_height(px(19.))
+        .text_size(scaled(12.5))
+        .line_height(scaled(19.))
         .when(!seam.joins_previous, |el| {
             el.pt_3().border_t_1().rounded_t_md()
         })
@@ -575,8 +801,8 @@ fn render_part(node: &Node, seam: Seam) -> AnyElement {
             };
             div()
                 .mt_2()
-                .text_size(px(size))
-                .line_height(px(line))
+                .text_size(scaled(size))
+                .line_height(scaled(line))
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(*level <= 2, |el| {
                     el.pb_1().border_b_1().border_color(theme::border())
@@ -585,7 +811,12 @@ fn render_part(node: &Node, seam: Seam) -> AnyElement {
                 .into_any_element()
         }
         Node::Paragraph(text) => div().child(text.clone()).into_any_element(),
-        Node::Code(text) => code_frame(seam).child(text.clone()).into_any_element(),
+        Node::Code(text, copy) => code_frame(seam)
+            .relative()
+            .child(text.clone())
+            // Only the block's first part has one; it copies all of it.
+            .children(copy.clone().filter(|_| !seam.joins_previous))
+            .into_any_element(),
         Node::Quote(nodes) => div()
             .pl_4()
             .border_l_2()
@@ -637,8 +868,8 @@ fn render_part(node: &Node, seam: Seam) -> AnyElement {
                 .when(!seam.joins_previous, |el| el.border_t_1().rounded_t_md())
                 .when(!seam.joins_next, |el| el.border_b_1().rounded_b_md())
                 .overflow_hidden()
-                .text_size(px(13.))
-                .line_height(px(20.))
+                .text_size(scaled(13.))
+                .line_height(scaled(20.))
                 // Later parts of a long table have no head of their own.
                 .when(!head.is_empty(), |el| {
                     el.child(
@@ -684,12 +915,28 @@ pub struct Seam {
 
 /// Splits long code blocks, lists and tables at the top level into parts
 /// drawn one after another as one block. Each part is selected on its own.
+#[cfg(test)]
 pub fn split_long(blocks: Vec<Block>) -> (Vec<Block>, Vec<Seam>) {
+    let (blocks, seams, _) = split_keeping_code(blocks);
+    (blocks, seams)
+}
+
+/// `split_long`, and for the first part of each code block split in parts,
+/// the whole block's text, which its copy button copies.
+fn split_keeping_code(blocks: Vec<Block>) -> (Vec<Block>, Vec<Seam>, Vec<Option<SharedString>>) {
     let mut out = Vec::with_capacity(blocks.len());
     let mut seams = Vec::with_capacity(blocks.len());
+    let mut whole = Vec::with_capacity(blocks.len());
     for block in blocks {
+        let mut code_text = None;
         let parts: Vec<Block> = match block {
-            Block::Code(code) => split_code(&code).into_iter().map(Block::Code).collect(),
+            Block::Code(code) => {
+                let parts: Vec<Block> = split_code(&code).into_iter().map(Block::Code).collect();
+                if parts.len() > 1 {
+                    code_text = Some(SharedString::from(code));
+                }
+                parts
+            }
             Block::List { start, items } if items.len() > PART_ITEMS => {
                 let mut parts = Vec::new();
                 let mut items = items.into_iter().peekable();
@@ -726,9 +973,10 @@ pub fn split_long(blocks: Vec<Block>) -> (Vec<Block>, Vec<Seam>) {
                 joins_previous: ix > 0,
                 joins_next: ix < last,
             });
+            whole.push(if ix == 0 { code_text.take() } else { None });
         }
     }
-    (out, seams)
+    (out, seams, whole)
 }
 
 /// The text of a code block in parts of at most `PART_LINES` lines and
@@ -788,6 +1036,10 @@ pub struct Document {
     blocks: Vec<Block>,
     /// How each block joins its neighbours: long blocks are split in parts.
     seams: Vec<Seam>,
+    /// The whole text of a code block split in parts, at its first part.
+    whole_code: Vec<Option<SharedString>>,
+    /// The text size the heights were measured at.
+    scale: f32,
     /// Built the first time a block comes near the view, then kept, so a
     /// selection survives scrolling away and back.
     nodes: Vec<Option<Node>>,
@@ -808,11 +1060,13 @@ impl Document {
     /// A document of `blocks`, with long code blocks, lists and tables split
     /// so only the parts near the view are drawn.
     pub fn new(blocks: Vec<Block>) -> Self {
-        let (blocks, seams) = split_long(blocks);
+        let (blocks, seams, whole_code) = split_keeping_code(blocks);
         let count = blocks.len();
         Self {
             blocks,
             seams,
+            whole_code,
+            scale: text_scale(),
             nodes: (0..count).map(|_| None).collect(),
             heights: vec![None; count],
             width: None,
@@ -856,8 +1110,10 @@ impl Document {
 
     fn height(&self, ix: usize) -> Pixels {
         self.heights[ix].unwrap_or_else(|| {
-            let width = self.width.unwrap_or(px(700.));
-            px(estimate(&self.blocks[ix], self.seams[ix], f32::from(width)) + self.gap_after(ix))
+            // Text at another size takes as much more room, and fits as
+            // much less on a line.
+            let width = f32::from(self.width.unwrap_or(px(700.))) / self.scale;
+            px(estimate(&self.blocks[ix], self.seams[ix], width) * self.scale + self.gap_after(ix))
         })
     }
 
@@ -918,10 +1174,24 @@ impl Document {
 
 impl Render for Document {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.scale != text_scale() {
+            // The text size changed: every height is measured again.
+            self.scale = text_scale();
+            self.heights.iter_mut().for_each(|height| *height = None);
+        }
         let (range, top) = self.in_view();
         for ix in range.clone() {
             if self.nodes[ix].is_none() {
-                let node = build(std::slice::from_ref(&self.blocks[ix]), window, cx).pop();
+                let mut node = build(std::slice::from_ref(&self.blocks[ix]), window, cx).pop();
+                // A part of a long code block: the first part's button copies
+                // the whole block, and the others have none.
+                if let Some(Node::Code(_, copy)) = &mut node
+                    && (self.seams[ix].joins_previous || self.whole_code[ix].is_some())
+                {
+                    *copy = self.whole_code[ix]
+                        .clone()
+                        .map(|code| cx.new(|_| CodeCopy::new(code)));
+                }
                 self.nodes[ix] = node;
             }
         }
@@ -1103,6 +1373,74 @@ mod tests {
         assert_eq!(body.text, "Build status image docs");
         assert_eq!(body.links.len(), 2);
         assert_eq!(&body.text[body.links[1].range.clone()], "image");
+    }
+
+    #[test]
+    fn relative_links_and_pictures_open_the_file_in_the_repository() {
+        let root = "https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z1/tree/";
+        let base = LinkBase {
+            root: root.to_string(),
+            dir: Vec::new(),
+        };
+        let blocks = parse_in(
+            "[guide](docs/guide.md) [x](./x.md#part) [up](../../y) [top](/z/a.md) \
+             [here](#usage) [js](javascript:alert(1)) ![Logo](assets/logo.png) \
+             [web](https://example.org)",
+            RawHtml::Strip,
+            Some(&base),
+        );
+        let body = text(&blocks, 0);
+        let links: Vec<(&str, String)> = body
+            .links
+            .iter()
+            .map(|link| (&body.text[link.range.clone()], link.url.clone()))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("guide", format!("{root}docs/guide.md")),
+                ("x", format!("{root}x.md#part")),
+                ("up", format!("{root}y")),
+                ("top", format!("{root}z/a.md")),
+                ("Logo", format!("{root}assets/logo.png")),
+                ("web", "https://example.org/".to_string()),
+            ]
+        );
+        // An anchor in the page and an address of another kind stay text.
+        assert!(body.text.contains("here") && body.text.contains("js"));
+
+        // From a README in a folder, links start in that folder.
+        let base = LinkBase {
+            root: root.to_string(),
+            dir: vec!["docs".to_string()],
+        };
+        assert_eq!(
+            resolve_link("guide.md", Some(&base)),
+            Some(format!("{root}docs/guide.md"))
+        );
+        assert_eq!(
+            resolve_link("../README.md", Some(&base)),
+            Some(format!("{root}README.md"))
+        );
+        assert_eq!(
+            resolve_link("a b.md", Some(&base)),
+            Some(format!("{root}docs/a%20b.md"))
+        );
+        assert_eq!(resolve_link("docs/guide.md", None), None);
+        assert_eq!(resolve_link("//evil.example/x", Some(&base)), None);
+    }
+
+    #[test]
+    fn text_sizes_step_within_limits() {
+        assert_eq!(step_scale(1., 1), 1.1);
+        assert_eq!(step_scale(1., -1), 0.9);
+        assert_eq!(step_scale(2., 1), 2.);
+        assert_eq!(step_scale(0.8, -1), 0.8);
+        // A size between the steps, or out of range, moves from the nearest.
+        assert_eq!(nearest_scale(1.3), 1.25);
+        assert_eq!(nearest_scale(9.), 2.);
+        assert_eq!(nearest_scale(f32::NAN), 1.);
+        assert_eq!(step_scale(1.3, 1), 1.4);
     }
 
     /// How many quotes and list items deep the blocks go.

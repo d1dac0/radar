@@ -33,6 +33,7 @@ Added in #128, and covered by window tests:
 - The start screen's suggestions are buttons ("Search for heartwood"): Tab reaches them, Enter or Space starts the search and puts the keyboard in the search box.
 - Esc in the search box clears it. A clear button (×) sits in the box while it has text.
 - The language list closes with Esc, which gives the keyboard back to the language button, and when focus moves out of the list. Opened with Enter, the list takes the keyboard on the language in use, and Up and Down move between the languages.
+- Ctrl + (or Ctrl =), Ctrl - and Ctrl 0 (Cmd on macOS) make the reading pane's text bigger, smaller or normal, from 80% to 200%, and Radar keeps the size. Each code block's **Copy** button is a tab stop named "Copy code", and says "Code copied" for a moment after a copy.
 - The Settings panel (#136) is a dialog named "Settings". Opening it puts the keyboard on the theme in use; Tab, Shift Tab, Up and Down go round its controls and do not leave it; Esc or its close button closes it and gives the keyboard back to the Settings button. The themes and languages are radio buttons that say which is picked, and the update check is a check box that says whether it is on. A setting an environment variable holds is dimmed, skipped by Tab, and a note under it names the variable. Each keyboard shortcut in its list is read as "keys: what they do".
 - Icon buttons, result titles, the RID line and the copy lines show their full text in a tooltip when the pointer rests on them. Screen readers already hear the full text as the control's name or description.
 - The sort list above the results (#149) works the same way: the sort button is named "Sort by: Seeders" and so on, says whether the list is open, and each choice is a radio menu item marked when it is in use. Esc or moving focus away closes it.
@@ -42,6 +43,10 @@ What the keyboard still can't do:
 
 - **Follow a link inside a README or a description.** Links open with a click only; they are not tab stops.
 - **Select or copy the reading pane's text.** Its blocks of text are not tab stops, so Ctrl A and Ctrl C work in one only after a click. The pane's copy buttons (RID, link, clone command, commit, delegates) do work from the keyboard.
+
+## Motion
+
+With Windows' **Animation effects** turned off (Settings, Accessibility, Visual effects), or with `RADAR_REDUCE_MOTION=on`, the loading placeholders stand still and scrolling jumps instead of gliding. On macOS and Linux only the variable does this: gpui doesn't report those systems' setting.
 
 ## Known limits
 

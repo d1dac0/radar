@@ -1642,6 +1642,17 @@ pub fn link_node(
         .map_or_else(first, str::to_string)
 }
 
+/// How app.radicle.xyz addresses a file of a repository: the repository's
+/// address, this, then the file's path. Taken from the site's own links; not
+/// checked against the live site by a test.
+const APP_FILE_PATH: &str = "/tree/";
+
+/// The web address under which a repository's files are, through `node`,
+/// ending in `/`: `docs/guide.md` there is that file.
+pub fn app_files_url(node: &str, rid: &str) -> String {
+    format!("{}{APP_FILE_PATH}", app_url(node, rid, Kind::Repo, None))
+}
+
 pub fn app_url(node: &str, rid: &str, kind: Kind, id: Option<&str>) -> String {
     let base = format!("https://app.radicle.xyz/nodes/{node}/{rid}");
     match (kind, id) {
@@ -1685,6 +1696,10 @@ mod tests {
                 .ends_with("/nodes/seed.example/rad:z3gqcJUoA1n9HaHKufZs5FCSGazv5/issues/abc123")
         );
         assert!(results[2].url_on("x").ends_with("/patches/def456"));
+        assert_eq!(
+            app_files_url("seed.example", "rad:z1"),
+            "https://app.radicle.xyz/nodes/seed.example/rad:z1/tree/"
+        );
     }
 
     #[test]
